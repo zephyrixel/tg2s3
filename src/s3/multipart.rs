@@ -14,6 +14,7 @@ pub(super) async fn complete_multipart(
     engine: &Engine,
     upload_id: &str,
     body: Body,
+    condition: &ObjectCondition,
 ) -> Result<Response> {
     let bytes = to_bytes(body, 2 * 1024 * 1024).await?;
     let request: CompleteMultipartRequest =
@@ -24,7 +25,9 @@ pub(super) async fn complete_multipart(
         .into_iter()
         .map(|part| (part.part_number, normalize_etag(&part.etag)))
         .collect::<Vec<_>>();
-    let object = engine.complete_multipart(upload_id, &requested).await?;
+    let object = engine
+        .complete_multipart(upload_id, &requested, condition)
+        .await?;
     let location = format!("/{}/{}", object.bucket, object.key);
     xml_response(CompleteMultipartResult {
         bucket: object.bucket,

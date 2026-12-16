@@ -360,7 +360,10 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
                     .insert(header::ETAG, HeaderValue::from_str(&quoted(&part.etag))?);
                 Ok(response)
             }
-            Method::POST => complete_multipart(&state.engine, &upload_id, body).await,
+            Method::POST => {
+                complete_multipart(&state.engine, &upload_id, body, &object_condition(headers))
+                    .await
+            }
             Method::DELETE => {
                 if !state.engine.abort_multipart(&upload_id).await? {
                     bail!("NoSuchUpload");

@@ -690,6 +690,15 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             .status(),
         reqwest::StatusCode::OK
     );
+    assert_eq!(
+        client
+            .put(&multipart_base)
+            .body("old")
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::OK
+    );
     let delete_count_before_complete = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     // UploadPartCopy is unsupported and must not silently create a part.
     assert_eq!(
@@ -706,9 +715,27 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let complete_xml = format!(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
     );
+    let complete_url = format!("{multipart_base}?uploadId={upload_id}");
+    for (header, value) in [("if-none-match", "*"), ("if-match", "\"stale\"")] {
+        let response = client
+            .post(&complete_url)
+            .header(header, value)
+            .body(complete_xml.clone())
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::PRECONDITION_FAILED);
+    }
+    let old = client.get(&multipart_base).send().await?;
+    let etag = old
+        .headers()
+        .get("etag")
+        .cloned()
+        .context("missing prior ETag")?;
+    assert_eq!(old.bytes().await?, Bytes::from_static(b"old"));
     let complete = client
-        .post(format!("{multipart_base}?uploadId={upload_id}"))
+        .post(&complete_url)
         .header("content-type", "application/xml")
+        .header("if-match", etag)
         .body(complete_xml)
         .send()
         .await?;
@@ -717,8 +744,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         client.get(&multipart_base).send().await?.bytes().await?,
         Bytes::from_static(b"part-data")
     );
-    // "extra-part" spans two 8-byte chunks; both blocks must be deleted.
-    wait_for_deletes(&delete_count, delete_count_before_complete + 2).await?;
+    // Reclaim the two unused part chunks and the previous object.
+    wait_for_deletes(&delete_count, delete_count_before_complete + 3).await?;
 
     let mutable_base = format!("http://{s3_address}/bucket/mutable");
     let initiate = client

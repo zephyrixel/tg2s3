@@ -79,6 +79,7 @@ impl Engine {
         &self,
         upload_id: &str,
         requested: &[(i32, String)],
+        condition: &ObjectCondition,
     ) -> Result<ObjectRecord> {
         let upload = self
             .db
@@ -133,13 +134,7 @@ impl Engine {
         let etag = format!("{:x}-{}", composite.finalize(), requested.len());
         let (object, released_blocks) = self
             .db
-            .commit_upload(
-                upload_id,
-                total_size,
-                &etag,
-                &ordered,
-                &ObjectCondition::default(),
-            )
+            .commit_upload(upload_id, total_size, &etag, &ordered, condition)
             .await?
             .ok_or_else(|| anyhow!("NoSuchUpload"))?;
         self.reclaim_blocks(released_blocks);
