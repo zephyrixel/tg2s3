@@ -1,11 +1,12 @@
 use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART, now};
 use crate::limits::check_size;
 use crate::model::{
-    ObjectCondition, ObjectMetadata, ObjectRecord, PartRecord, UploadRecord, normalize_etag,
+    MultipartCompletion, ObjectCondition, ObjectMetadata, PartRecord, UploadRecord, normalize_etag,
 };
 use anyhow::{Result, anyhow, bail};
 use axum::body::Body;
 use md5::{Digest, Md5};
+use sha2::Sha256;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -77,25 +78,67 @@ impl Engine {
 
     pub async fn complete_multipart(
         &self,
+        bucket: &str,
+        key: &str,
         upload_id: &str,
         requested: &[(i32, String)],
         condition: &ObjectCondition,
-    ) -> Result<ObjectRecord> {
+    ) -> Result<MultipartCompletion> {
+        if requested.is_empty() || requested.len() > MAX_MULTIPART_PARTS {
+            bail!("InvalidPart");
+        }
+        if requested.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            bail!("InvalidPartOrder");
+        }
+        let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            requested,
+            &condition.if_match,
+            &condition.if_none_match,
+        ))?));
+        if let Some(receipt) = self
+            .db
+            .multipart_receipt(upload_id, bucket, key, &fingerprint)
+            .await?
+        {
+            return Ok(receipt);
+        }
+
+        let result = self
+            .complete_live_upload(bucket, key, upload_id, requested, condition, &fingerprint)
+            .await;
+        match result {
+            Ok(receipt) => Ok(receipt),
+            Err(error) => {
+                // Another identical completion may have consumed the upload
+                // between our metadata/part reads and the publication commit.
+                match self
+                    .db
+                    .multipart_receipt(upload_id, bucket, key, &fingerprint)
+                    .await?
+                {
+                    Some(receipt) => Ok(receipt),
+                    None => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn complete_live_upload(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        requested: &[(i32, String)],
+        condition: &ObjectCondition,
+        fingerprint: &str,
+    ) -> Result<MultipartCompletion> {
         let upload = self
             .db
             .get_upload(upload_id)
             .await?
             .ok_or_else(|| anyhow!("NoSuchUpload"))?;
-        if upload.kind != "multipart" {
+        if upload.kind != "multipart" || upload.bucket != bucket || upload.key != key {
             bail!("NoSuchUpload");
-        }
-        if requested.is_empty() || requested.len() > MAX_MULTIPART_PARTS {
-            bail!("InvalidPart");
-        }
-        for window in requested.windows(2) {
-            if window[0].0 >= window[1].0 {
-                bail!("InvalidPartOrder");
-            }
         }
         let stored = self.db.get_parts(upload_id, false).await?;
         // S3 allows completing with a subset of the uploaded parts; unused
@@ -134,11 +177,22 @@ impl Engine {
         let etag = format!("{:x}-{}", composite.finalize(), requested.len());
         let (object, released_blocks) = self
             .db
-            .commit_upload(upload_id, total_size, &etag, &ordered, condition)
+            .publish_upload(
+                upload_id,
+                total_size,
+                &etag,
+                &ordered,
+                condition,
+                Some(fingerprint),
+            )
             .await?
             .ok_or_else(|| anyhow!("NoSuchUpload"))?;
         self.reclaim_blocks(released_blocks);
-        Ok(object)
+        Ok(MultipartCompletion {
+            bucket: object.bucket,
+            key: object.key,
+            etag: object.etag,
+        })
     }
 
     pub async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartRecord>> {

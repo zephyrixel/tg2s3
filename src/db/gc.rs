@@ -99,6 +99,10 @@ impl Db {
     }
 
     pub async fn expire_uploads(&self, before: i64) -> Result<usize> {
+        sqlx::query("DELETE FROM multipart_receipts WHERE completed_at < ?1")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
         let ids = sqlx::query("SELECT upload_id FROM multipart_uploads WHERE created_at < ?1")
             .bind(before)
             .fetch_all(&self.pool)

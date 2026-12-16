@@ -335,6 +335,17 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
         bail!("NoSuchBucket");
     }
     if let Some(upload_id) = query_value(query, "uploadId") {
+        if method == Method::POST {
+            return complete_multipart(
+                &state.engine,
+                bucket,
+                key,
+                &upload_id,
+                body,
+                &object_condition(headers),
+            )
+            .await;
+        }
         let upload = state
             .engine
             .db
@@ -368,10 +379,6 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
                     .headers_mut()
                     .insert(header::ETAG, HeaderValue::from_str(&quoted(&part.etag))?);
                 Ok(response)
-            }
-            Method::POST => {
-                complete_multipart(&state.engine, &upload_id, body, &object_condition(headers))
-                    .await
             }
             Method::DELETE => {
                 if !state.engine.abort_multipart(&upload_id).await? {

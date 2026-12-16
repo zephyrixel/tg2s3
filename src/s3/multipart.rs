@@ -12,6 +12,8 @@ use quick_xml::de::from_str;
 
 pub(super) async fn complete_multipart(
     engine: &Engine,
+    bucket: &str,
+    key: &str,
     upload_id: &str,
     body: Body,
     condition: &ObjectCondition,
@@ -26,7 +28,7 @@ pub(super) async fn complete_multipart(
         .map(|part| (part.part_number, normalize_etag(&part.etag)))
         .collect::<Vec<_>>();
     let object = engine
-        .complete_multipart(upload_id, &requested, condition)
+        .complete_multipart(bucket, key, upload_id, &requested, condition)
         .await?;
     let location = format!("/{}/{}", object.bucket, object.key);
     xml_response(CompleteMultipartResult {

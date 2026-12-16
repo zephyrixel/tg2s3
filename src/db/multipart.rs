@@ -1,4 +1,6 @@
-use crate::model::{BlockRef, ObjectCondition, ObjectRecord, PartRecord, UploadRecord};
+use crate::model::{
+    BlockRef, MultipartCompletion, ObjectCondition, ObjectRecord, PartRecord, UploadRecord,
+};
 use anyhow::{Result, bail};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -206,6 +208,19 @@ impl Db {
         parts: &[PartRecord],
         condition: &ObjectCondition,
     ) -> Result<Option<(ObjectRecord, Vec<BlockRef>)>> {
+        self.publish_upload(upload_id, size, etag, parts, condition, None)
+            .await
+    }
+
+    pub(crate) async fn publish_upload(
+        &self,
+        upload_id: &str,
+        size: i64,
+        etag: &str,
+        parts: &[PartRecord],
+        condition: &ObjectCondition,
+        completion_fingerprint: Option<&str>,
+    ) -> Result<Option<(ObjectRecord, Vec<BlockRef>)>> {
         if validate_parts_layout(parts)? != size {
             bail!("object storage layout is invalid");
         }
@@ -326,6 +341,21 @@ impl Db {
             decrement_block(&mut tx, block.id).await?;
             old_blocks.push(block);
         }
+        if let Some(fingerprint) = completion_fingerprint {
+            sqlx::query(
+                "INSERT INTO multipart_receipts
+                 (upload_id,bucket,object_key,fingerprint,etag,completed_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+            )
+            .bind(upload_id)
+            .bind(&bucket)
+            .bind(&key)
+            .bind(fingerprint)
+            .bind(etag)
+            .bind(modified_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = ?1")
             .bind(upload_id)
             .execute(&mut *tx)
@@ -344,6 +374,30 @@ impl Db {
             blocks,
         };
         Ok(Some((object, old_blocks)))
+    }
+
+    pub(crate) async fn multipart_receipt(
+        &self,
+        upload_id: &str,
+        bucket: &str,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<MultipartCompletion>> {
+        let etag = sqlx::query_scalar::<_, String>(
+            "SELECT etag FROM multipart_receipts
+             WHERE upload_id = ?1 AND bucket = ?2 AND object_key = ?3 AND fingerprint = ?4",
+        )
+        .bind(upload_id)
+        .bind(bucket)
+        .bind(key)
+        .bind(fingerprint)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(etag.map(|etag| MultipartCompletion {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            etag,
+        }))
     }
 
     pub async fn abort_upload(&self, upload_id: &str) -> Result<bool> {

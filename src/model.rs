@@ -159,6 +159,13 @@ pub struct ObjectRecord {
     pub blocks: Vec<BlockRef>,
 }
 
+#[derive(Debug)]
+pub struct MultipartCompletion {
+    pub bucket: String,
+    pub key: String,
+    pub etag: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct UploadRecord {
     pub upload_id: String,

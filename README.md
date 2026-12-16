@@ -256,6 +256,11 @@ blocking S3 operations. Grammers messages are not subject to that Bot API
 
 ### Unknown writes and recovery
 
+An identical multipart completion can repeat its original result for the
+same path, upload ID, ordered parts and conditions. The receipt records that
+the operation completed, not that the key still points to that object. The
+GC job expires these receipts after seven days.
+
 Every Telegram send has a local attempt record before it starts. If the
 response is lost, or the service stops before the acknowledgment is indexed,
 the record is preserved as unknown. This does not mean the send failed or

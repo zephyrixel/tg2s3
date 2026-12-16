@@ -737,11 +737,41 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let complete = client
         .post(&complete_url)
         .header("content-type", "application/xml")
-        .header("if-match", etag)
-        .body(complete_xml)
+        .header("if-match", etag.clone())
+        .body(complete_xml.clone())
         .send()
         .await?;
     assert_eq!(complete.status(), reqwest::StatusCode::OK);
+    let original_receipt = complete.bytes().await?;
+    let retry = client
+        .post(&complete_url)
+        .header("if-match", etag)
+        .body(complete_xml.clone())
+        .send()
+        .await?;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(retry.bytes().await?, original_receipt);
+    // Changed precondition or another key must not match the old receipt.
+    assert_eq!(
+        client
+            .post(&complete_url)
+            .body(complete_xml.clone())
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{s3_address}/bucket/other?uploadId={upload_id}"
+            ))
+            .body(complete_xml)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         client.get(&multipart_base).send().await?.bytes().await?,
         Bytes::from_static(b"part-data")
