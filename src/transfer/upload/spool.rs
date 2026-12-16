@@ -1,42 +1,51 @@
 use super::task::{UploadTasks, start_file_task};
 use super::{BlockSpec, UploadContext, UploadedBlock, block_size, drain_tasks, reap_one};
 use crate::config::Config;
-use crate::limits::{TransferDirection, TransferLimits};
+use crate::limits::{SpoolBudget, TransferDirection, TransferLimits};
 use anyhow::{Result, anyhow, bail};
 use axum::body::Body;
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-pub(super) async fn cleanup_stale_spools(data_dir: &Path) -> Result<usize> {
+pub(super) async fn cleanup_stale_spools(data_dir: &Path) -> Result<(usize, u64)> {
     let directory = data_dir.join("upload-spool");
     let mut entries = match fs::read_dir(&directory).await {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
         Err(error) => return Err(error.into()),
     };
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(24 * 60 * 60))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut removed = 0;
+    let mut retained: u64 = 0;
     while let Some(entry) = entries.next_entry().await? {
         let metadata = entry.metadata().await?;
-        if !metadata.is_file() || metadata.modified().unwrap_or(SystemTime::now()) > cutoff {
+        if !metadata.is_file() {
             continue;
         }
-        match fs::remove_file(entry.path()).await {
-            Ok(()) => removed += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(path = %entry.path().display(), error = %error, "failed to remove stale upload spool");
+        let old = metadata.modified().unwrap_or(SystemTime::now()) <= cutoff;
+        if old && entry.path().extension().is_some_and(|ext| ext == "part") {
+            match fs::remove_file(entry.path()).await {
+                Ok(()) => {
+                    removed += 1;
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(path = %entry.path().display(), error = %error, "failed to remove stale upload spool");
+                }
             }
         }
+        retained = retained.saturating_add(metadata.len());
     }
-    Ok(removed)
+    Ok((removed, retained))
 }
 
 pub(super) async fn upload_unknown_length(
@@ -70,12 +79,14 @@ pub(super) struct Spool {
     pub(super) size: i64,
     pub(super) digest: Md5,
     cleanup_on_drop: bool,
+    budget: Arc<SpoolBudget>,
+    reserved: u64,
 }
 
 impl Spool {
     async fn remove(mut self) {
         self.cleanup_on_drop = false;
-        remove_spool_file(&self.path).await;
+        remove_spool_file(&self.path, &self.budget, self.reserved).await;
     }
 }
 
@@ -88,17 +99,22 @@ impl Drop for Spool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let budget = self.budget.clone();
+        let reserved = self.reserved;
         handle.spawn(async move {
-            remove_spool_file(&path).await;
+            remove_spool_file(&path, &budget, reserved).await;
         });
     }
 }
 
-async fn remove_spool_file(path: &Path) {
-    if let Err(error) = fs::remove_file(path).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = %error, "failed to remove upload spool");
+async fn remove_spool_file(path: &Path, budget: &SpoolBudget, reserved: u64) {
+    // Do not issue more disk reservations against bytes that still exist.
+    match fs::remove_file(path).await {
+        Ok(()) => budget.release(reserved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => budget.release(reserved),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error, "upload spool remains reserved because unlink failed")
+        }
     }
 }
 
@@ -121,13 +137,16 @@ async fn spool_body(
         path,
         size: 0,
         digest: Md5::new(),
-        cleanup_on_drop: true,
+        cleanup_on_drop: false,
+        budget: limits.spool.clone(),
+        reserved: 0,
     };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&spool.path)
         .await?;
+    spool.cleanup_on_drop = true;
     let mut source = body.into_data_stream();
     let result = async {
         while let Some(frame) = source.next().await {
@@ -143,6 +162,9 @@ async fn spool_body(
                 .bandwidth
                 .throttle(TransferDirection::Upload, data.len(), true)
                 .await?;
+            let bytes = data.len() as u64;
+            spool.budget.reserve(bytes)?;
+            spool.reserved += bytes;
             file.write_all(&data).await?;
             spool.digest.update(&data);
             spool.size = next_size;
@@ -215,16 +237,20 @@ mod tests {
     async fn removes_a_spool_dropped_during_cancellation() -> Result<()> {
         let directory = tempdir()?;
         let path = directory.path().join("cancelled.part");
-        tokio::fs::File::create(&path).await?;
+        tokio::fs::write(&path, b"fixture").await?;
+        let budget = Arc::new(SpoolBudget::new(8, 7));
+        assert!(budget.reserve(2).is_err());
         drop(Spool {
             path: path.clone(),
             size: 0,
             digest: Md5::new(),
             cleanup_on_drop: true,
+            budget: budget.clone(),
+            reserved: 7,
         });
 
         for _ in 0..20 {
-            if !path.exists() {
+            if !path.exists() && budget.reserve(8).is_ok() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

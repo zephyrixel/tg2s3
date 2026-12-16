@@ -1,6 +1,7 @@
 use crate::config::Config;
 use anyhow::{Result, bail};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -147,19 +148,56 @@ pub fn check_size(length: Option<i64>, max_size: i64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct SpoolBudget {
+    max_bytes: u64,
+    reserved: AtomicU64,
+}
+
+impl SpoolBudget {
+    pub(crate) fn new(max_bytes: u64, retained_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            reserved: AtomicU64::new(retained_bytes),
+        }
+    }
+
+    pub(crate) fn reserve(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.reserved
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current
+                    .checked_add(bytes)
+                    .filter(|total| *total <= self.max_bytes)
+            })
+            .map_err(|_| anyhow::anyhow!("SlowDown: shared upload spool budget exhausted"))?;
+        Ok(())
+    }
+
+    pub(crate) fn release(&self, bytes: u64) {
+        self.reserved.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct TransferLimits {
     pub admission: AdmissionController,
     pub bandwidth: BandwidthLimiter,
     pub max_object_size: i64,
+    pub(crate) spool: Arc<SpoolBudget>,
 }
 
 impl TransferLimits {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config, retained_spool_bytes: u64) -> Self {
         Self {
             admission: AdmissionController::new(config),
             bandwidth: BandwidthLimiter::new(config),
             max_object_size: config.max_object_size,
+            spool: Arc::new(SpoolBudget::new(
+                config.max_spool_bytes,
+                retained_spool_bytes,
+            )),
         }
     }
 }

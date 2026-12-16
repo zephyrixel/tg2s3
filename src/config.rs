@@ -15,6 +15,7 @@ pub const MAX_GC_LIMIT: usize = 100_000;
 pub const DEFAULT_BOT_API_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 pub const DEFAULT_GRAMMERS_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_OBJECT_SIZE: i64 = 50 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_SPOOL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Args)]
 pub struct ConfigArgs {
@@ -137,6 +138,10 @@ pub struct ConfigArgs {
     )]
     pub max_object_size: u64,
 
+    /// Shared disk quota for uploads without Content-Length (0 disables spooling).
+    #[arg(long, env = "TG2S3_MAX_SPOOL_BYTES", default_value_t = DEFAULT_MAX_SPOOL_BYTES)]
+    pub max_spool_bytes: u64,
+
     #[arg(long, env = "TG2S3_MAX_ACTIVE_TRANSFERS", default_value_t = 16)]
     pub max_active_transfers: usize,
 
@@ -182,6 +187,7 @@ pub struct Config {
     pub gc_interval: u64,
     pub gc_limit: usize,
     pub max_object_size: i64,
+    pub max_spool_bytes: u64,
     pub max_active_transfers: usize,
     pub limit_wait_secs: u64,
     pub upload_rate_bps: u64,
@@ -277,6 +283,9 @@ impl ConfigArgs {
         if self.max_object_size == 0 || self.max_object_size > MAX_OBJECT_SIZE {
             bail!("TG2S3_MAX_OBJECT_SIZE must be between 1 and {MAX_OBJECT_SIZE} bytes");
         }
+        if self.max_spool_bytes > MAX_OBJECT_SIZE {
+            bail!("TG2S3_MAX_SPOOL_BYTES exceeds {MAX_OBJECT_SIZE}");
+        }
         if self.max_active_transfers == 0 || self.max_active_transfers > MAX_ACTIVE_TRANSFERS {
             bail!("TG2S3_MAX_ACTIVE_TRANSFERS must be between 1 and {MAX_ACTIVE_TRANSFERS}");
         }
@@ -366,6 +375,7 @@ impl ConfigArgs {
             gc_limit: self.gc_limit,
             max_object_size: i64::try_from(self.max_object_size)
                 .context("TG2S3_MAX_OBJECT_SIZE does not fit SQLite integer range")?,
+            max_spool_bytes: self.max_spool_bytes,
             max_active_transfers: self.max_active_transfers,
             limit_wait_secs: self.limit_wait_secs,
             upload_rate_bps: self.upload_rate_bps,
@@ -491,6 +501,7 @@ mod tests {
             gc_interval: 300,
             gc_limit: 100,
             max_object_size: DEFAULT_MAX_OBJECT_SIZE as u64,
+            max_spool_bytes: DEFAULT_MAX_SPOOL_BYTES,
             max_active_transfers: 16,
             limit_wait_secs: 5,
             upload_rate_bps: 0,

@@ -16,7 +16,11 @@ response chunks directly into the S3 response, including Range requests; the
 service does not assemble a complete logical block or Range in memory. A
 request without `Content-Length` is written to
 `TG2S3_DATA_DIR/upload-spool` first because the Telegram upload APIs require an
-exact block size, then read back in bounded streams. `TG2S3_CHUNK_SIZE` is the
+exact block size, then read back in bounded streams. The shared spool quota is
+`TG2S3_MAX_SPOOL_BYTES` (8 GiB by default; set `0` to disable nonempty disk
+spooling). Reaching it returns `503 SlowDown` rather than publishing a partial
+object; known-length streaming does not use this quota. Files retained after
+restart count toward the same quota. The quota is not a free-space guarantee. `TG2S3_CHUNK_SIZE` is the
 logical Telegram document size, not a memory allocation.
 
 This is a single-process local service. All commands take an exclusive

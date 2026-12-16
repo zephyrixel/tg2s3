@@ -95,7 +95,7 @@ pub(super) struct BlockSpec {
     pub(super) size: u64,
 }
 
-pub(crate) async fn cleanup_stale_spools(data_dir: &Path) -> Result<usize> {
+pub(crate) async fn cleanup_stale_spools(data_dir: &Path) -> Result<(usize, u64)> {
     spool::cleanup_stale_spools(data_dir).await
 }
 

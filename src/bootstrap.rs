@@ -19,11 +19,16 @@ pub async fn prepare(config: Config, verify_telegram: bool) -> Result<Engine> {
         max_active_transfers = config.max_active_transfers,
         "configuration validated"
     );
-    let stale_spools = crate::transfer::cleanup_stale_spools(&config.data_dir).await?;
-    if stale_spools > 0 {
-        tracing::info!(stale_spools, "removed stale upload spools");
-    }
     let db = Db::open(&config.db_path).await?;
+    let (stale_spools, retained_spool_bytes) =
+        crate::transfer::cleanup_stale_spools(&config.data_dir).await?;
+    if stale_spools > 0 || retained_spool_bytes > 0 {
+        tracing::info!(
+            stale_spools,
+            retained_spool_bytes,
+            "checked upload spool volume"
+        );
+    }
     let enable_grammers = verify_telegram
         && (config.telegram_backend == TelegramBackend::Grammers
             || db.has_backend(TelegramBackend::Grammers).await?);
@@ -32,7 +37,7 @@ pub async fn prepare(config: Config, verify_telegram: bool) -> Result<Engine> {
     } else {
         TelegramClient::new(&config)?
     };
-    let engine = Engine::new(config, db, telegram);
+    let engine = Engine::new(config, db, telegram, retained_spool_bytes);
 
     let integrity = engine.db.integrity_check().await?;
     if integrity != "ok" {

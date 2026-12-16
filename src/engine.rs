@@ -30,8 +30,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(config: Config, db: Db, telegram: TelegramClient) -> Self {
-        let limits = Arc::new(TransferLimits::new(&config));
+    pub fn new(
+        config: Config,
+        db: Db,
+        telegram: TelegramClient,
+        retained_spool_bytes: u64,
+    ) -> Self {
+        let limits = Arc::new(TransferLimits::new(&config, retained_spool_bytes));
         let slots = Arc::new(Semaphore::new(config.upload_concurrency));
         let download_slots = Arc::new(Semaphore::new(config.download_concurrency));
         Self {

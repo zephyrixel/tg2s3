@@ -291,6 +291,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         gc_interval: 300,
         gc_limit: 100,
         max_object_size: crate::config::DEFAULT_MAX_OBJECT_SIZE,
+        max_spool_bytes: 64,
         max_active_transfers: 16,
         limit_wait_secs: 5,
         upload_rate_bps: 0,
@@ -299,7 +300,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let db = Db::open(&config.db_path).await?;
     db.create_bucket("bucket").await?;
     let telegram = TelegramClient::new(&config)?;
-    let engine = Engine::new(config, db, telegram);
+    let engine = Engine::new(config, db, telegram, 0);
 
     let source_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release_source = Arc::new(Notify::new());
@@ -402,6 +403,26 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         axum::serve(s3_listener, s3_app).await.unwrap();
     });
     let client = reqwest::Client::new();
+    let excessive = format!("http://{s3_address}/bucket/spool-too-large");
+    let chunked = || {
+        reqwest::Body::wrap_stream(stream::iter([Ok::<_, std::io::Error>(Bytes::from(
+            vec![b'x'; 65],
+        ))]))
+    };
+    let rejected = client.put(&excessive).body(chunked()).send().await?;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(rejected.text().await?.contains("SlowDown"));
+    assert_eq!(
+        client.head(&excessive).send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        tokio::fs::read_dir(engine.config.data_dir.join("upload-spool"))
+            .await?
+            .next_entry()
+            .await?
+            .is_none()
+    );
     let endpoint = format!("http://{s3_address}/bucket/http-key");
     let preflight = client
         .request(reqwest::Method::OPTIONS, &endpoint)
