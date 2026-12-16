@@ -14,7 +14,7 @@ impl Engine {
         let _ = self.db.expire_uploads(timestamp - 7 * 24 * 3600).await?;
         let mut processed = 0;
         for stale in self.db.stale_blocks(timestamp - 3600, limit).await? {
-            if self.db.queue_stale_block(stale.block_id).await? {
+            if self.db.queue_abandoned_block(stale.block_id).await? {
                 processed += 1;
             }
         }

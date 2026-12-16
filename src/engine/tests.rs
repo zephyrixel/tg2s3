@@ -826,7 +826,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         message_date: now(),
     };
     foreign.id = engine.db.add_staged_block(&foreign).await?;
-    assert!(engine.db.queue_stale_block(foreign.id).await?);
+    assert!(engine.db.queue_abandoned_block(foreign.id).await?);
     assert!(
         engine
             .telegram

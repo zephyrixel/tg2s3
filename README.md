@@ -253,3 +253,19 @@ messages are deleted immediately on a best-effort basis, with the background
 Telegram's message age rules; old messages are marked orphaned instead of
 blocking S3 operations. Grammers messages are not subject to that Bot API
 48-hour restriction.
+
+### Unknown writes and recovery
+
+Every Telegram send has a local attempt record before it starts. If the
+response is lost, or the service stops before the acknowledgment is indexed,
+the record is preserved as unknown. This does not mean the send failed or
+succeeded. The service does not replay that Telegram send automatically.
+`inspect` shows the count when the server is stopped; operators can use the
+attempt ID (document name `tg2s3-<attempt-id>.part`) and the recorded chat/backend
+to investigate. Retain the catalog and Telegram identity together.
+
+The storage-core migrations are forward-only. Test them on a copy. Before
+admitting writes to the upgraded catalog, rolling back means restoring the
+previous binary and its pre-migration database backup. After admitting writes,
+do not restore that backup without reconciling new writes; stop writes and
+prefer fixing forward. Do not run both binaries against the same storage.

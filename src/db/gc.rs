@@ -123,6 +123,7 @@ impl Db {
              LEFT JOIN multipart_part_blocks pb ON pb.block_id = b.id
              WHERE b.state = 'staged' AND b.created_at < ?1
                AND ob.block_id IS NULL AND pb.block_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM multipart_uploads u WHERE u.upload_id = b.staging_upload_id)
              ORDER BY b.created_at, b.id LIMIT ?2",
         )
         .bind(before)
@@ -149,16 +150,30 @@ impl Db {
             .collect()
     }
 
-    /// Claims an unreferenced staged block for Telegram message cleanup.
-    pub async fn queue_stale_block(&self, block_id: i64) -> Result<bool> {
+    /// Recovery cannot take a staged block away from a live upload.
+    pub async fn queue_abandoned_block(&self, block_id: i64) -> Result<bool> {
+        self.queue_unattached_block(block_id, true).await
+    }
+
+    /// A transfer can explicitly release its own unattached block on failure.
+    pub async fn queue_released_block(&self, block_id: i64) -> Result<bool> {
+        self.queue_unattached_block(block_id, false).await
+    }
+
+    async fn queue_unattached_block(&self, block_id: i64, abandoned_only: bool) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "UPDATE telegram_blocks SET ref_count = 0
              WHERE id = ?1 AND state = 'staged' AND ref_count > 0
                AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = telegram_blocks.id)
-               AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = telegram_blocks.id)",
+               AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = telegram_blocks.id)
+               AND (NOT ?2 OR NOT EXISTS(
+                    SELECT 1 FROM multipart_uploads u
+                    WHERE u.upload_id = telegram_blocks.staging_upload_id
+               ))",
         )
         .bind(block_id)
+        .bind(abandoned_only)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -166,10 +181,14 @@ impl Db {
              SELECT ?1, ?2 FROM telegram_blocks b
              WHERE b.id = ?1 AND b.state = 'staged' AND b.ref_count = 0
                AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = b.id)
-               AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id)",
+               AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id)
+               AND (NOT ?3 OR NOT EXISTS(
+                    SELECT 1 FROM multipart_uploads u WHERE u.upload_id = b.staging_upload_id
+               ))",
         )
         .bind(block_id)
         .bind(now())
+        .bind(abandoned_only)
         .execute(&mut *tx)
         .await?;
         let queued = sqlx::query_scalar::<_, i64>(

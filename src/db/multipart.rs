@@ -65,27 +65,6 @@ impl Db {
         rows.into_iter().map(upload_from_row).collect()
     }
 
-    pub async fn add_staged_block(&self, block: &BlockRef) -> Result<i64> {
-        let row = sqlx::query(
-            "INSERT INTO telegram_blocks
-             (chat_id, message_id, backend, document_id, file_id, file_unique_id, size, message_date, ref_count, state, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 'staged', ?9)
-             RETURNING id",
-        )
-        .bind(block.chat_id)
-        .bind(block.message_id)
-        .bind(block.backend.as_str())
-        .bind(block.document_id)
-        .bind(&block.file_id)
-        .bind(&block.file_unique_id)
-        .bind(block.size)
-        .bind(block.message_date)
-        .bind(now())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.get("id"))
-    }
-
     pub async fn replace_part(
         &self,
         upload_id: &str,
@@ -160,6 +139,10 @@ impl Db {
             .bind(block.size)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("UPDATE telegram_blocks SET staging_upload_id = NULL WHERE id = ?1")
+                .bind(block.id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(released)

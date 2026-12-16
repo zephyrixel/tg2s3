@@ -102,7 +102,7 @@ async fn loads_public_and_internal_part_blocks() -> Result<()> {
     assert_eq!(public_parts.len(), 2);
     assert_eq!(public_parts[0].blocks.len(), 2);
     assert_eq!(public_parts[1].blocks.len(), 1);
-    assert!(!db.queue_stale_block(first_id).await?);
+    assert!(!db.queue_abandoned_block(first_id).await?);
     let all_parts = db.get_parts(&upload.upload_id, true).await?;
     assert_eq!(all_parts.len(), 3);
     assert_eq!(all_parts[0].part_number, 0);
@@ -117,8 +117,8 @@ async fn bounds_stale_scan_and_rejects_live_blocks() -> Result<()> {
     let another_staged_id = db.add_staged_block(&block(2, 3)).await?;
     assert_eq!(db.stale_blocks(now() + 1, 1).await?.len(), 1);
     assert_eq!(db.stale_blocks(now() + 1, 10).await?.len(), 2);
-    assert!(db.queue_stale_block(staged_id).await?);
-    assert!(db.queue_stale_block(staged_id).await?);
+    assert!(db.queue_abandoned_block(staged_id).await?);
+    assert!(db.queue_abandoned_block(staged_id).await?);
     assert_eq!(db.gc_candidates(now(), 10).await?.len(), 1);
 
     let committed_id = db.add_staged_block(&block(3, 3)).await?;
@@ -126,14 +126,14 @@ async fn bounds_stale_scan_and_rejects_live_blocks() -> Result<()> {
         .bind(committed_id)
         .execute(db.pool())
         .await?;
-    assert!(!db.queue_stale_block(committed_id).await?);
+    assert!(!db.queue_abandoned_block(committed_id).await?);
     assert!(
         db.gc_candidates(now(), 10)
             .await?
             .iter()
             .all(|candidate| candidate.block_id != committed_id)
     );
-    assert!(db.queue_stale_block(another_staged_id).await?);
+    assert!(db.queue_abandoned_block(another_staged_id).await?);
     assert_eq!(db.gc_candidates(now(), 10).await?.len(), 2);
     Ok(())
 }
@@ -419,7 +419,7 @@ async fn queued_stale_block_cannot_be_reused_for_commit() -> Result<()> {
     let staged = block(1, 3);
     let id = db.add_staged_block(&staged).await?;
     let staged = BlockRef { id, ..staged };
-    db.queue_stale_block(id).await?;
+    db.queue_abandoned_block(id).await?;
     let part = PartRecord {
         upload_id: upload.upload_id.clone(),
         part_number: 0,
@@ -612,5 +612,47 @@ async fn a_second_database_owner_cannot_start_gc() -> Result<()> {
     assert!(Db::open(&path).await.is_err());
     drop(owner);
     Db::open(&path).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("attempts.sqlite3");
+    let db = Db::open(&path).await?;
+    db.create_bucket("bucket").await?;
+    let upload = UploadRecord {
+        upload_id: "active".to_string(),
+        bucket: "bucket".to_string(),
+        key: "object".to_string(),
+        metadata: ObjectMetadata::default(),
+        kind: "multipart".to_string(),
+        created_at: now(),
+    };
+    db.create_upload(&upload).await?;
+    let attempt = |ordinal| crate::db::BlockAttempt {
+        upload_id: &upload.upload_id,
+        part_number: 1,
+        ordinal,
+        backend: TelegramBackend::BotApi,
+        chat_id: -100,
+        size: 4,
+    };
+    let confirmed = db.begin_block_attempt(attempt(0)).await?;
+    db.begin_block_attempt(attempt(1)).await?;
+    let message = block(501, 4);
+    let id = db.confirm_block_attempt(&confirmed, &message).await?;
+    assert!(db.stale_blocks(now() + 7200, 10).await?.is_empty());
+    assert!(!db.queue_abandoned_block(id).await?);
+    assert_eq!(db.unknown_upload_attempts().await?, 0);
+    drop(db);
+
+    let db = Db::open(&path).await?;
+    assert_eq!(db.unknown_upload_attempts().await?, 1);
+    assert!(db.abort_upload(&upload.upload_id).await?);
+    assert_eq!(db.stale_blocks(now() + 7200, 10).await?[0].block_id, id);
+    assert!(db.queue_abandoned_block(id).await?);
+    assert!(db.begin_block_attempt(attempt(2)).await.is_err());
+    assert_eq!(db.unknown_upload_attempts().await?, 1);
     Ok(())
 }

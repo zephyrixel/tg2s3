@@ -1,5 +1,7 @@
 use super::{BlockSpec, UploadContext, UploadTask, UploadedBlock, uploaded_block};
+use crate::db::{BlockAttempt, Db};
 use crate::model::TelegramBackend;
+use crate::telegram::is_missing_message;
 use crate::telegram::{StoredDocument, UploadReader};
 use anyhow::{Result, anyhow, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -115,19 +117,20 @@ impl MessageCleanupGuard {
         }
     }
 
-    async fn cleanup(mut self) {
-        if let Err(error) = self
+    async fn cleanup(mut self) -> bool {
+        let result = self
             .telegram
             .delete_message_by_id(self.backend, self.chat_id, self.message_id)
-            .await
-        {
-            tracing::warn!(
-                message_id = self.message_id,
-                error = %error,
-                "failed to delete Telegram upload message"
-            );
-        }
+            .await;
         self.armed = false;
+        match result {
+            Ok(()) => true,
+            Err(error) if is_missing_message(&error) => true,
+            Err(error) => {
+                tracing::warn!(message_id = self.message_id, error = %error, "failed to delete Telegram upload message");
+                false
+            }
+        }
     }
 
     fn disarm(mut self) {
@@ -169,18 +172,34 @@ async fn upload_one(
         .acquire_owned()
         .await
         .map_err(|_| anyhow!("upload semaphore closed"))?;
-    let filename = format!(
-        "tg2s3-{}-{}-{}.part",
-        spec.upload_id, spec.part_number, spec.ordinal
-    );
-    let document = context
+    let attempt = context
+        .db
+        .begin_block_attempt(BlockAttempt {
+            upload_id: &spec.upload_id,
+            part_number: spec.part_number,
+            ordinal: spec.ordinal,
+            backend: context.telegram.active_backend(),
+            chat_id: context.config.chat_id,
+            size: i64::try_from(spec.size)?,
+        })
+        .await?;
+    let filename = format!("tg2s3-{attempt}.part");
+    let document = match context
         .telegram
         .upload_stream(reader, spec.size, &filename)
-        .await?;
+        .await
+    {
+        Ok(document) => document,
+        Err(error) => {
+            record_failure(&context.db, &attempt, false).await;
+            return Err(error.context("Telegram upload outcome could not be confirmed"));
+        }
+    };
     let message_cleanup =
         MessageCleanupGuard::new(&context.telegram, context.config.chat_id, &document);
     if document.file_size != 0 && document.file_size != spec.size as i64 {
-        message_cleanup.cleanup().await;
+        let remote_absent = message_cleanup.cleanup().await;
+        record_failure(&context.db, &attempt, remote_absent).await;
         bail!(
             "Telegram stored chunk with size {}, expected {}",
             document.file_size,
@@ -189,10 +208,11 @@ async fn upload_one(
     }
     let mut block = uploaded_block(spec.ordinal, spec.offset, spec.size as i64, document);
     let reference = block.to_block_ref(context.config.chat_id);
-    block.id = match context.db.add_staged_block(&reference).await {
+    block.id = match context.db.confirm_block_attempt(&attempt, &reference).await {
         Ok(id) => id,
         Err(error) => {
-            message_cleanup.cleanup().await;
+            let remote_absent = message_cleanup.cleanup().await;
+            record_failure(&context.db, &attempt, remote_absent).await;
             return Err(error);
         }
     };
@@ -201,4 +221,12 @@ async fn upload_one(
         .register(block.to_block_ref(context.config.chat_id));
     message_cleanup.disarm();
     Ok(block)
+}
+
+async fn record_failure(db: &Db, attempt: &str, remote_absent: bool) {
+    if let Err(error) = db.finish_failed_block_attempt(attempt, remote_absent).await {
+        // The original intent is already on disk, so process restart still
+        // surfaces it as unknown if this update cannot be written.
+        tracing::warn!(attempt, error = %error, "could not record Telegram upload outcome");
+    }
 }

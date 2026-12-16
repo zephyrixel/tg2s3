@@ -153,7 +153,7 @@ pub(crate) async fn cleanup_block_refs(
 
 async fn cleanup_untracked_block(db: &Db, telegram: &TelegramClient, reference: BlockRef) {
     let queued = if reference.id > 0 {
-        match db.queue_stale_block(reference.id).await {
+        match db.queue_released_block(reference.id).await {
             Ok(true) => true,
             Ok(false) => {
                 tracing::debug!(
@@ -166,9 +166,9 @@ async fn cleanup_untracked_block(db: &Db, telegram: &TelegramClient, reference: 
                 tracing::warn!(
                     block_id = reference.id,
                     error = %queue_error,
-                    "failed to queue Telegram orphan for GC"
+                    "failed to queue Telegram orphan for GC; not deleting"
                 );
-                false
+                return;
             }
         }
     } else {
@@ -198,7 +198,7 @@ async fn cleanup_untracked_block(db: &Db, telegram: &TelegramClient, reference: 
             if reference.id == 0 {
                 match db.add_staged_block(&reference).await {
                     Ok(id) => {
-                        if let Err(queue_error) = db.queue_stale_block(id).await {
+                        if let Err(queue_error) = db.queue_released_block(id).await {
                             tracing::warn!(
                                 block_id = id,
                                 error = %queue_error,

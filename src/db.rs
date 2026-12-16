@@ -1,3 +1,5 @@
+#[path = "db/attempts.rs"]
+mod attempts;
 #[path = "db/bucket.rs"]
 mod bucket;
 #[path = "db/gc.rs"]
@@ -21,6 +23,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
 
+pub(crate) use attempts::BlockAttempt;
 pub(crate) use object::ObjectRead;
 use std::time::Duration;
 
@@ -53,6 +56,12 @@ impl Db {
             .run(&pool)
             .await
             .context("run SQLite migrations")?;
+        // No prior sender survived acquiring the exclusive catalog lock.
+        sqlx::query(
+            "UPDATE telegram_upload_attempts SET state = 'unknown' WHERE state = 'sending'",
+        )
+        .execute(&pool)
+        .await?;
         Ok(Self {
             pool,
             _owner: Arc::new(owner),

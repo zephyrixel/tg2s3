@@ -113,6 +113,10 @@ async fn doctor(config: Config) -> Result<()> {
 async fn inspect(config: Config) -> Result<()> {
     let engine = bootstrap::prepare(config, false).await?;
     println!("database ready");
+    println!(
+        "Telegram upload attempts with unknown outcome: {}",
+        engine.db.unknown_upload_attempts().await?
+    );
     println!("SQLite integrity: {}", engine.db.integrity_check().await?);
     println!("buckets: {}", engine.db.list_buckets().await?.len());
     Ok(())
