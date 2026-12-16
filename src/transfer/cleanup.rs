@@ -152,69 +152,23 @@ pub(crate) async fn cleanup_block_refs(
 }
 
 async fn cleanup_untracked_block(db: &Db, telegram: &TelegramClient, reference: BlockRef) {
-    let queued = if reference.id > 0 {
-        match db.queue_released_block(reference.id).await {
-            Ok(true) => true,
-            Ok(false) => {
-                tracing::debug!(
-                    block_id = reference.id,
-                    "skipping Telegram cleanup because block is no longer staged"
-                );
-                return;
-            }
-            Err(queue_error) => {
-                tracing::warn!(
-                    block_id = reference.id,
-                    error = %queue_error,
-                    "failed to queue Telegram orphan for GC; not deleting"
-                );
-                return;
-            }
-        }
-    } else {
-        false
-    };
-    match telegram.delete_message(&reference).await {
-        Ok(()) => {
-            if queued {
-                if let Err(gc_error) = db.gc_success(reference.id).await {
-                    tracing::warn!(block_id = reference.id, error = %gc_error, "failed to remove deleted Telegram orphan record");
-                }
-            }
-        }
-        Err(error) if reference.id > 0 && is_missing_message(&error) => {
-            if queued {
-                if let Err(gc_error) = db.gc_success(reference.id).await {
-                    tracing::warn!(block_id = reference.id, error = %gc_error, "failed to remove deleted Telegram orphan record");
-                }
-            }
-        }
+    // Only the recorded, still-unattached block can be released here.
+    // Uploads with no recorded locator are handled by the send-intent journal.
+    match db.queue_released_block(reference.id).await {
+        Ok(true) => {}
+        Ok(false) => return,
         Err(error) => {
-            tracing::warn!(
-                message_id = reference.message_id,
-                error = %error,
-                "failed to delete Telegram upload; queueing it for GC"
-            );
-            if reference.id == 0 {
-                match db.add_staged_block(&reference).await {
-                    Ok(id) => {
-                        if let Err(queue_error) = db.queue_released_block(id).await {
-                            tracing::warn!(
-                                block_id = id,
-                                error = %queue_error,
-                                "failed to queue Telegram orphan for GC"
-                            );
-                        }
-                    }
-                    Err(db_error) => {
-                        tracing::error!(
-                            message_id = reference.message_id,
-                            error = %db_error,
-                            "failed to record Telegram orphan"
-                        );
-                    }
-                }
-            }
+            tracing::warn!(block_id = reference.id, error = %error, "failed to queue Telegram orphan; not deleting");
+            return;
         }
+    }
+    if let Err(error) = telegram.delete_message(&reference).await
+        && !is_missing_message(&error)
+    {
+        tracing::warn!(block_id = reference.id, error = %error, "Telegram orphan remains queued for GC");
+        return;
+    }
+    if let Err(error) = db.gc_success(reference.id).await {
+        tracing::warn!(block_id = reference.id, error = %error, "failed to remove deleted Telegram orphan record");
     }
 }

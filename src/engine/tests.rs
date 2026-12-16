@@ -919,5 +919,35 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     drop(stream);
     engine.run_gc(100).await?;
     wait_for_deletes(&delete_count, before + 1).await?;
+
+    let older = engine
+        .db
+        .add_staged_block(&BlockRef {
+            chat_id: -100,
+            message_id: 901,
+            ..foreign.clone()
+        })
+        .await?;
+    let newer = engine
+        .db
+        .add_staged_block(&BlockRef {
+            chat_id: -100,
+            message_id: 902,
+            ..foreign
+        })
+        .await?;
+    sqlx::query("UPDATE telegram_blocks SET created_at=0 WHERE id IN (?1,?2)")
+        .bind(older)
+        .bind(newer)
+        .execute(engine.db.pool())
+        .await?;
+    assert!(engine.db.queue_abandoned_block(older).await?);
+    let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(engine.run_gc(1).await?, 1);
+    assert_eq!(
+        delete_count.load(std::sync::atomic::Ordering::SeqCst),
+        before + 1
+    );
+    assert_eq!(engine.db.stale_blocks(now(), 10).await?[0].block_id, newer);
     Ok(())
 }

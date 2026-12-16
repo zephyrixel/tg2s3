@@ -12,18 +12,18 @@ impl Engine {
         let _gc_guard = self.gc_lock.lock().await;
         let timestamp = now();
         let _ = self.db.expire_uploads(timestamp - 7 * 24 * 3600).await?;
-        let mut processed = 0;
-        for stale in self.db.stale_blocks(timestamp - 3600, limit).await? {
-            if self.db.queue_abandoned_block(stale.block_id).await? {
-                processed += 1;
+        // Advance the durable queue before discovering new work; otherwise
+        // a full stale batch can repeatedly consume the entire GC budget.
+        let candidates = self.db.gc_candidates(timestamp, limit).await?;
+        let mut processed = self.process_gc_candidates(candidates, timestamp).await?;
+        let remaining = limit.saturating_sub(processed);
+        if remaining > 0 {
+            for stale in self.db.stale_blocks(timestamp - 3600, remaining).await? {
+                if self.db.queue_abandoned_block(stale.block_id).await? {
+                    processed += 1;
+                }
             }
         }
-        let remaining = limit.saturating_sub(processed);
-        if remaining == 0 {
-            return Ok(processed);
-        }
-        let candidates = self.db.gc_candidates(timestamp, remaining).await?;
-        processed += self.process_gc_candidates(candidates, timestamp).await?;
         Ok(processed)
     }
 

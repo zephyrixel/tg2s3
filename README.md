@@ -120,7 +120,7 @@ set +a
 cargo run -- serve
 ```
 
-Useful commands are `cargo run -- init`, `cargo run -- check`,
+Useful commands are `cargo run -- init`, `cargo run -- doctor`,
 `cargo run -- inspect`, and `cargo run -- gc`.
 
 ### grammers MTProto backend

@@ -141,10 +141,8 @@ fn reserve(
 }
 
 pub fn check_size(length: Option<i64>, max_size: i64) -> Result<()> {
-    if let Some(length) = length {
-        if length < 0 || length > max_size {
-            bail!(LimitError::EntityTooLarge);
-        }
+    if length.is_some_and(|length| length < 0 || length > max_size) {
+        bail!(LimitError::EntityTooLarge);
     }
     Ok(())
 }

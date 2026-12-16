@@ -128,6 +128,7 @@ impl Db {
              WHERE b.state = 'staged' AND b.created_at < ?1
                AND ob.block_id IS NULL AND pb.block_id IS NULL
                AND NOT EXISTS(SELECT 1 FROM multipart_uploads u WHERE u.upload_id = b.staging_upload_id)
+               AND NOT EXISTS(SELECT 1 FROM gc_queue q WHERE q.block_id = b.id)
              ORDER BY b.created_at, b.id LIMIT ?2",
         )
         .bind(before)
