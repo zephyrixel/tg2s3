@@ -1,7 +1,7 @@
+use crate::block_store::SharedBlockStore;
 use crate::config::Config;
 use crate::db::Db;
 use crate::limits::TransferLimits;
-use crate::telegram::TelegramClient;
 use anyhow::Result;
 use bytes::Bytes;
 use futures_util::Stream;
@@ -33,7 +33,7 @@ pub struct StorageInspection {
 #[derive(Clone)]
 pub struct Engine {
     db: Db,
-    telegram: TelegramClient,
+    telegram: SharedBlockStore,
     config: Arc<Config>,
     limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
@@ -42,10 +42,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(
+    pub(crate) fn new(
         config: Config,
         db: Db,
-        telegram: TelegramClient,
+        telegram: SharedBlockStore,
         retained_spool_bytes: u64,
     ) -> Self {
         let limits = Arc::new(TransferLimits::new(&config, retained_spool_bytes));

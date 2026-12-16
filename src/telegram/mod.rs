@@ -3,30 +3,16 @@ mod download;
 mod grammers;
 mod session;
 
+use crate::block_store::BlockStore;
 use crate::config::Config;
 use crate::model::{BlockRef, TelegramBackend};
 use anyhow::{Result, anyhow, bail};
-use bytes::Bytes;
-use futures_util::Stream;
-use std::pin::Pin;
+use futures_util::future::BoxFuture;
 use std::sync::Arc;
-use tokio::io::AsyncRead;
 
 pub use bot_api::{BotApiClient, ChatCheck};
 
-pub type UploadReader = Pin<Box<dyn AsyncRead + Send + Unpin + 'static>>;
-pub type DownloadStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + 'static>>;
-
-#[derive(Clone, Debug)]
-pub struct StoredDocument {
-    pub backend: TelegramBackend,
-    pub message_id: i64,
-    pub document_id: Option<i64>,
-    pub file_id: String,
-    pub file_unique_id: String,
-    pub file_size: i64,
-    pub message_date: i64,
-}
+pub use crate::block_store::{DownloadStream, StoredDocument, UploadReader};
 
 #[derive(Clone)]
 pub struct TelegramClient {
@@ -174,6 +160,62 @@ impl TelegramClient {
                     .await
             }
         }
+    }
+}
+
+impl BlockStore for TelegramClient {
+    fn active_backend(&self) -> TelegramBackend {
+        self.active_backend
+    }
+
+    fn ensure_storage_chat(&self, chat_id: i64) -> Result<()> {
+        TelegramClient::ensure_storage_chat(self, chat_id)
+    }
+
+    fn upload_stream<'a>(
+        &'a self,
+        reader: UploadReader,
+        size: u64,
+        filename: &'a str,
+    ) -> BoxFuture<'a, Result<StoredDocument>> {
+        Box::pin(TelegramClient::upload_stream(self, reader, size, filename))
+    }
+
+    fn download_stream<'a>(
+        &'a self,
+        block: &'a BlockRef,
+        start: i64,
+        end: i64,
+    ) -> BoxFuture<'a, Result<DownloadStream>> {
+        Box::pin(TelegramClient::download_stream(self, block, start, end))
+    }
+
+    fn delete_message_by_id(
+        &self,
+        backend: TelegramBackend,
+        chat_id: i64,
+        message_id: i64,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            match TelegramClient::delete_message_by_id(self, backend, chat_id, message_id).await {
+                Err(error) if is_missing_message(&error) => Ok(()),
+                result => result,
+            }
+        })
+    }
+
+    fn delete_messages<'a>(
+        &'a self,
+        backend: TelegramBackend,
+        chat_id: i64,
+        message_ids: &'a [i64],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(TelegramClient::delete_messages(
+            self,
+            backend,
+            chat_id,
+            message_ids,
+        ))
     }
 }
 

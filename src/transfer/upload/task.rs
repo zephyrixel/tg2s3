@@ -1,8 +1,7 @@
 use super::{BlockSpec, UploadContext, UploadTask, UploadedBlock, uploaded_block};
+use crate::block_store::{SharedBlockStore, StoredDocument, UploadReader};
 use crate::db::{BlockAttempt, Db};
 use crate::model::TelegramBackend;
-use crate::telegram::is_missing_message;
-use crate::telegram::{StoredDocument, UploadReader};
 use anyhow::{Result, anyhow, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::path::PathBuf;
@@ -95,7 +94,7 @@ fn spawn_upload_task(context: UploadContext, spec: BlockSpec, reader: UploadRead
 }
 
 struct MessageCleanupGuard {
-    telegram: crate::telegram::TelegramClient,
+    telegram: SharedBlockStore,
     backend: TelegramBackend,
     chat_id: i64,
     message_id: i64,
@@ -103,11 +102,7 @@ struct MessageCleanupGuard {
 }
 
 impl MessageCleanupGuard {
-    fn new(
-        telegram: &crate::telegram::TelegramClient,
-        chat_id: i64,
-        document: &StoredDocument,
-    ) -> Self {
+    fn new(telegram: &SharedBlockStore, chat_id: i64, document: &StoredDocument) -> Self {
         Self {
             telegram: telegram.clone(),
             backend: document.backend,
@@ -125,7 +120,6 @@ impl MessageCleanupGuard {
         self.armed = false;
         match result {
             Ok(()) => true,
-            Err(error) if is_missing_message(&error) => true,
             Err(error) => {
                 tracing::warn!(message_id = self.message_id, error = %error, "failed to delete Telegram upload message");
                 false

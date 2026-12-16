@@ -8,12 +8,12 @@ mod task;
 #[path = "upload/tests.rs"]
 mod tests;
 
+use crate::block_store::{SharedBlockStore, StoredDocument};
 use crate::config::Config;
 use crate::db::Db;
 use crate::engine::WriteStream;
 use crate::limits::TransferLimits;
 use crate::model::{BlockRef, PartRecord, TelegramBackend};
-use crate::telegram::{StoredDocument, TelegramClient};
 use anyhow::{Result, anyhow};
 use md5::Digest;
 use std::path::Path;
@@ -60,7 +60,7 @@ pub(super) type UploadTask = JoinHandle<Result<UploadedBlock>>;
 #[derive(Clone)]
 pub(crate) struct UploadContext {
     db: Db,
-    telegram: TelegramClient,
+    telegram: SharedBlockStore,
     config: Arc<Config>,
     limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
@@ -70,7 +70,7 @@ pub(crate) struct UploadContext {
 impl UploadContext {
     pub(crate) fn new(
         db: &Db,
-        telegram: &TelegramClient,
+        telegram: &SharedBlockStore,
         config: Arc<Config>,
         limits: Arc<TransferLimits>,
         upload_slots: Arc<Semaphore>,

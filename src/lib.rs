@@ -1,4 +1,5 @@
 pub mod auth;
+mod block_store;
 pub mod bootstrap;
 pub mod config;
 pub mod db;

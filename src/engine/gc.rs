@@ -1,7 +1,6 @@
 use super::{Engine, now};
 use crate::config::MAX_GC_LIMIT;
 use crate::model::{BlockRef, GarbageRecord, TelegramBackend};
-use crate::telegram::is_missing_message;
 use anyhow::{Result, bail};
 
 impl Engine {
@@ -150,9 +149,6 @@ impl Engine {
         let block = candidate.as_block_ref();
         match self.telegram.delete_message(&block).await {
             Ok(()) => self.db.gc_success(candidate.block_id).await?,
-            Err(error) if is_missing_message(&error) => {
-                self.db.gc_success(candidate.block_id).await?;
-            }
             Err(error) => {
                 self.db
                     .gc_failure(candidate.block_id, &error.to_string(), timestamp + 300)

@@ -50,5 +50,10 @@ pub async fn prepare(config: Config, verify_telegram: bool) -> Result<Engine> {
     for bucket in &config.init_buckets {
         db.create_bucket(bucket).await?;
     }
-    Ok(Engine::new(config, db, telegram, retained_spool_bytes))
+    Ok(Engine::new(
+        config,
+        db,
+        std::sync::Arc::new(telegram),
+        retained_spool_bytes,
+    ))
 }

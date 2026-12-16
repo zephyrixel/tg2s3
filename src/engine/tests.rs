@@ -3,6 +3,7 @@ use super::*;
 use crate::config::Config;
 use crate::db::Db;
 use crate::model::{BlockRef, ObjectCondition, ObjectMetadata, ObjectRecord, TelegramBackend};
+use crate::telegram::TelegramClient;
 use anyhow::{Context, Result, anyhow};
 use axum::body::Body;
 use axum::extract::State;
@@ -301,7 +302,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let db = Db::open(&config.db_path).await?;
     db.create_bucket("bucket").await?;
     let telegram = TelegramClient::new(&config)?;
-    let engine = Engine::new(config, db, telegram, 0);
+    let engine = Engine::new(config, db, Arc::new(telegram), 0);
 
     let source_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release_source = Arc::new(Notify::new());

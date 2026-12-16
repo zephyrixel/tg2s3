@@ -1,7 +1,7 @@
 use super::upload::UploadedBlock;
+use crate::block_store::SharedBlockStore;
 use crate::db::Db;
 use crate::model::BlockRef;
-use crate::telegram::{TelegramClient, is_missing_message};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn references_for_uploaded(chat_id: i64, uploaded: &[UploadedBlock]) -> Vec<BlockRef> {
@@ -16,7 +16,7 @@ pub(crate) fn references_for_uploaded(chat_id: i64, uploaded: &[UploadedBlock]) 
 pub(crate) struct UploadCleanup {
     state: Arc<Mutex<CleanupState>>,
     db: Db,
-    telegram: TelegramClient,
+    telegram: SharedBlockStore,
 }
 
 struct CleanupState {
@@ -25,7 +25,7 @@ struct CleanupState {
 }
 
 impl UploadCleanup {
-    pub(crate) fn new(db: &Db, telegram: &TelegramClient) -> Self {
+    pub(crate) fn new(db: &Db, telegram: &SharedBlockStore) -> Self {
         Self {
             state: Arc::new(Mutex::new(CleanupState {
                 closed: false,
@@ -105,7 +105,7 @@ pub(crate) struct UploadCleanupGuard {
 }
 
 impl UploadCleanupGuard {
-    pub(crate) fn new(db: &Db, telegram: &TelegramClient) -> Self {
+    pub(crate) fn new(db: &Db, telegram: &SharedBlockStore) -> Self {
         Self {
             cleanup: UploadCleanup::new(db, telegram),
             armed: true,
@@ -143,7 +143,7 @@ impl Drop for UploadCleanupGuard {
 
 pub(crate) async fn cleanup_block_refs(
     db: &Db,
-    telegram: &TelegramClient,
+    telegram: &SharedBlockStore,
     references: Vec<BlockRef>,
 ) {
     for reference in references {
@@ -151,7 +151,7 @@ pub(crate) async fn cleanup_block_refs(
     }
 }
 
-async fn cleanup_untracked_block(db: &Db, telegram: &TelegramClient, reference: BlockRef) {
+async fn cleanup_untracked_block(db: &Db, telegram: &SharedBlockStore, reference: BlockRef) {
     // Only the recorded, still-unattached block can be released here.
     // Uploads with no recorded locator are handled by the send-intent journal.
     match db.queue_released_block(reference.id).await {
@@ -162,9 +162,7 @@ async fn cleanup_untracked_block(db: &Db, telegram: &TelegramClient, reference: 
             return;
         }
     }
-    if let Err(error) = telegram.delete_message(&reference).await
-        && !is_missing_message(&error)
-    {
+    if let Err(error) = telegram.delete_message(&reference).await {
         tracing::warn!(block_id = reference.id, error = %error, "Telegram orphan remains queued for GC");
         return;
     }
