@@ -23,6 +23,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::form_urlencoded;
 use uuid::Uuid;
 
+mod body;
 mod list;
 mod multipart;
 mod object;
@@ -198,6 +199,14 @@ async fn dispatch(
     if method == Method::OPTIONS {
         return Ok(empty_response(StatusCode::NO_CONTENT));
     }
+    let body = if matches!(method, Method::PUT | Method::POST | Method::DELETE) {
+        let streamed = method == Method::PUT
+            && target.key.is_some()
+            && !headers.contains_key("x-amz-copy-source");
+        body::attest_payload(&headers, body, streamed).await?
+    } else {
+        body
+    };
     if target.bucket.is_none() {
         return match method {
             Method::GET => list_buckets(&state.engine).await,
@@ -846,6 +855,7 @@ const S3_ERRORS: &[(&str, StatusCode)] = &[
     ("BucketNotEmpty", StatusCode::CONFLICT),
     ("EntityTooSmall", StatusCode::BAD_REQUEST),
     ("IncompleteBody", StatusCode::BAD_REQUEST),
+    ("XAmzContentSHA256Mismatch", StatusCode::BAD_REQUEST),
     ("InvalidPartOrder", StatusCode::BAD_REQUEST),
     ("InvalidPart", StatusCode::BAD_REQUEST),
     ("InvalidRequest", StatusCode::BAD_REQUEST),

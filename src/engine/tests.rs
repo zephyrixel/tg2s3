@@ -843,5 +843,33 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].chat_id, foreign.chat_id);
     assert_eq!(retained[0].attempts, 1);
+
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(b"expected"));
+    let signed_endpoint = format!("http://{s3_address}/bucket/content-check");
+    let put = |body| {
+        client
+            .put(&signed_endpoint)
+            .header("x-amz-content-sha256", &digest)
+            .body(body)
+            .send()
+    };
+    assert_eq!(put("expected").await?.status(), StatusCode::OK);
+    let mismatch = put("not-same").await?;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert!(mismatch.text().await?.contains("XAmzContentSHA256Mismatch"));
+    assert_eq!(
+        client
+            .delete(&signed_endpoint)
+            .header("x-amz-content-sha256", &digest)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client.get(&signed_endpoint).send().await?.bytes().await?,
+        "expected"
+    );
     Ok(())
 }
