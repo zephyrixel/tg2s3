@@ -31,6 +31,7 @@ pub struct StoredDocument {
 #[derive(Clone)]
 pub struct TelegramClient {
     active_backend: TelegramBackend,
+    chat_id: i64,
     bot_api: BotApiClient,
     grammers: Option<Arc<grammers::GrammersClient>>,
 }
@@ -39,6 +40,7 @@ impl TelegramClient {
     pub fn new(config: &Config) -> Result<Self> {
         Ok(Self {
             active_backend: config.telegram_backend,
+            chat_id: config.chat_id,
             bot_api: BotApiClient::new(config)?,
             grammers: None,
         })
@@ -55,9 +57,17 @@ impl TelegramClient {
         }
         Ok(Self {
             active_backend: config.telegram_backend,
+            chat_id: config.chat_id,
             bot_api: BotApiClient::new(config)?,
             grammers,
         })
+    }
+
+    pub fn ensure_storage_chat(&self, chat_id: i64) -> Result<()> {
+        if chat_id != self.chat_id {
+            bail!("block belongs to a different Telegram storage chat");
+        }
+        Ok(())
     }
 
     pub fn active_backend(&self) -> TelegramBackend {
@@ -105,6 +115,7 @@ impl TelegramClient {
         start: i64,
         end: i64,
     ) -> Result<DownloadStream> {
+        self.ensure_storage_chat(block.chat_id)?;
         match block.backend {
             TelegramBackend::BotApi => {
                 self.bot_api
@@ -122,23 +133,17 @@ impl TelegramClient {
     }
 
     pub async fn delete_message(&self, block: &BlockRef) -> Result<()> {
-        match block.backend {
-            TelegramBackend::BotApi => self.bot_api.delete_message(block.message_id).await,
-            TelegramBackend::Grammers => {
-                self.grammers
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("grammers backend is not initialized"))?
-                    .delete_message(block.message_id)
-                    .await
-            }
-        }
+        self.delete_message_by_id(block.backend, block.chat_id, block.message_id)
+            .await
     }
 
     pub async fn delete_message_by_id(
         &self,
         backend: TelegramBackend,
+        chat_id: i64,
         message_id: i64,
     ) -> Result<()> {
+        self.ensure_storage_chat(chat_id)?;
         match backend {
             TelegramBackend::BotApi => self.bot_api.delete_message(message_id).await,
             TelegramBackend::Grammers => {
@@ -155,8 +160,10 @@ impl TelegramClient {
     pub async fn delete_messages(
         &self,
         backend: TelegramBackend,
+        chat_id: i64,
         message_ids: &[i64],
     ) -> Result<()> {
+        self.ensure_storage_chat(chat_id)?;
         match backend {
             TelegramBackend::BotApi => self.bot_api.delete_messages(message_ids).await,
             TelegramBackend::Grammers => {

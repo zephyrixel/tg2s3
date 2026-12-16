@@ -174,10 +174,7 @@ async fn cleanup_untracked_block(db: &Db, telegram: &TelegramClient, reference: 
     } else {
         false
     };
-    match telegram
-        .delete_message_by_id(reference.backend, reference.message_id)
-        .await
-    {
+    match telegram.delete_message(&reference).await {
         Ok(()) => {
             if queued {
                 if let Err(gc_error) = db.gc_success(reference.id).await {

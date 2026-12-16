@@ -221,7 +221,13 @@ impl BotApiClient {
             .text("chat_id", self.chat_id.to_string())
             .text("disable_notification", "true")
             .part("document", document);
-        let response = self.client.post(&api_url).multipart(form).send().await?;
+        let response = self
+            .client
+            .post(&api_url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let message: Message = self.decode(response, "sendDocument").await?;
         let document = match message.document {
             Some(document) => document,
@@ -311,7 +317,7 @@ impl BotApiClient {
         };
         let source = response
             .bytes_stream()
-            .map(|result| result.map_err(anyhow::Error::new));
+            .map(|result| result.map_err(|error| anyhow::Error::new(error.without_url())));
         Ok(exact_range_stream(source, skip, expected))
     }
 
@@ -387,7 +393,10 @@ impl BotApiClient {
         method: &str,
     ) -> Result<T> {
         let status = response.status();
-        let body = response.bytes().await?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let envelope: ApiEnvelope<T> = match serde_json::from_slice(&body) {
             Ok(envelope) => envelope,
             Err(error) if !status.is_success() => {

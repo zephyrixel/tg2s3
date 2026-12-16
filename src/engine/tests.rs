@@ -808,5 +808,40 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         reqwest::StatusCode::NO_CONTENT
     );
     wait_for_deletes(&delete_count, delete_count_before_shared_copy_delete + 1).await?;
+
+    // A different chat can have the same numeric message ID. Never let the
+    // current adapter issue a download or a physical GC for that locator.
+    let mut foreign = BlockRef {
+        id: 0,
+        ordinal: 0,
+        offset: 0,
+        size: 1,
+        chat_id: -200,
+        message_id: 1,
+        backend: TelegramBackend::BotApi,
+        document_id: None,
+        file_id: "file-1".to_string(),
+        file_unique_id: "foreign".to_string(),
+        message_date: now(),
+    };
+    foreign.id = engine.db.add_staged_block(&foreign).await?;
+    assert!(engine.db.queue_stale_block(foreign.id).await?);
+    assert!(
+        engine
+            .telegram
+            .download_stream(&foreign, 0, 0)
+            .await
+            .is_err()
+    );
+    let before_foreign_gc = delete_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(engine.run_gc(100).await?, 1);
+    assert_eq!(
+        delete_count.load(std::sync::atomic::Ordering::SeqCst),
+        before_foreign_gc
+    );
+    let retained = engine.db.gc_candidates(now() + 301, 10).await?;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].chat_id, foreign.chat_id);
+    assert_eq!(retained[0].attempts, 1);
     Ok(())
 }

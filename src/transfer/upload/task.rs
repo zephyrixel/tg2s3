@@ -95,15 +95,21 @@ fn spawn_upload_task(context: UploadContext, spec: BlockSpec, reader: UploadRead
 struct MessageCleanupGuard {
     telegram: crate::telegram::TelegramClient,
     backend: TelegramBackend,
+    chat_id: i64,
     message_id: i64,
     armed: bool,
 }
 
 impl MessageCleanupGuard {
-    fn new(telegram: &crate::telegram::TelegramClient, document: &StoredDocument) -> Self {
+    fn new(
+        telegram: &crate::telegram::TelegramClient,
+        chat_id: i64,
+        document: &StoredDocument,
+    ) -> Self {
         Self {
             telegram: telegram.clone(),
             backend: document.backend,
+            chat_id,
             message_id: document.message_id,
             armed: true,
         }
@@ -112,7 +118,7 @@ impl MessageCleanupGuard {
     async fn cleanup(mut self) {
         if let Err(error) = self
             .telegram
-            .delete_message_by_id(self.backend, self.message_id)
+            .delete_message_by_id(self.backend, self.chat_id, self.message_id)
             .await
         {
             tracing::warn!(
@@ -136,6 +142,7 @@ impl Drop for MessageCleanupGuard {
         }
         let telegram = self.telegram.clone();
         let backend = self.backend;
+        let chat_id = self.chat_id;
         let message_id = self.message_id;
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             tracing::error!(
@@ -145,7 +152,7 @@ impl Drop for MessageCleanupGuard {
             return;
         };
         handle.spawn(async move {
-            if let Err(error) = telegram.delete_message_by_id(backend, message_id).await {
+            if let Err(error) = telegram.delete_message_by_id(backend, chat_id, message_id).await {
                 tracing::warn!(message_id, error = %error, "failed to delete Telegram upload message");
             }
         });
@@ -170,7 +177,8 @@ async fn upload_one(
         .telegram
         .upload_stream(reader, spec.size, &filename)
         .await?;
-    let message_cleanup = MessageCleanupGuard::new(&context.telegram, &document);
+    let message_cleanup =
+        MessageCleanupGuard::new(&context.telegram, context.config.chat_id, &document);
     if document.file_size != 0 && document.file_size != spec.size as i64 {
         message_cleanup.cleanup().await;
         bail!(

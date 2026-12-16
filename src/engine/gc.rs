@@ -77,6 +77,13 @@ impl Engine {
         let mut processed = 0;
         let mut groups: Vec<(TelegramBackend, Vec<GarbageRecord>)> = Vec::new();
         for candidate in candidates {
+            if let Err(error) = self.telegram.ensure_storage_chat(candidate.chat_id) {
+                self.db
+                    .gc_failure(candidate.block_id, &error.to_string(), timestamp + 300)
+                    .await?;
+                processed += 1;
+                continue;
+            }
             if bot_api_delete_window_expired(candidate.backend, candidate.message_date, timestamp) {
                 self.db
                     .gc_orphan(candidate.block_id, "Telegram deleteMessage 48 hour limit")
@@ -108,7 +115,12 @@ impl Engine {
     ) -> Result<usize> {
         if group.len() > 1 {
             let message_ids: Vec<i64> = group.iter().map(|record| record.message_id).collect();
-            match self.telegram.delete_messages(backend, &message_ids).await {
+            // All candidates have been checked against the configured chat.
+            match self
+                .telegram
+                .delete_messages(backend, group[0].chat_id, &message_ids)
+                .await
+            {
                 Ok(()) => {
                     let mut processed = 0;
                     for candidate in group {

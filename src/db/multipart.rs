@@ -1,5 +1,5 @@
 use crate::model::{BlockRef, ObjectCondition, ObjectRecord, PartRecord, UploadRecord};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
