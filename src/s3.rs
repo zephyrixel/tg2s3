@@ -258,7 +258,7 @@ async fn dispatch_bucket(
     }
     if query_has(query, "uploads") {
         return match method {
-            Method::GET => list_multipart_uploads(&state.engine, bucket).await,
+            Method::GET => list_multipart_uploads(&state.engine, bucket, query).await,
             _ => Err(anyhow!("MethodNotAllowed")),
         };
     }
@@ -356,7 +356,7 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
             bail!("NoSuchUpload");
         }
         return match method {
-            Method::GET => list_parts(&state.engine, upload_id).await,
+            Method::GET => list_parts(&state.engine, bucket, key, &upload_id, query).await,
             Method::PUT => {
                 if headers.contains_key("x-amz-copy-source") {
                     // UploadPartCopy has no request body; treating it as a

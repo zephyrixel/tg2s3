@@ -1,5 +1,6 @@
 use crate::model::{
-    BlockRef, MultipartCompletion, ObjectCondition, ObjectRecord, PartRecord, UploadRecord,
+    BlockRef, MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord,
+    UploadListing, UploadRecord, key_successor,
 };
 use anyhow::{Result, bail};
 use sqlx::Row;
@@ -45,26 +46,78 @@ impl Db {
         row.map(upload_from_row).transpose()
     }
 
-    pub async fn list_uploads(&self, bucket: &str, key: Option<&str>) -> Result<Vec<UploadRecord>> {
-        let rows = if let Some(key) = key {
-            sqlx::query(
-                "SELECT upload_id, bucket, object_key, metadata_json, kind, created_at
-                 FROM multipart_uploads WHERE bucket = ?1 AND object_key = ?2 ORDER BY created_at",
-            )
-            .bind(bucket)
-            .bind(key)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT upload_id, bucket, object_key, metadata_json, kind, created_at
-                 FROM multipart_uploads WHERE bucket = ?1 ORDER BY created_at",
-            )
-            .bind(bucket)
-            .fetch_all(&self.pool)
-            .await?
-        };
-        rows.into_iter().map(upload_from_row).collect()
+    pub(crate) async fn part_page(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload: &str,
+        marker: i32,
+        limit: usize,
+    ) -> Result<Vec<PartListing>> {
+        // A left join preserves an existing empty upload, while a missing
+        // upload still yields no rows. No block data is read for listing.
+        let rows = sqlx::query(
+            "SELECT p.part_number, p.size, p.etag, COALESCE(p.modified_at, u.created_at) AS modified_at
+             FROM multipart_uploads u LEFT JOIN multipart_parts p
+               ON p.upload_id = u.upload_id AND p.part_number > ?4
+             WHERE u.upload_id = ?1 AND u.bucket = ?2 AND u.object_key = ?3
+               AND u.kind = 'multipart'
+             ORDER BY p.part_number LIMIT ?5",
+        )
+        .bind(upload).bind(bucket).bind(key).bind(marker).bind(i64::try_from(limit.max(1))?)
+        .fetch_all(&self.pool).await?;
+        if rows.is_empty() {
+            bail!("NoSuchUpload");
+        }
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let number: Option<i32> = row.get("part_number");
+                number.map(|number| PartListing {
+                    number,
+                    size: row.get("size"),
+                    etag: row.get("etag"),
+                    modified_at: row.get("modified_at"),
+                })
+            })
+            .collect())
+    }
+
+    pub(crate) async fn scan_multipart_uploads(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        lower: &str,
+        inclusive: bool,
+        after_upload: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UploadListing>> {
+        let upper = key_successor(prefix);
+        let rows = sqlx::query(
+            "SELECT object_key, upload_id, created_at FROM multipart_uploads
+             WHERE bucket = ?1 AND kind = 'multipart'
+               AND object_key >= ?2 AND (?3 IS NULL OR object_key < ?3)
+               AND object_key >= ?4
+               AND (object_key > ?4 OR ?5 OR upload_id > ?6)
+             ORDER BY object_key, upload_id LIMIT ?7",
+        )
+        .bind(bucket)
+        .bind(prefix)
+        .bind(upper)
+        .bind(lower)
+        .bind(inclusive)
+        .bind(after_upload)
+        .bind(i64::try_from(limit)?)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| UploadListing {
+                key: row.get("object_key"),
+                upload_id: row.get("upload_id"),
+                created_at: row.get("created_at"),
+            })
+            .collect())
     }
 
     pub async fn replace_part(
@@ -118,13 +171,14 @@ impl Db {
             }
         }
         sqlx::query(
-            "INSERT INTO multipart_parts(upload_id, part_number, size, etag)
-             VALUES(?1, ?2, ?3, ?4)",
+            "INSERT INTO multipart_parts(upload_id, part_number, size, etag, modified_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
         )
         .bind(upload_id)
         .bind(part_number)
         .bind(size)
         .bind(etag)
+        .bind(now())
         .execute(&mut *tx)
         .await?;
         for (ordinal, block) in block_ids.iter().enumerate() {

@@ -236,6 +236,17 @@ pub(super) struct ListPartsResult {
     pub(super) key: String,
     #[serde(rename = "UploadId")]
     pub(super) upload_id: String,
+    #[serde(rename = "PartNumberMarker")]
+    pub(super) marker: i32,
+    #[serde(
+        rename = "NextPartNumberMarker",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) next_marker: Option<i32>,
+    #[serde(rename = "MaxParts")]
+    pub(super) max_parts: usize,
+    #[serde(rename = "IsTruncated")]
+    pub(super) is_truncated: bool,
     #[serde(rename = "Part", default)]
     pub(super) parts: Vec<PartXml>,
 }
@@ -256,6 +267,26 @@ pub(super) struct PartXml {
 pub(super) struct ListMultipartUploadsResult {
     #[serde(rename = "Bucket")]
     pub(super) bucket: String,
+    #[serde(rename = "Prefix")]
+    pub(super) prefix: String,
+    #[serde(rename = "Delimiter", skip_serializing_if = "Option::is_none")]
+    pub(super) delimiter: Option<String>,
+    #[serde(rename = "EncodingType", skip_serializing_if = "Option::is_none")]
+    pub(super) encoding_type: Option<&'static str>,
+    #[serde(rename = "KeyMarker")]
+    pub(super) key_marker: String,
+    #[serde(rename = "UploadIdMarker")]
+    pub(super) upload_id_marker: String,
+    #[serde(rename = "NextKeyMarker", skip_serializing_if = "Option::is_none")]
+    pub(super) next_key_marker: Option<String>,
+    #[serde(rename = "NextUploadIdMarker", skip_serializing_if = "Option::is_none")]
+    pub(super) next_upload_id_marker: Option<String>,
+    #[serde(rename = "MaxUploads")]
+    pub(super) max_uploads: usize,
+    #[serde(rename = "IsTruncated")]
+    pub(super) is_truncated: bool,
+    #[serde(rename = "CommonPrefixes", default)]
+    pub(super) common_prefixes: Vec<CommonPrefix>,
     #[serde(rename = "Upload", default)]
     pub(super) uploads: Vec<UploadXml>,
 }

@@ -3,7 +3,7 @@ use super::xml::{
 };
 use super::{format_time, query_value, quoted};
 use crate::engine::Engine;
-use crate::model::key_successor;
+use crate::model::{common_prefix, key_successor};
 use anyhow::{Result, anyhow, bail};
 use axum::response::Response;
 use base64::Engine as _;
@@ -182,13 +182,4 @@ pub(super) async fn list_objects(
         contents,
         common_prefixes,
     })
-}
-
-fn common_prefix(key: &str, prefix: &str, delimiter: &str) -> Option<String> {
-    if delimiter.is_empty() {
-        return None;
-    }
-    let rest = key.strip_prefix(prefix).unwrap_or(key);
-    rest.find(delimiter)
-        .map(|index| format!("{}{}", prefix, &rest[..index + delimiter.len()]))
 }

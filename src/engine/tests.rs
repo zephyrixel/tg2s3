@@ -751,6 +751,24 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             .status(),
         reqwest::StatusCode::OK
     );
+    let first_parts = client
+        .get(format!("{multipart_base}?uploadId={upload_id}&max-parts=1"))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(first_parts.contains("<NextPartNumberMarker>1</NextPartNumberMarker>"));
+    assert!(!first_parts.contains("<PartNumber>2</PartNumber>"));
+    let second_parts = client
+        .get(format!(
+            "{multipart_base}?uploadId={upload_id}&max-parts=1&part-number-marker=1"
+        ))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(second_parts.contains("<PartNumber>2</PartNumber>"));
+    assert!(second_parts.contains("<IsTruncated>false</IsTruncated>"));
     let delete_count_before_complete = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     // UploadPartCopy is unsupported and must not silently create a part.
     assert_eq!(
@@ -998,5 +1016,59 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         before + 1
     );
     assert_eq!(engine.db.stale_blocks(now(), 10).await?[0].block_id, newer);
+
+    let mut ids = Vec::new();
+    for key in [
+        "page/folder/a",
+        "page/folder/b",
+        "page/item%20a",
+        "page/item%20a",
+    ] {
+        let xml = client
+            .post(format!("http://{s3_address}/bucket/{key}?uploads"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        if key.contains("item") {
+            let id = xml
+                .split("<UploadId>")
+                .nth(1)
+                .and_then(|part| part.split("</UploadId>").next())
+                .context("missing upload ID")?
+                .to_string();
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    let listing = format!(
+        "http://{s3_address}/bucket?uploads&prefix=page%2F&delimiter=%2F&max-uploads=1&encoding-type=url"
+    );
+    let first = client.get(&listing).send().await?.text().await?;
+    assert!(first.contains("<NextKeyMarker>page%2Ffolder%2F</NextKeyMarker>"));
+    assert!(!first.contains("<Upload>"));
+    let second = client
+        .get(format!("{listing}&key-marker=page%2Ffolder%2F"))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(second.contains(&format!(
+        "<NextUploadIdMarker>{}</NextUploadIdMarker>",
+        ids[0]
+    )));
+    assert!(second.contains("<Key>page%2Fitem%20a</Key>"));
+    let third = client
+        .get(format!(
+            "{listing}&key-marker=page%2Fitem%20a&upload-id-marker={}",
+            ids[0]
+        ))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(third.contains(&format!("<UploadId>{}</UploadId>", ids[1])));
+    assert!(!third.contains(&format!("<UploadId>{}</UploadId>", ids[0])));
+    assert!(third.contains("<IsTruncated>false</IsTruncated>"));
     Ok(())
 }

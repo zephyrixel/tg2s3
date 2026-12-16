@@ -1,7 +1,8 @@
 use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART, now};
 use crate::limits::check_size;
 use crate::model::{
-    MultipartCompletion, ObjectCondition, ObjectMetadata, PartRecord, UploadRecord, normalize_etag,
+    MultipartCompletion, MultipartPage, MultipartSearch, ObjectCondition, ObjectMetadata,
+    PartListing, PartRecord, UploadRecord, common_prefix, key_successor, normalize_etag,
 };
 use anyhow::{Result, anyhow, bail};
 use axum::body::Body;
@@ -195,16 +196,99 @@ impl Engine {
         })
     }
 
-    pub async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartRecord>> {
-        if self.db.get_upload(upload_id).await?.is_none() {
-            bail!("NoSuchUpload");
+    pub(crate) async fn list_parts(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload: &str,
+        marker: i32,
+        limit: usize,
+    ) -> Result<Vec<PartListing>> {
+        let mut parts = self
+            .db
+            .part_page(bucket, key, upload, marker, limit.saturating_add(1))
+            .await?;
+        if limit == 0 {
+            parts.clear();
         }
-        self.db.get_parts(upload_id, false).await
+        Ok(parts)
     }
 
-    pub async fn list_uploads(&self, bucket: &str, key: Option<&str>) -> Result<Vec<UploadRecord>> {
+    pub(crate) async fn list_uploads(
+        &self,
+        bucket: &str,
+        request: MultipartSearch<'_>,
+    ) -> Result<MultipartPage> {
         self.require_bucket(bucket).await?;
-        self.db.list_uploads(bucket, key).await
+        let mut page = MultipartPage {
+            uploads: Vec::new(),
+            common_prefixes: Vec::new(),
+            next: None,
+        };
+        if request.limit == 0 {
+            return Ok(page);
+        }
+        let mut lower = request.marker.to_string();
+        let mut after_id = request.upload_id_marker.map(str::to_owned);
+        let mut inclusive = false;
+        let mut last = None;
+        const BATCH: usize = 128;
+        'fetch: loop {
+            let rows = self
+                .db
+                .scan_multipart_uploads(
+                    bucket,
+                    request.prefix,
+                    &lower,
+                    inclusive,
+                    after_id.as_deref(),
+                    BATCH,
+                )
+                .await?;
+            let count = rows.len();
+            for upload in rows {
+                // The previous row may have jumped beyond an entire prefix
+                // within this batch. Do not re-emit it on the next iteration.
+                if upload.key < lower
+                    || (upload.key == lower
+                        && !inclusive
+                        && after_id.as_ref().is_none_or(|id| upload.upload_id <= *id))
+                {
+                    continue;
+                }
+                if let Some(prefix) = common_prefix(&upload.key, request.prefix, request.delimiter)
+                {
+                    if prefix.as_str() > request.marker {
+                        if page.uploads.len() + page.common_prefixes.len() == request.limit {
+                            page.next = last;
+                            break 'fetch;
+                        }
+                        last = Some((prefix.clone(), None));
+                        page.common_prefixes.push(prefix.clone());
+                    }
+                    let Some(successor) = key_successor(&prefix) else {
+                        break 'fetch;
+                    };
+                    lower = successor;
+                    inclusive = true;
+                    after_id = None;
+                } else {
+                    if page.uploads.len() + page.common_prefixes.len() == request.limit {
+                        page.next = last;
+                        break 'fetch;
+                    }
+                    lower = upload.key.clone();
+                    after_id = Some(upload.upload_id.clone());
+                    inclusive = false;
+                    last = Some((upload.key.clone(), Some(upload.upload_id.clone())));
+                    page.uploads.push(upload);
+                }
+            }
+            if count < BATCH {
+                break;
+            }
+        }
+        Ok(page)
     }
 
     pub async fn abort_multipart(&self, upload_id: &str) -> Result<bool> {

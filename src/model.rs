@@ -186,6 +186,42 @@ pub struct PartRecord {
     pub blocks: Vec<BlockRef>,
 }
 
+pub(crate) struct PartListing {
+    pub number: i32,
+    pub size: i64,
+    pub etag: String,
+    pub modified_at: i64,
+}
+
+pub(crate) struct MultipartSearch<'a> {
+    pub prefix: &'a str,
+    pub delimiter: &'a str,
+    pub marker: &'a str,
+    pub upload_id_marker: Option<&'a str>,
+    pub limit: usize,
+}
+
+pub(crate) struct UploadListing {
+    pub key: String,
+    pub upload_id: String,
+    pub created_at: i64,
+}
+
+pub(crate) struct MultipartPage {
+    pub uploads: Vec<UploadListing>,
+    pub common_prefixes: Vec<String>,
+    pub next: Option<(String, Option<String>)>,
+}
+
+pub(crate) fn common_prefix(key: &str, prefix: &str, delimiter: &str) -> Option<String> {
+    if delimiter.is_empty() {
+        return None;
+    }
+    let tail = key.strip_prefix(prefix)?;
+    tail.find(delimiter)
+        .map(|index| format!("{}{}", prefix, &tail[..index + delimiter.len()]))
+}
+
 #[derive(Clone, Debug)]
 pub struct BucketRecord {
     pub name: String,
