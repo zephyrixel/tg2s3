@@ -17,8 +17,9 @@ pub(super) async fn get_object(
     headers: &HeaderMap,
     head_only: bool,
 ) -> Result<Response> {
-    let object = engine.get_object(bucket, key).await?;
-    check_conditions(&object, headers)?;
+    let read = engine.open_read(bucket, key).await?;
+    let object = &read.object;
+    check_conditions(object, headers)?;
     let (start, end, partial) = parse_range(
         headers
             .get(header::RANGE)
@@ -26,7 +27,7 @@ pub(super) async fn get_object(
         object.size,
     )?;
     let mut response_headers = object_headers(
-        &object,
+        object,
         end.saturating_sub(start).saturating_add(1),
         start,
         end,
@@ -43,7 +44,7 @@ pub(super) async fn get_object(
     let body = if head_only || object.size == 0 {
         Body::empty()
     } else {
-        Body::from_stream(engine.range_stream(&object, start, end, admission_permit))
+        Body::from_stream(engine.range_stream(read, start, end, admission_permit))
     };
     Ok((
         if partial {

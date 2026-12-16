@@ -357,7 +357,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         )
         .await?;
     assert_eq!(object.size, data.len() as i64);
-    let mut stream = Box::pin(engine.range_stream(&object, 6, 13, None));
+    let read = engine.open_read(&object.bucket, &object.key).await?;
+    let mut stream = Box::pin(engine.range_stream(read, 6, 13, None));
     let mut result = Vec::new();
     while let Some(chunk) = stream.next().await {
         result.extend_from_slice(&chunk?);
@@ -871,5 +872,21 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         client.get(&signed_endpoint).send().await?.bytes().await?,
         "expected"
     );
+
+    let pinned = engine.open_read("bucket", "content-check").await?;
+    let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        engine
+            .delete_object("bucket", "content-check", &ObjectCondition::default())
+            .await?
+    );
+    assert!(engine.get_object("bucket", "content-check").await.is_err());
+    assert_eq!(engine.run_gc(100).await?, 0);
+    let mut stream = Box::pin(engine.range_stream(pinned, 0, 7, None));
+    let bytes = stream.next().await.expect("pinned bytes")?;
+    assert_eq!(bytes, "expected");
+    drop(stream);
+    engine.run_gc(100).await?;
+    wait_for_deletes(&delete_count, before + 1).await?;
     Ok(())
 }

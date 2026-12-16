@@ -3,6 +3,7 @@ use crate::model::BlockRef;
 use crate::telegram::TelegramClient;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -10,8 +11,8 @@ pub(crate) fn range_stream(
     telegram: TelegramClient,
     download_slots: Arc<Semaphore>,
     blocks: Vec<BlockRef>,
-    start: i64,
-    end: i64,
+    pin: Arc<HashSet<i64>>,
+    range: (i64, i64),
     admission_permit: Option<AdmissionPermit>,
     limits: Arc<TransferLimits>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
@@ -21,8 +22,9 @@ pub(crate) fn range_stream(
             download_slots,
             blocks,
             index: 0,
-            start,
-            end,
+            start: range.0,
+            end: range.1,
+            _pin: pin,
             _admission_permit: admission_permit,
             limits,
             download_permit: None,
@@ -106,6 +108,7 @@ struct RangeState {
     index: usize,
     start: i64,
     end: i64,
+    _pin: Arc<HashSet<i64>>,
     _admission_permit: Option<AdmissionPermit>,
     limits: Arc<TransferLimits>,
     download_permit: Option<tokio::sync::OwnedSemaphorePermit>,

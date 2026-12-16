@@ -1,6 +1,8 @@
 use crate::model::{ListingRecord, ObjectCondition, ObjectMetadata, ObjectRecord, key_successor};
 use anyhow::{Result, bail};
 use sqlx::Row;
+use std::collections::HashSet;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use super::Db;
@@ -8,7 +10,25 @@ use super::support::{
     ensure_blocks_not_queued, load_object_blocks_tx, now, parse_metadata, remove_existing_object,
 };
 
+pub(crate) struct ObjectRead {
+    pub(crate) object: ObjectRecord,
+    pub(crate) pin: Arc<HashSet<i64>>,
+}
+
 impl Db {
+    pub(crate) async fn pin_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectRead>> {
+        // GC selects candidates under this same gate. If a writer removes
+        // this name while we read its snapshot, GC must see the pin first.
+        let mut pins = self.read_pins.lock().await;
+        let Some(object) = self.get_object(bucket, key).await? else {
+            return Ok(None);
+        };
+        let pin = Arc::new(object.blocks.iter().map(|block| block.id).collect());
+        pins.retain(|pin| pin.strong_count() != 0);
+        pins.push(Arc::downgrade(&pin));
+        Ok(Some(ObjectRead { object, pin }))
+    }
+
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectRecord>> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(

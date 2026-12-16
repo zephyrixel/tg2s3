@@ -603,3 +603,14 @@ async fn completing_and_aborting_upload_are_serialized() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_second_database_owner_cannot_start_gc() -> Result<()> {
+    let directory = tempdir()?;
+    let path = directory.path().join("lock.sqlite3");
+    let owner = Db::open(&path).await?;
+    assert!(Db::open(&path).await.is_err());
+    drop(owner);
+    Db::open(&path).await?;
+    Ok(())
+}

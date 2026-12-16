@@ -2,13 +2,20 @@ use crate::model::GarbageRecord;
 use anyhow::{Context, Result};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use std::collections::HashSet;
+use std::sync::Weak;
 
 use super::Db;
 use super::support::{now, parse_backend};
 
 impl Db {
     pub async fn gc_candidates(&self, timestamp: i64, limit: usize) -> Result<Vec<GarbageRecord>> {
-        let limit = i64::try_from(limit).context("GC limit exceeds SQLite integer range")?;
+        let mut pins = self.read_pins.lock().await;
+        let pinned = pinned_blocks(&mut pins);
+        // Each blocked ID can take at most one slot in the ordered query.
+        // Look past them so one slow reader cannot stop unrelated GC.
+        let fetch_limit = i64::try_from(limit.saturating_add(pinned.len()))
+            .context("GC limit exceeds SQLite integer range")?;
         let rows = sqlx::query(
             "SELECT q.block_id, b.chat_id, b.message_id, b.backend, b.document_id,
                     b.file_id, b.file_unique_id, b.message_date,
@@ -20,10 +27,14 @@ impl Db {
              ORDER BY q.next_attempt LIMIT ?2",
         )
         .bind(timestamp)
-        .bind(limit)
+        .bind(fetch_limit)
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter().map(garbage_from_row).collect()
+        rows.into_iter()
+            .filter(|row| !pinned.contains(&row.get("block_id")))
+            .take(limit)
+            .map(garbage_from_row)
+            .collect()
     }
 
     pub async fn gc_candidate(
@@ -31,6 +42,10 @@ impl Db {
         block_id: i64,
         timestamp: i64,
     ) -> Result<Option<GarbageRecord>> {
+        let mut pins = self.read_pins.lock().await;
+        if pinned_blocks(&mut pins).contains(&block_id) {
+            return Ok(None);
+        }
         let row = sqlx::query(
             "SELECT q.block_id, b.chat_id, b.message_id, b.backend, b.document_id,
                     b.file_id, b.file_unique_id, b.message_date,
@@ -173,6 +188,18 @@ impl Db {
         tx.commit().await?;
         Ok(queued)
     }
+}
+
+fn pinned_blocks(pins: &mut Vec<Weak<HashSet<i64>>>) -> HashSet<i64> {
+    let mut blocks = HashSet::new();
+    pins.retain(|pin| {
+        let Some(pin) = pin.upgrade() else {
+            return false;
+        };
+        blocks.extend(pin.iter().copied());
+        true
+    });
+    blocks
 }
 
 fn garbage_from_row(row: SqliteRow) -> Result<GarbageRecord> {

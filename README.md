@@ -19,8 +19,11 @@ request without `Content-Length` is written to
 exact block size, then read back in bounded streams. `TG2S3_CHUNK_SIZE` is the
 logical Telegram document size, not a memory allocation.
 
-This is a single-process local service. Telegram is not a replicated object
-store: back up `./data` and preserve the same Bot identity. Objects are stored
+This is a single-process local service. All commands take an exclusive
+database ownership lock (`<database>.tg2s3.lock`); stop the server before
+running a separate `inspect`, `doctor`, or `gc` command on the same volume.
+Do not move or replace the database or lock file while it is open.
+Telegram is not a replicated object store: back up `./data` and preserve the same Bot identity. Objects are stored
 in plaintext in the configured Telegram chat.
 
 ## Docker

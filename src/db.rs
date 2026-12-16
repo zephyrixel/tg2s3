@@ -15,12 +15,20 @@ mod tests;
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::path::Path;
+use std::sync::{Arc, Weak};
+use tokio::sync::Mutex;
+
+pub(crate) use object::ObjectRead;
 use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Db {
     pub(super) pool: SqlitePool,
+    _owner: Arc<File>,
+    read_pins: Arc<Mutex<Vec<Weak<HashSet<i64>>>>>,
 }
 
 impl Db {
@@ -28,6 +36,7 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let owner = lock_database(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -44,7 +53,11 @@ impl Db {
             .run(&pool)
             .await
             .context("run SQLite migrations")?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            _owner: Arc::new(owner),
+            read_pins: Arc::new(Mutex::new(Vec::new())),
+        })
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -65,4 +78,32 @@ impl Db {
             .await?;
         Ok(())
     }
+}
+
+// All tg2s3 commands use the same sidecar for a catalog. It must remain on
+// the same local volume and must not be unlinked while an owner is running.
+fn lock_database(path: &Path) -> Result<File> {
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let filename = path.file_name().context("database path has no filename")?;
+            parent.canonicalize()?.join(filename)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut marker = path.into_os_string();
+    marker.push(".tg2s3.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(marker)?;
+    file.try_lock()
+        .context("another tg2s3 process owns this database or its lock is unavailable")?;
+    Ok(file)
 }
