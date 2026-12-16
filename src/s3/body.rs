@@ -1,5 +1,6 @@
 use crate::engine::WriteStream;
-use anyhow::{Result, anyhow, bail};
+use crate::request_error::RequestError;
+use anyhow::{Result, anyhow};
 use axum::body::{Body, to_bytes};
 use axum::http::HeaderMap;
 use futures_util::{StreamExt, stream};
@@ -24,18 +25,21 @@ pub(super) async fn attest_payload(
         return Ok(body);
     };
     if values.next().is_some() {
-        bail!("InvalidArgument: duplicate x-amz-content-sha256");
+        return Err(anyhow::anyhow!(RequestError::InvalidArgument)
+            .context("duplicate x-amz-content-sha256"));
     }
     if value.as_bytes() == b"UNSIGNED-PAYLOAD" {
         return Ok(body);
     }
     let mut expected = [0; 32];
-    hex::decode_to_slice(value.as_bytes(), &mut expected)
-        .map_err(|_| anyhow!("InvalidArgument: invalid x-amz-content-sha256"))?;
+    hex::decode_to_slice(value.as_bytes(), &mut expected).map_err(|_| {
+        anyhow!(RequestError::InvalidArgument).context("invalid x-amz-content-sha256")
+    })?;
 
     if !streamed {
         let bytes = to_bytes(body, MAX_CONTROL_BODY).await.map_err(|error| {
-            anyhow!("InvalidRequest: could not read signed control body: {error}")
+            anyhow!(RequestError::InvalidRequest)
+                .context(format!("could not read signed control body: {error}"))
         })?;
         compare(Sha256::digest(&bytes).into(), expected)?;
         return Ok(Body::from(bytes));
@@ -51,7 +55,7 @@ pub(super) async fn attest_payload(
                 Some(chunk) => {
                     let chunk = chunk?;
                     hash.update(&chunk);
-                    Ok::<_, anyhow::Error>(Some((chunk, (input, hash))))
+                    Ok::<_, axum::BoxError>(Some((chunk, (input, hash))))
                 }
                 None => {
                     compare(hash.finalize().into(), expected)?;
@@ -63,9 +67,9 @@ pub(super) async fn attest_payload(
     Ok(Body::from_stream(input))
 }
 
-fn compare(actual: [u8; 32], expected: [u8; 32]) -> Result<()> {
+fn compare(actual: [u8; 32], expected: [u8; 32]) -> std::result::Result<(), RequestError> {
     if actual != expected {
-        bail!("XAmzContentSHA256Mismatch");
+        return Err(RequestError::XAmzContentSHA256Mismatch);
     }
     Ok(())
 }

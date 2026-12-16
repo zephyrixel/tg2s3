@@ -2,6 +2,7 @@ use crate::block_store::SharedBlockStore;
 use crate::config::Config;
 use crate::db::Db;
 use crate::limits::TransferLimits;
+use crate::request_error::RequestError;
 use anyhow::Result;
 use bytes::Bytes;
 use futures_util::Stream;
@@ -76,7 +77,7 @@ impl Engine {
 
     pub(crate) async fn require_bucket(&self, bucket: &str) -> Result<()> {
         if !self.db.bucket_exists(bucket).await? {
-            anyhow::bail!("NoSuchBucket");
+            anyhow::bail!(RequestError::NoSuchBucket);
         }
         Ok(())
     }

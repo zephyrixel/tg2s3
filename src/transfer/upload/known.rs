@@ -2,6 +2,7 @@ use super::task::{UploadTasks, finish_pipe_task, start_pipe_task};
 use super::{BlockSpec, UploadContext, UploadedBlock, block_size, drain_tasks, reap_one};
 use crate::engine::WriteStream;
 use crate::limits::TransferDirection;
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
@@ -15,7 +16,7 @@ pub(super) async fn upload_known_length(
     expected_length: i64,
 ) -> Result<(Vec<UploadedBlock>, i64, Md5)> {
     if expected_length < 0 {
-        bail!("InvalidRequest");
+        bail!(RequestError::InvalidRequest);
     }
     let mut source = body;
     let mut tasks = UploadTasks::new();
@@ -38,18 +39,18 @@ pub(super) async fn upload_known_length(
         let next_total = match total.checked_add(data.len() as i64) {
             Some(total) => total,
             None => {
-                failure = Some(anyhow!("EntityTooLarge"));
+                failure = Some(anyhow!(RequestError::EntityTooLarge));
                 break;
             }
         };
         if next_total > context.config.max_object_size {
-            failure = Some(anyhow!("EntityTooLarge"));
+            failure = Some(anyhow!(RequestError::EntityTooLarge));
             break;
         }
         if next_total > expected_length {
-            failure = Some(anyhow!(
-                "IncompleteBody: request Content-Length {expected_length} does not match body length {next_total}"
-            ));
+            failure = Some(anyhow!(RequestError::IncompleteBody).context(format!(
+                "request Content-Length {expected_length} does not match body length {next_total}"
+            )));
             break;
         }
         if let Err(error) = context
@@ -118,7 +119,7 @@ pub(super) async fn upload_known_length(
                 offset = match offset.checked_add(block_size as i64) {
                     Some(offset) => offset,
                     None => {
-                        failure = Some(anyhow!("EntityTooLarge"));
+                        failure = Some(anyhow!(RequestError::EntityTooLarge));
                         break 'source;
                     }
                 };
@@ -136,8 +137,10 @@ pub(super) async fn upload_known_length(
         return Err(error);
     }
     if total != expected_length {
-        bail!(
-            "IncompleteBody: request Content-Length {expected_length} does not match body length {total}"
+        return Err(
+            anyhow::anyhow!(RequestError::IncompleteBody).context(format!(
+                "request Content-Length {expected_length} does not match body length {total}"
+            )),
         );
     }
     Ok((uploaded, total, digest))

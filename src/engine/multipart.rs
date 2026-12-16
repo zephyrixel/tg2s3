@@ -5,6 +5,7 @@ use crate::model::{
     MultipartCompletion, MultipartPage, MultipartSearch, ObjectCondition, ObjectMetadata,
     PartListing, PartRecord, UploadRecord, common_prefix, key_successor, normalize_etag,
 };
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use md5::{Digest, Md5};
 use sha2::Sha256;
@@ -43,7 +44,8 @@ impl Engine {
         expected_length: Option<i64>,
     ) -> Result<PartRecord> {
         if !(1..=10_000).contains(&part_number) {
-            bail!("InvalidArgument: part number must be between 1 and 10,000");
+            return Err(anyhow::anyhow!(RequestError::InvalidArgument)
+                .context("part number must be between 1 and 10,000"));
         }
         self.require_upload(bucket, key, upload_id).await?;
         check_size(expected_length, self.config.max_object_size)?;
@@ -83,10 +85,10 @@ impl Engine {
     ) -> Result<MultipartCompletion> {
         self.require_bucket(bucket).await?;
         if requested.is_empty() || requested.len() > MAX_MULTIPART_PARTS {
-            bail!("InvalidPart");
+            bail!(RequestError::InvalidPart);
         }
         if requested.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            bail!("InvalidPartOrder");
+            bail!(RequestError::InvalidPartOrder);
         }
         let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
             requested,
@@ -144,24 +146,24 @@ impl Engine {
         for (index, (part_number, requested_etag)) in requested.iter().enumerate() {
             let part = stored_by_number
                 .remove(part_number)
-                .ok_or_else(|| anyhow!("InvalidPart"))?;
+                .ok_or_else(|| anyhow!(RequestError::InvalidPart))?;
             if normalize_etag(&part.etag) != normalize_etag(requested_etag) {
-                bail!("InvalidPart");
+                bail!(RequestError::InvalidPart);
             }
             if index + 1 != requested.len() && part.size < MIN_MULTIPART_PART {
-                bail!("EntityTooSmall");
+                bail!(RequestError::EntityTooSmall);
             }
-            let digest =
-                hex::decode(normalize_etag(&part.etag)).map_err(|_| anyhow!("InvalidPart"))?;
+            let digest = hex::decode(normalize_etag(&part.etag))
+                .map_err(|_| anyhow!(RequestError::InvalidPart))?;
             if digest.len() != 16 {
-                bail!("InvalidPart");
+                bail!(RequestError::InvalidPart);
             }
             composite.update(digest);
             total_size = total_size
                 .checked_add(part.size)
                 .ok_or_else(|| anyhow!("multipart object is too large"))?;
             if total_size > self.config.max_object_size {
-                bail!("EntityTooLarge");
+                bail!(RequestError::EntityTooLarge);
             }
             ordered.push(part);
         }
@@ -177,7 +179,7 @@ impl Engine {
                 Some(fingerprint),
             )
             .await?
-            .ok_or_else(|| anyhow!("NoSuchUpload"))?;
+            .ok_or_else(|| anyhow!(RequestError::NoSuchUpload))?;
         self.reclaim_blocks(released_blocks);
         Ok(MultipartCompletion {
             bucket: object.bucket,
@@ -288,7 +290,7 @@ impl Engine {
         }) {
             Ok(())
         } else {
-            bail!("NoSuchUpload")
+            bail!(RequestError::NoSuchUpload)
         }
     }
 

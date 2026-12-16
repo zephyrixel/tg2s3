@@ -2,6 +2,7 @@ use crate::model::{
     BlockRef, ObjectCondition, ObjectMetadata, PartRecord, TelegramBackend, UploadRecord,
     normalize_etag,
 };
+use crate::request_error::RequestError;
 use anyhow::{Context, Result, anyhow, bail};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
@@ -136,7 +137,7 @@ pub(super) async fn remove_existing_object(
         .await?;
     let old_etag = old.as_ref().map(|row| row.get::<String, _>("etag"));
     if !condition.allows(old_etag.as_deref()) {
-        bail!("PreconditionFailed");
+        bail!(RequestError::PreconditionFailed);
     }
     let Some(row) = old else {
         return Ok(None);
@@ -169,7 +170,8 @@ pub(super) async fn ensure_blocks_not_queued(
     }
     separated.push_unseparated(")");
     if query.build().fetch_optional(&mut **tx).await?.is_some() {
-        bail!("SlowDown: upload block is pending garbage collection");
+        return Err(anyhow::anyhow!(RequestError::SlowDown)
+            .context("upload block is pending garbage collection"));
     }
     Ok(())
 }
@@ -213,13 +215,13 @@ pub(super) async fn verify_parts_tx(
     let mut seen = HashSet::with_capacity(parts.len());
     for part in parts {
         if !seen.insert(part.part_number) {
-            bail!("InvalidPart");
+            bail!(RequestError::InvalidPart);
         }
         let Some((size, etag)) = persisted.remove(&part.part_number) else {
-            bail!("InvalidPart");
+            bail!(RequestError::InvalidPart);
         };
         if size != part.size || normalize_etag(&etag) != normalize_etag(&part.etag) {
-            bail!("InvalidPart");
+            bail!(RequestError::InvalidPart);
         }
         let actual = persisted_blocks
             .remove(&part.part_number)
@@ -232,7 +234,7 @@ pub(super) async fn verify_parts_tx(
                     *id != block.id || *offset != block.offset || *size != block.size
                 })
         {
-            bail!("InvalidPart");
+            bail!(RequestError::InvalidPart);
         }
     }
     Ok(())

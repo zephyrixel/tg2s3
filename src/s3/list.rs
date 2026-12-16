@@ -4,6 +4,7 @@ use super::xml::{
 use super::{format_time, query_value, quoted};
 use crate::engine::Engine;
 use crate::model::{common_prefix, key_successor};
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow};
 use axum::response::Response;
 use base64::Engine as _;
@@ -36,7 +37,7 @@ pub(super) async fn list_objects(
     let max_keys = match query_value(query, "max-keys") {
         Some(value) => value
             .parse::<usize>()
-            .map_err(|_| anyhow!("InvalidArgument"))?
+            .map_err(|_| anyhow!(RequestError::InvalidArgument))?
             .min(1000),
         None => 1000,
     };
@@ -55,9 +56,9 @@ pub(super) async fn list_objects(
         after = String::from_utf8(
             base64::engine::general_purpose::STANDARD
                 .decode(token)
-                .map_err(|_| anyhow!("InvalidArgument"))?,
+                .map_err(|_| anyhow!(RequestError::InvalidArgument))?,
         )
-        .map_err(|_| anyhow!("InvalidArgument"))?;
+        .map_err(|_| anyhow!(RequestError::InvalidArgument))?;
     }
     let mut contents = Vec::new();
     let mut common_prefixes = Vec::new();

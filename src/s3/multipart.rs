@@ -6,6 +6,7 @@ use super::xml::{
 use super::{format_time, query_value, quoted};
 use crate::engine::Engine;
 use crate::model::{MultipartSearch, ObjectCondition, normalize_etag};
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use axum::body::{Body, to_bytes};
 use axum::response::Response;
@@ -21,8 +22,8 @@ pub(super) async fn complete_multipart(
 ) -> Result<Response> {
     let bytes = to_bytes(body, 2 * 1024 * 1024).await?;
     let request: CompleteMultipartRequest =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!("InvalidRequest"))?)
-            .map_err(|_| anyhow!("InvalidRequest"))?;
+        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!(RequestError::InvalidRequest))?)
+            .map_err(|_| anyhow!(RequestError::InvalidRequest))?;
     let requested = request
         .parts
         .into_iter()
@@ -53,7 +54,9 @@ pub(super) async fn list_parts(
                 .parse::<i32>()
                 .ok()
                 .filter(|marker| *marker >= 0)
-                .ok_or_else(|| anyhow!("InvalidArgument: invalid part-number-marker"))
+                .ok_or_else(|| {
+                    anyhow!(RequestError::InvalidArgument).context("invalid part-number-marker")
+                })
         })
         .transpose()?
         .unwrap_or_default();
@@ -99,7 +102,11 @@ pub(super) async fn list_multipart_uploads(
     let encoding_type = match query_value(query, "encoding-type").as_deref() {
         None => None,
         Some("url") => Some("url"),
-        Some(_) => bail!("InvalidArgument: invalid encoding-type"),
+        Some(_) => {
+            return Err(
+                anyhow::anyhow!(RequestError::InvalidArgument).context("invalid encoding-type")
+            );
+        }
     };
     let page = engine
         .list_uploads(
@@ -166,7 +173,9 @@ fn page_limit(query: &[(String, String)], name: &str) -> Result<usize> {
             value
                 .parse::<usize>()
                 .map(|limit| limit.min(1000))
-                .map_err(|_| anyhow!("InvalidArgument: invalid {name}"))
+                .map_err(|_| {
+                    anyhow!(RequestError::InvalidArgument).context(format!("invalid {name}"))
+                })
         })
         .transpose()
         .map(|limit| limit.unwrap_or(1000))
@@ -176,11 +185,11 @@ pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> R
     engine.require_bucket(bucket).await?;
     let bytes = to_bytes(body, 4 * 1024 * 1024).await?;
     let request: DeleteRequest =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!("MalformedXML"))?)
-            .map_err(|_| anyhow!("MalformedXML"))?;
+        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!(RequestError::MalformedXML))?)
+            .map_err(|_| anyhow!(RequestError::MalformedXML))?;
     let DeleteRequest { objects, quiet } = request;
     if objects.is_empty() || objects.len() > 1000 {
-        bail!("InvalidRequest");
+        bail!(RequestError::InvalidRequest);
     }
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
@@ -191,7 +200,7 @@ pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> R
             Ok(_) => deleted.push(DeletedXml { key }),
             Err(error) => {
                 let code = super::error_code(&error);
-                let message = super::public_error_message(&code, &error);
+                let message = super::public_error_message(&code).to_string();
                 errors.push(DeleteErrorXml { key, code, message });
             }
         }

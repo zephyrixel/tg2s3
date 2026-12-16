@@ -1,3 +1,4 @@
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use http::{HeaderMap, Method, Uri};
@@ -33,12 +34,12 @@ impl SigV4 {
             if self.allow_anonymous {
                 return Ok(());
             }
-            bail!("AccessDenied");
+            bail!(RequestError::AccessDenied);
         };
         let secret_key = self
             .secret_key
             .as_ref()
-            .ok_or_else(|| anyhow!("AccessDenied"))?;
+            .ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
         let query: Vec<(String, String)> =
             form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
                 .into_owned()
@@ -54,18 +55,21 @@ impl SigV4 {
                     .map(|(_, value)| value.clone())
             };
             if value("X-Amz-Algorithm").as_deref() != Some("AWS4-HMAC-SHA256") {
-                bail!("AccessDenied");
+                bail!(RequestError::AccessDenied);
             }
-            let credential = value("X-Amz-Credential").ok_or_else(|| anyhow!("AccessDenied"))?;
+            let credential =
+                value("X-Amz-Credential").ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
             let signed_headers =
-                value("X-Amz-SignedHeaders").ok_or_else(|| anyhow!("AccessDenied"))?;
-            let signature = value("X-Amz-Signature").ok_or_else(|| anyhow!("AccessDenied"))?;
-            let amz_date = value("X-Amz-Date").ok_or_else(|| anyhow!("AccessDenied"))?;
+                value("X-Amz-SignedHeaders").ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
+            let signature =
+                value("X-Amz-Signature").ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
+            let amz_date =
+                value("X-Amz-Date").ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
             let expires = value("X-Amz-Expires")
                 .and_then(|value| value.parse::<i64>().ok())
-                .ok_or_else(|| anyhow!("AccessDenied"))?;
+                .ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
             if !(0..=604_800).contains(&expires) {
-                bail!("AccessDenied");
+                bail!(RequestError::AccessDenied);
             }
             (
                 credential,
@@ -78,37 +82,37 @@ impl SigV4 {
             let authorization = headers
                 .get("authorization")
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| anyhow!("AccessDenied"))?;
+                .ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
             let (algorithm, fields) = authorization
                 .split_once(' ')
-                .ok_or_else(|| anyhow!("AccessDenied"))?;
+                .ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
             if algorithm != "AWS4-HMAC-SHA256" {
-                bail!("AccessDenied");
+                bail!(RequestError::AccessDenied);
             }
             let mut map = BTreeMap::new();
             for field in fields.split(',') {
                 let (key, value) = field
                     .trim()
                     .split_once('=')
-                    .ok_or_else(|| anyhow!("AccessDenied"))?;
+                    .ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
                 map.insert(key, value);
             }
             let credential = map
                 .get("Credential")
-                .ok_or_else(|| anyhow!("AccessDenied"))?
+                .ok_or_else(|| anyhow!(RequestError::AccessDenied))?
                 .to_string();
             let signed_headers = map
                 .get("SignedHeaders")
-                .ok_or_else(|| anyhow!("AccessDenied"))?
+                .ok_or_else(|| anyhow!(RequestError::AccessDenied))?
                 .to_string();
             let signature = map
                 .get("Signature")
-                .ok_or_else(|| anyhow!("AccessDenied"))?
+                .ok_or_else(|| anyhow!(RequestError::AccessDenied))?
                 .to_string();
             let amz_date = headers
                 .get("x-amz-date")
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| anyhow!("AccessDenied"))?
+                .ok_or_else(|| anyhow!(RequestError::AccessDenied))?
                 .to_string();
             (credential, signed_headers, signature, amz_date, None)
         };
@@ -120,7 +124,7 @@ impl SigV4 {
             || credential_parts[3] != "s3"
             || credential_parts[4] != "aws4_request"
         {
-            bail!("AccessDenied");
+            bail!(RequestError::AccessDenied);
         }
         let date = credential_parts[1];
         if date.len() != 8
@@ -129,16 +133,16 @@ impl SigV4 {
             || amz_date.len() != 16
             || !amz_date.starts_with(date)
         {
-            bail!("AccessDenied");
+            bail!(RequestError::AccessDenied);
         }
         let request_time = parse_amz_date(&amz_date)?;
         let now = OffsetDateTime::now_utc();
         if let Some(expires) = expires {
             if now < request_time || (now - request_time).whole_seconds() > expires {
-                bail!("AccessDenied");
+                bail!(RequestError::AccessDenied);
             }
         } else if (now - request_time).whole_seconds().abs() > 900 {
-            bail!("RequestTimeTooSkewed");
+            bail!(RequestError::RequestTimeTooSkewed);
         }
 
         let payload_hash = headers
@@ -182,7 +186,7 @@ impl SigV4 {
             && !headers.contains_key("x-amz-content-sha256")
             && signature_matches("UNSIGNED-PAYLOAD")?;
         if !matches && !matches_unsigned {
-            bail!("SignatureDoesNotMatch");
+            bail!(RequestError::SignatureDoesNotMatch);
         }
         Ok(())
     }

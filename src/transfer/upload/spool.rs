@@ -3,6 +3,7 @@ use super::{BlockSpec, UploadContext, UploadedBlock, block_size, drain_tasks, re
 use crate::config::Config;
 use crate::engine::WriteStream;
 use crate::limits::{SpoolBudget, TransferDirection, TransferLimits};
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
@@ -154,9 +155,9 @@ async fn spool_body(
             let next_size = spool
                 .size
                 .checked_add(data.len() as i64)
-                .ok_or_else(|| anyhow!("EntityTooLarge"))?;
+                .ok_or_else(|| anyhow!(RequestError::EntityTooLarge))?;
             if next_size > config.max_object_size {
-                bail!("EntityTooLarge");
+                bail!(RequestError::EntityTooLarge);
             }
             limits
                 .bandwidth
@@ -210,7 +211,7 @@ async fn upload_spooled(
         offset = match offset.checked_add(size as i64) {
             Some(offset) => offset,
             None => {
-                failure = Some(anyhow!("EntityTooLarge"));
+                failure = Some(anyhow!(RequestError::EntityTooLarge));
                 break;
             }
         };

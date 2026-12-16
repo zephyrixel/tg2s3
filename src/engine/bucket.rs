@@ -1,5 +1,6 @@
 use super::Engine;
 use crate::model::{BucketRecord, CorsConfiguration, ListingRecord};
+use crate::request_error::RequestError;
 use anyhow::{Result, bail};
 
 impl Engine {
@@ -22,8 +23,8 @@ impl Engine {
 
     pub(crate) async fn delete_bucket(&self, bucket: &str) -> Result<()> {
         match self.db.delete_bucket(bucket).await? {
-            None => bail!("NoSuchBucket"),
-            Some(false) => bail!("BucketNotEmpty"),
+            None => bail!(RequestError::NoSuchBucket),
+            Some(false) => bail!(RequestError::BucketNotEmpty),
             Some(true) => Ok(()),
         }
     }

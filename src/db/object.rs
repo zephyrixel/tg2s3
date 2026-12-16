@@ -1,5 +1,6 @@
 use crate::model::{ListingRecord, ObjectCondition, ObjectMetadata, ObjectRecord, key_successor};
-use anyhow::{Result, bail};
+use crate::request_error::RequestError;
+use anyhow::Result;
 use sqlx::Row;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -156,7 +157,8 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         if source_lock.rows_affected() != 1 {
-            bail!("PreconditionFailed: copy source version changed");
+            return Err(anyhow::anyhow!(RequestError::PreconditionFailed)
+                .context("copy source version changed"));
         }
         let source_block_ids = source
             .blocks

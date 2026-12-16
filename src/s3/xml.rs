@@ -1,4 +1,5 @@
 use crate::model::CorsConfiguration;
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -147,7 +148,7 @@ impl CorsConfigurationXml {
 
     pub(super) fn into_configuration(self) -> Result<CorsConfiguration> {
         if self.rules.is_empty() {
-            bail!("InvalidRequest");
+            bail!(RequestError::InvalidRequest);
         }
         let mut configuration = CorsConfiguration {
             allowed_origins: Vec::new(),
@@ -182,7 +183,7 @@ impl CorsConfigurationXml {
             || configuration.allowed_methods.is_empty()
             || configuration.allowed_headers.is_empty()
         {
-            bail!("InvalidRequest");
+            bail!(RequestError::InvalidRequest);
         }
         if configuration
             .allowed_origins
@@ -190,7 +191,7 @@ impl CorsConfigurationXml {
             .any(|origin| origin == "*")
             && configuration.allowed_origins.len() > 1
         {
-            bail!("InvalidRequest");
+            bail!(RequestError::InvalidRequest);
         }
         Ok(configuration)
     }

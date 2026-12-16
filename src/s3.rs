@@ -8,6 +8,7 @@ use crate::engine::Engine;
 use crate::model::{
     CorsConfiguration, ObjectCondition, ObjectMetadata, ObjectRecord, normalize_etag,
 };
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
@@ -123,14 +124,17 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
             error = %error,
             "S3 request authentication failed"
         );
+        let code = classify(&error)
+            .unwrap_or(RequestError::AccessDenied)
+            .to_string();
         return apply_cors(
             &state,
             &request_uri,
             &request_headers,
             error_response(
                 StatusCode::FORBIDDEN,
-                error_code(&error),
-                &error.to_string(),
+                code.clone(),
+                &code,
                 &parts.uri,
                 &request_id,
             ),
@@ -163,7 +167,7 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
         Err(error) => {
             let status = status_for(&error);
             let code = error_code(&error);
-            let message = public_error_message(&code, &error);
+            let message = public_error_message(&code).to_string();
             log_request_failure(
                 &request_id,
                 &request_method,
@@ -209,11 +213,11 @@ async fn dispatch(
     if target.bucket.is_none() {
         return match method {
             Method::GET => list_buckets(&state.engine).await,
-            _ => Err(anyhow!("MethodNotAllowed")),
+            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
         };
     }
     let Some(bucket) = target.bucket.as_deref() else {
-        return Err(anyhow!("InvalidRequest"));
+        return Err(anyhow!(RequestError::InvalidRequest));
     };
     let Some(key) = target.key.as_deref() else {
         return dispatch_bucket(state, method, bucket, &query, body).await;
@@ -252,13 +256,13 @@ async fn dispatch_bucket(
             Method::GET => get_bucket_cors(state, bucket).await,
             Method::PUT => put_bucket_cors(state, bucket, body).await,
             Method::DELETE => delete_bucket_cors(state, bucket).await,
-            _ => Err(anyhow!("MethodNotAllowed")),
+            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
         };
     }
     if query_has(query, "uploads") {
         return match method {
             Method::GET => list_multipart_uploads(&state.engine, bucket, query).await,
-            _ => Err(anyhow!("MethodNotAllowed")),
+            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
         };
     }
     if query_has(query, "location") {
@@ -270,14 +274,14 @@ async fn dispatch_bucket(
                 },
             })
         } else {
-            Err(anyhow!("MethodNotAllowed"))
+            Err(anyhow!(RequestError::MethodNotAllowed))
         };
     }
     if query_has(query, "delete") {
         return if method == Method::POST {
             multi_delete(&state.engine, bucket, body).await
         } else {
-            Err(anyhow!("MethodNotAllowed"))
+            Err(anyhow!(RequestError::MethodNotAllowed))
         };
     }
     if query_value(query, "list-type").as_deref() == Some("2")
@@ -288,7 +292,7 @@ async fn dispatch_bucket(
         return if method == Method::GET {
             list_objects(&state.engine, bucket, query).await
         } else {
-            Err(anyhow!("MethodNotAllowed"))
+            Err(anyhow!(RequestError::MethodNotAllowed))
         };
     }
     match method {
@@ -311,7 +315,7 @@ async fn dispatch_bucket(
             Ok(empty_response(StatusCode::NO_CONTENT))
         }
         Method::GET => list_objects(&state.engine, bucket, query).await,
-        _ => Err(anyhow!("MethodNotAllowed")),
+        _ => Err(anyhow!(RequestError::MethodNotAllowed)),
     }
 }
 
@@ -343,12 +347,12 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
                 if headers.contains_key("x-amz-copy-source") {
                     // UploadPartCopy has no request body; treating it as a
                     // regular part upload would store an empty part.
-                    return Err(anyhow!("NotImplemented"));
+                    return Err(anyhow!(RequestError::NotImplemented));
                 }
                 let part_number = query_value(query, "partNumber")
-                    .ok_or_else(|| anyhow!("InvalidArgument"))?
+                    .ok_or_else(|| anyhow!(RequestError::InvalidArgument))?
                     .parse::<i32>()
-                    .map_err(|_| anyhow!("InvalidArgument"))?;
+                    .map_err(|_| anyhow!(RequestError::InvalidArgument))?;
                 let length = request_content_length(headers)?;
                 let part = state
                     .engine
@@ -373,11 +377,11 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
                     .abort_multipart(bucket, key, &upload_id)
                     .await?
                 {
-                    bail!("NoSuchUpload");
+                    bail!(RequestError::NoSuchUpload);
                 }
                 Ok(empty_response(StatusCode::NO_CONTENT))
             }
-            _ => Err(anyhow!("MethodNotAllowed")),
+            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
         };
     }
     if method == Method::PUT {
@@ -420,7 +424,7 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
     } else if method == Method::POST && query_has(query, "delete") {
         multi_delete(&state.engine, bucket, body).await
     } else if method == Method::POST {
-        Err(anyhow!("NotImplemented"))
+        Err(anyhow!(RequestError::NotImplemented))
     } else if method == Method::GET || method == Method::HEAD {
         get_object(&state.engine, bucket, key, headers, method == Method::HEAD).await
     } else if method == Method::DELETE {
@@ -428,7 +432,7 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
         let _ = state.engine.delete_object(bucket, key, &condition).await?;
         Ok(empty_response(StatusCode::NO_CONTENT))
     } else {
-        Err(anyhow!("MethodNotAllowed"))
+        Err(anyhow!(RequestError::MethodNotAllowed))
     }
 }
 
@@ -528,8 +532,8 @@ async fn get_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
 async fn put_bucket_cors(state: &AppState, bucket: &str, body: Body) -> Result<Response> {
     let bytes = to_bytes(body, 1024 * 1024).await?;
     let xml: CorsConfigurationXml =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!("MalformedXML"))?)
-            .map_err(|_| anyhow!("MalformedXML"))?;
+        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!(RequestError::MalformedXML))?)
+            .map_err(|_| anyhow!(RequestError::MalformedXML))?;
     let configuration = xml.into_configuration()?;
     state.engine.set_cors(bucket, Some(&configuration)).await?;
     Ok(empty_response(StatusCode::OK))
@@ -546,7 +550,7 @@ fn parse_copy_source(source: &str) -> Result<(String, String)> {
     let bucket = decode_path(parts.next().unwrap_or_default())?;
     let key = decode_path(parts.next().unwrap_or_default())?;
     if bucket.is_empty() || key.is_empty() {
-        bail!("InvalidRequest");
+        bail!(RequestError::InvalidRequest);
     }
     Ok((bucket, key))
 }
@@ -640,7 +644,7 @@ fn check_conditions(object: &ObjectRecord, headers: &HeaderMap) -> Result<()> {
             .split(',')
             .any(|candidate| normalize_etag(candidate) == object.etag)
     {
-        bail!("PreconditionFailed");
+        bail!(RequestError::PreconditionFailed);
     }
     let has_if_none_match = headers.contains_key(header::IF_NONE_MATCH);
     if let Some(value) = headers
@@ -651,7 +655,7 @@ fn check_conditions(object: &ObjectRecord, headers: &HeaderMap) -> Result<()> {
                 .split(',')
                 .any(|candidate| normalize_etag(candidate) == object.etag))
     {
-        bail!("NotModified");
+        bail!(RequestError::NotModified);
     }
     if !has_if_match
         && let Some(value) = headers
@@ -662,7 +666,7 @@ fn check_conditions(object: &ObjectRecord, headers: &HeaderMap) -> Result<()> {
         let modified = std::time::UNIX_EPOCH
             + std::time::Duration::from_secs(object.modified_at.max(0) as u64);
         if modified > timestamp {
-            bail!("PreconditionFailed");
+            bail!(RequestError::PreconditionFailed);
         }
     }
     if !has_if_none_match
@@ -674,7 +678,7 @@ fn check_conditions(object: &ObjectRecord, headers: &HeaderMap) -> Result<()> {
         let modified = std::time::UNIX_EPOCH
             + std::time::Duration::from_secs(object.modified_at.max(0) as u64);
         if modified <= timestamp {
-            bail!("NotModified");
+            bail!(RequestError::NotModified);
         }
     }
     Ok(())
@@ -702,7 +706,7 @@ fn check_copy_source_conditions(object: &ObjectRecord, headers: &HeaderMap) -> R
             .split(',')
             .any(|candidate| normalize_etag(candidate) == object.etag)
     {
-        bail!("PreconditionFailed");
+        bail!(RequestError::PreconditionFailed);
     }
     if let Some(value) = headers
         .get("x-amz-copy-source-if-none-match")
@@ -712,7 +716,7 @@ fn check_copy_source_conditions(object: &ObjectRecord, headers: &HeaderMap) -> R
                 .split(',')
                 .any(|candidate| normalize_etag(candidate) == object.etag))
     {
-        bail!("PreconditionFailed");
+        bail!(RequestError::PreconditionFailed);
     }
     Ok(())
 }
@@ -726,33 +730,37 @@ fn parse_range(value: Option<&str>, size: i64) -> Result<(i64, i64, bool)> {
     };
     let value = value
         .strip_prefix("bytes=")
-        .ok_or_else(|| anyhow!("InvalidRange"))?;
+        .ok_or_else(|| anyhow!(RequestError::InvalidRange))?;
     if value.contains(',') {
-        bail!("InvalidRange");
+        bail!(RequestError::InvalidRange);
     }
     let (start, end) = value
         .split_once('-')
-        .ok_or_else(|| anyhow!("InvalidRange"))?;
+        .ok_or_else(|| anyhow!(RequestError::InvalidRange))?;
     if start.is_empty() {
-        let suffix = end.parse::<i64>().map_err(|_| anyhow!("InvalidRange"))?;
+        let suffix = end
+            .parse::<i64>()
+            .map_err(|_| anyhow!(RequestError::InvalidRange))?;
         if suffix <= 0 {
-            bail!("InvalidRange");
+            bail!(RequestError::InvalidRange);
         }
         return Ok((size.saturating_sub(suffix), size - 1, true));
     }
-    let start = start.parse::<i64>().map_err(|_| anyhow!("InvalidRange"))?;
+    let start = start
+        .parse::<i64>()
+        .map_err(|_| anyhow!(RequestError::InvalidRange))?;
     if start < 0 || start >= size {
-        bail!("InvalidRange");
+        bail!(RequestError::InvalidRange);
     }
     let end = if end.is_empty() {
         size - 1
     } else {
         end.parse::<i64>()
-            .map_err(|_| anyhow!("InvalidRange"))?
+            .map_err(|_| anyhow!(RequestError::InvalidRange))?
             .min(size - 1)
     };
     if end < start {
-        bail!("InvalidRange");
+        bail!(RequestError::InvalidRange);
     }
     Ok((start, end, true))
 }
@@ -766,7 +774,7 @@ fn validate_bucket(bucket: &str) -> Result<()> {
         || !bucket.as_bytes()[0].is_ascii_alphanumeric()
         || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
     {
-        bail!("InvalidBucketName");
+        bail!(RequestError::InvalidBucketName);
     }
     Ok(())
 }
@@ -816,58 +824,60 @@ fn empty_response(status: StatusCode) -> Response {
     response
 }
 
-/// One row per S3 error code: substring matched against error text and the HTTP
-/// status it maps to. A code that is a substring of another (InvalidPart vs
-/// InvalidPartOrder) must be listed after the longer one.
-const S3_ERRORS: &[(&str, StatusCode)] = &[
-    ("NoSuchKey", StatusCode::NOT_FOUND),
-    ("NoSuchBucket", StatusCode::NOT_FOUND),
-    ("NoSuchUpload", StatusCode::NOT_FOUND),
-    ("EntityTooLarge", StatusCode::PAYLOAD_TOO_LARGE),
-    ("SlowDown", StatusCode::SERVICE_UNAVAILABLE),
-    ("PreconditionFailed", StatusCode::PRECONDITION_FAILED),
-    ("NotModified", StatusCode::NOT_MODIFIED),
-    ("BucketNotEmpty", StatusCode::CONFLICT),
-    ("EntityTooSmall", StatusCode::BAD_REQUEST),
-    ("IncompleteBody", StatusCode::BAD_REQUEST),
-    ("XAmzContentSHA256Mismatch", StatusCode::BAD_REQUEST),
-    ("InvalidPartOrder", StatusCode::BAD_REQUEST),
-    ("InvalidPart", StatusCode::BAD_REQUEST),
-    ("InvalidRequest", StatusCode::BAD_REQUEST),
-    ("InvalidRange", StatusCode::RANGE_NOT_SATISFIABLE),
-    ("InvalidArgument", StatusCode::BAD_REQUEST),
-    ("InvalidBucketName", StatusCode::BAD_REQUEST),
-    ("MalformedXML", StatusCode::BAD_REQUEST),
-    ("NotImplemented", StatusCode::NOT_IMPLEMENTED),
-    ("MethodNotAllowed", StatusCode::METHOD_NOT_ALLOWED),
-    ("AccessDenied", StatusCode::FORBIDDEN),
-    ("SignatureDoesNotMatch", StatusCode::FORBIDDEN),
-    ("RequestTimeTooSkewed", StatusCode::FORBIDDEN),
-];
+fn classify(error: &anyhow::Error) -> Option<RequestError> {
+    use crate::limits::LimitError;
+    error.downcast_ref::<RequestError>().copied().or_else(|| {
+        error.chain().find_map(|cause| {
+            if let Some(kind) = cause.downcast_ref::<RequestError>() {
+                return Some(*kind);
+            }
+            cause.downcast_ref::<LimitError>().map(|kind| match kind {
+                LimitError::SlowDown => RequestError::SlowDown,
+                LimitError::EntityTooLarge => RequestError::EntityTooLarge,
+            })
+        })
+    })
+}
 
 fn status_for(error: &anyhow::Error) -> StatusCode {
-    let text = error.to_string();
-    S3_ERRORS
-        .iter()
-        .find(|(code, _)| text.contains(code))
-        .map(|(_, status)| *status)
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    use RequestError::*;
+    match classify(error) {
+        Some(NoSuchKey | NoSuchBucket | NoSuchUpload) => StatusCode::NOT_FOUND,
+        Some(EntityTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        Some(SlowDown) => StatusCode::SERVICE_UNAVAILABLE,
+        Some(PreconditionFailed) => StatusCode::PRECONDITION_FAILED,
+        Some(NotModified) => StatusCode::NOT_MODIFIED,
+        Some(BucketNotEmpty) => StatusCode::CONFLICT,
+        Some(InvalidRange) => StatusCode::RANGE_NOT_SATISFIABLE,
+        Some(NotImplemented) => StatusCode::NOT_IMPLEMENTED,
+        Some(MethodNotAllowed) => StatusCode::METHOD_NOT_ALLOWED,
+        Some(AccessDenied | SignatureDoesNotMatch | RequestTimeTooSkewed) => StatusCode::FORBIDDEN,
+        Some(
+            EntityTooSmall
+            | IncompleteBody
+            | XAmzContentSHA256Mismatch
+            | InvalidPartOrder
+            | InvalidPart
+            | InvalidRequest
+            | InvalidArgument
+            | InvalidBucketName
+            | MalformedXML,
+        ) => StatusCode::BAD_REQUEST,
+        None => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 fn error_code(error: &anyhow::Error) -> String {
-    let text = error.to_string();
-    S3_ERRORS
-        .iter()
-        .find(|(code, _)| text.contains(code))
-        .map(|(code, _)| (*code).to_string())
+    classify(error)
+        .map(|kind| kind.to_string())
         .unwrap_or_else(|| "InternalError".to_string())
 }
 
-fn public_error_message(code: &str, error: &anyhow::Error) -> String {
+fn public_error_message(code: &str) -> &str {
     if code == "InternalError" {
-        "Internal server error".to_string()
+        "Internal server error"
     } else {
-        error.to_string()
+        code
     }
 }
 
@@ -961,11 +971,11 @@ fn request_content_length(headers: &HeaderMap) -> Result<Option<i64>> {
     };
     let value = value
         .to_str()
-        .map_err(|_| anyhow!("InvalidRequest"))?
+        .map_err(|_| anyhow!(RequestError::InvalidRequest))?
         .parse::<i64>()
-        .map_err(|_| anyhow!("InvalidRequest"))?;
+        .map_err(|_| anyhow!(RequestError::InvalidRequest))?;
     if value < 0 {
-        bail!("InvalidRequest");
+        bail!(RequestError::InvalidRequest);
     }
     Ok(Some(value))
 }

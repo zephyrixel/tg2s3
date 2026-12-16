@@ -103,30 +103,27 @@ fn serializes_s3_multipart_and_location_roots() -> Result<()> {
 }
 
 #[test]
-fn maps_s3_error_codes_to_http_statuses() {
+fn maps_typed_s3_errors_without_exposing_untrusted_diagnostics() {
     assert_eq!(
-        status_for(&anyhow!("InvalidRequest")),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(status_for(&anyhow!("BucketNotEmpty")), StatusCode::CONFLICT);
-    assert_eq!(
-        status_for(&anyhow!(
-            "IncompleteBody: request Content-Length 10 does not match body length 4"
-        )),
+        status_for(&anyhow!(RequestError::InvalidArgument)),
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        status_for(&anyhow!("MethodNotAllowed")),
-        StatusCode::METHOD_NOT_ALLOWED
+        status_for(&anyhow!(RequestError::BucketNotEmpty)),
+        StatusCode::CONFLICT
     );
+    let incomplete = anyhow!(RequestError::IncompleteBody).context("length 4, expected 10");
+    assert_eq!(status_for(&incomplete), StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&incomplete), "IncompleteBody");
     assert_eq!(
-        status_for(&anyhow!("NotImplemented")),
-        StatusCode::NOT_IMPLEMENTED
+        error_code(&anyhow!(RequestError::InvalidPartOrder)),
+        "InvalidPartOrder"
     );
-    // Longest-match ordering: InvalidPartOrder must not collapse to InvalidPart.
-    assert_eq!(error_code(&anyhow!("InvalidPartOrder")), "InvalidPartOrder");
+    let untrusted = anyhow!("upstream error: NoSuchKey in /secret/catalog");
+    assert_eq!(status_for(&untrusted), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error_code(&untrusted), "InternalError");
     assert_eq!(
-        public_error_message("InternalError", &anyhow!("database path: /secret")),
+        public_error_message(&error_code(&untrusted)),
         "Internal server error"
     );
 }

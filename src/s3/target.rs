@@ -1,3 +1,4 @@
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow};
 use axum::http::{HeaderMap, Uri, header};
 
@@ -52,6 +53,6 @@ impl Target {
 pub(super) fn decode_path(path: &str) -> Result<String> {
     Ok(percent_encoding::percent_decode_str(path)
         .decode_utf8()
-        .map_err(|_| anyhow!("InvalidRequest"))?
+        .map_err(|_| anyhow!(RequestError::InvalidRequest))?
         .to_string())
 }

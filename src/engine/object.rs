@@ -2,6 +2,7 @@ use super::{Engine, now};
 use crate::engine::WriteStream;
 use crate::limits::check_size;
 use crate::model::{ObjectCondition, ObjectMetadata, ObjectRecord, UploadRecord};
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -19,7 +20,7 @@ impl Engine {
         self.require_bucket(bucket).await?;
         check_size(expected_length, self.config.max_object_size)?;
         if !condition.allows(self.db.etag(bucket, key).await?.as_deref()) {
-            bail!("PreconditionFailed");
+            bail!(RequestError::PreconditionFailed);
         }
         let _permit = self.limits.admission.acquire().await?;
         let upload_id = format!("put-{}", Uuid::new_v4());
@@ -40,9 +41,7 @@ impl Engine {
             if let Some(expected) = expected_length
                 && expected != actual_length
             {
-                bail!(
-                    "IncompleteBody: request Content-Length {expected} does not match body length {actual_length}"
-                );
+                return Err(anyhow::anyhow!(RequestError::IncompleteBody).context(format!("request Content-Length {expected} does not match body length {actual_length}")));
             }
             let released_blocks = match self
                 .db
@@ -89,7 +88,7 @@ impl Engine {
             .db
             .get_object(bucket, key)
             .await?
-            .ok_or_else(|| anyhow!("NoSuchKey"))?;
+            .ok_or_else(|| anyhow!(RequestError::NoSuchKey))?;
         validate_object_layout(&object)?;
         Ok(object)
     }

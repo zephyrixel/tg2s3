@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::request_error::RequestError;
 use anyhow::{Result, bail};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -171,7 +172,10 @@ impl SpoolBudget {
                     .checked_add(bytes)
                     .filter(|total| *total <= self.max_bytes)
             })
-            .map_err(|_| anyhow::anyhow!("SlowDown: shared upload spool budget exhausted"))?;
+            .map_err(|_| {
+                anyhow::anyhow!(RequestError::SlowDown)
+                    .context("shared upload spool budget exhausted")
+            })?;
         Ok(())
     }
 

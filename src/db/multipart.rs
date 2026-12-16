@@ -2,6 +2,7 @@ use crate::model::{
     BlockRef, MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord,
     UploadListing, UploadRecord, key_successor,
 };
+use crate::request_error::RequestError;
 use anyhow::{Result, bail};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +31,7 @@ impl Db {
         .execute(&self.pool)
         .await?;
         if result.rows_affected() != 1 {
-            bail!("NoSuchBucket");
+            bail!(RequestError::NoSuchBucket);
         }
         Ok(())
     }
@@ -67,7 +68,7 @@ impl Db {
         .bind(upload).bind(bucket).bind(key).bind(marker).bind(i64::try_from(limit.max(1))?)
         .fetch_all(&self.pool).await?;
         if rows.is_empty() {
-            bail!("NoSuchUpload");
+            bail!(RequestError::NoSuchUpload);
         }
         Ok(rows
             .into_iter()
@@ -136,7 +137,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         if upload_lock.rows_affected() != 1 {
-            bail!("NoSuchUpload");
+            bail!(RequestError::NoSuchUpload);
         }
         let queued_ids = block_ids.iter().map(|block| block.id).collect::<Vec<_>>();
         ensure_blocks_not_queued(&mut tx, &queued_ids).await?;
@@ -145,7 +146,7 @@ impl Db {
             .iter()
             .any(|block| !new_block_ids.insert(block.id))
         {
-            bail!("InvalidPart");
+            bail!(RequestError::InvalidPart);
         }
         let old = sqlx::query(
             "SELECT b.id, pb.ordinal, pb.byte_offset, pb.size, b.chat_id, b.message_id,

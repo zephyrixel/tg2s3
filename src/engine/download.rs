@@ -2,6 +2,7 @@ use super::Engine;
 use crate::db::ObjectRead;
 use crate::limits::AdmissionPermit;
 use crate::model::ObjectRecord;
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use futures_util::Stream;
@@ -34,7 +35,7 @@ impl Engine {
             .db
             .pin_object(bucket, key)
             .await?
-            .ok_or_else(|| anyhow!("NoSuchKey"))?;
+            .ok_or_else(|| anyhow!(RequestError::NoSuchKey))?;
         super::object::validate_object_layout(&read.object)?;
         Ok(OpenRead {
             snapshot: read,

@@ -1,6 +1,7 @@
 use super::Db;
 use super::support::now;
 use crate::model::{BlockRef, TelegramBackend};
+use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use sqlx::SqliteConnection;
 use uuid::Uuid;
@@ -34,7 +35,7 @@ impl Db {
         .execute(&self.pool)
         .await?;
         if result.rows_affected() != 1 {
-            bail!("NoSuchUpload");
+            bail!(RequestError::NoSuchUpload);
         }
         Ok(id)
     }
