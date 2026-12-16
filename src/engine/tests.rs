@@ -187,6 +187,7 @@ fn multipart_document(body: &[u8], content_type: &str) -> Vec<u8> {
 fn validates_object_block_layout() {
     let object = ObjectRecord {
         id: 1,
+        generation: "fixture".to_string(),
         bucket: "bucket".to_string(),
         key: "key".to_string(),
         size: 3,

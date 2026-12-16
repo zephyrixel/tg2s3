@@ -2,6 +2,7 @@ use crate::model::{BlockRef, ObjectCondition, ObjectRecord, PartRecord, UploadRe
 use anyhow::{Result, anyhow, bail};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
 
 use super::Db;
 use super::support::{
@@ -256,6 +257,8 @@ impl Db {
         let bucket: String = upload.get("bucket");
         let key: String = upload.get("object_key");
         let metadata_json: String = upload.get("metadata_json");
+        let metadata = serde_json::from_str(&metadata_json)?;
+        let generation = Uuid::new_v4().simple().to_string();
         let created_at: i64 = upload.get("created_at");
         let mut old_blocks = remove_existing_object(&mut tx, &bucket, &key, condition)
             .await?
@@ -264,8 +267,8 @@ impl Db {
         let modified_at = now();
         let object_row = sqlx::query(
             "INSERT INTO objects
-             (bucket, object_key, size, etag, metadata_json, created_at, modified_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              RETURNING id",
         )
         .bind(&bucket)
@@ -275,11 +278,13 @@ impl Db {
         .bind(metadata_json)
         .bind(created_at)
         .bind(modified_at)
+        .bind(&generation)
         .fetch_one(&mut *tx)
         .await?;
         let object_id: i64 = object_row.get("id");
         let mut ordinal = 0_i64;
         let mut offset = 0_i64;
+        let mut blocks = Vec::with_capacity(block_ids.len());
         for part in parts {
             for block in &part.blocks {
                 sqlx::query(
@@ -307,6 +312,11 @@ impl Db {
                     .bind(block.id)
                     .execute(&mut *tx)
                     .await?;
+                blocks.push(BlockRef {
+                    ordinal,
+                    offset,
+                    ..block.clone()
+                });
                 ordinal += 1;
                 offset += block.size;
             }
@@ -338,10 +348,18 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let object = self
-            .get_object(&bucket, &key)
-            .await?
-            .ok_or_else(|| anyhow!("object disappeared after commit"))?;
+        let object = ObjectRecord {
+            id: object_id,
+            generation,
+            bucket,
+            key,
+            size,
+            etag: etag.to_string(),
+            metadata,
+            created_at,
+            modified_at,
+            blocks,
+        };
         Ok(Some((object, old_blocks)))
     }
 

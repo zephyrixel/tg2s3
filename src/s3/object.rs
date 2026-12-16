@@ -80,14 +80,7 @@ pub(super) async fn copy_object(
     };
     let object = state
         .engine
-        .copy_object(
-            &source_bucket,
-            &source_key,
-            bucket,
-            key,
-            &metadata,
-            condition,
-        )
+        .copy_object(&source_object, bucket, key, &metadata, condition)
         .await?;
     xml_response(CopyObjectResult {
         etag: quoted(&object.etag),

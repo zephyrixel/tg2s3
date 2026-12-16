@@ -4,7 +4,7 @@ use crate::model::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,19 +51,6 @@ pub(super) fn validate_parts_layout(parts: &[PartRecord]) -> Result<i64> {
             .ok_or_else(|| anyhow!("object storage layout is invalid"))?;
     }
     Ok(total)
-}
-
-pub(super) async fn load_object_blocks(pool: &SqlitePool, object_id: i64) -> Result<Vec<BlockRef>> {
-    let rows = sqlx::query(
-        "SELECT b.id, ob.ordinal, ob.byte_offset, ob.size, b.chat_id, b.message_id,
-                b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date
-         FROM object_blocks ob JOIN telegram_blocks b ON b.id = ob.block_id
-         WHERE ob.object_id = ?1 ORDER BY ob.ordinal",
-    )
-    .bind(object_id)
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter().map(block_from_row).collect()
 }
 
 pub(super) async fn load_object_blocks_tx(

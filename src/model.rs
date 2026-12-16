@@ -148,6 +148,7 @@ pub struct BlockRef {
 #[derive(Clone, Debug)]
 pub struct ObjectRecord {
     pub id: i64,
+    pub generation: String,
     pub bucket: String,
     pub key: String,
     pub size: i64,

@@ -1,29 +1,33 @@
 use crate::model::{ListingRecord, ObjectCondition, ObjectMetadata, ObjectRecord, key_successor};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use sqlx::Row;
+use uuid::Uuid;
 
 use super::Db;
 use super::support::{
-    ensure_blocks_not_queued, load_object_blocks, now, parse_metadata, remove_existing_object,
+    ensure_blocks_not_queued, load_object_blocks_tx, now, parse_metadata, remove_existing_object,
 };
 
 impl Db {
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectRecord>> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT id, size, etag, metadata_json, created_at, modified_at
+            "SELECT id, generation, size, etag, metadata_json, created_at, modified_at
              FROM objects WHERE bucket = ?1 AND object_key = ?2",
         )
         .bind(bucket)
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
             return Ok(None);
         };
         let id: i64 = row.get("id");
-        let blocks = load_object_blocks(&self.pool, id).await?;
+        let blocks = load_object_blocks_tx(&mut tx, id).await?;
+        tx.commit().await?;
         Ok(Some(ObjectRecord {
             id,
+            generation: row.try_get("generation")?,
             bucket: bucket.to_string(),
             key: key.to_string(),
             size: row.get("size"),
@@ -89,26 +93,15 @@ impl Db {
         bucket: &str,
         key: &str,
         condition: &ObjectCondition,
-    ) -> Result<Option<ObjectRecord>> {
+    ) -> Result<Option<Vec<crate::model::BlockRef>>> {
         let mut tx = self.pool.begin().await?;
-        let Some((object_id, old_blocks)) =
-            remove_existing_object(&mut tx, bucket, key, condition).await?
+        let Some((_, old_blocks)) = remove_existing_object(&mut tx, bucket, key, condition).await?
         else {
             tx.rollback().await?;
             return Ok(None);
         };
         tx.commit().await?;
-        Ok(Some(ObjectRecord {
-            id: object_id,
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            size: 0,
-            etag: String::new(),
-            metadata: ObjectMetadata::default(),
-            created_at: 0,
-            modified_at: 0,
-            blocks: old_blocks,
-        }))
+        Ok(Some(old_blocks))
     }
 
     pub async fn copy_object(
@@ -122,15 +115,16 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         let source_lock = sqlx::query(
             "UPDATE objects SET modified_at = modified_at
-             WHERE id = ?1 AND bucket = ?2 AND object_key = ?3",
+             WHERE id = ?1 AND bucket = ?2 AND object_key = ?3 AND generation = ?4",
         )
         .bind(source.id)
         .bind(&source.bucket)
         .bind(&source.key)
+        .bind(&source.generation)
         .execute(&mut *tx)
         .await?;
         if source_lock.rows_affected() != 1 {
-            bail!("NoSuchKey");
+            bail!("PreconditionFailed: copy source version changed");
         }
         let source_block_ids = source
             .blocks
@@ -143,10 +137,11 @@ impl Db {
             .map(|(_, blocks)| blocks)
             .unwrap_or_default();
         let timestamp = now();
+        let generation = Uuid::new_v4().simple().to_string();
         let object_row = sqlx::query(
             "INSERT INTO objects
-             (bucket, object_key, size, etag, metadata_json, created_at, modified_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
              RETURNING id",
         )
         .bind(bucket)
@@ -155,7 +150,7 @@ impl Db {
         .bind(&source.etag)
         .bind(serde_json::to_string(metadata)?)
         .bind(timestamp)
-        .bind(timestamp)
+        .bind(&generation)
         .fetch_one(&mut *tx)
         .await?;
         let object_id: i64 = object_row.get("id");
@@ -185,10 +180,18 @@ impl Db {
             .await?;
         }
         tx.commit().await?;
-        let object = self
-            .get_object(bucket, key)
-            .await?
-            .ok_or_else(|| anyhow!("copy result disappeared"))?;
+        let object = ObjectRecord {
+            id: object_id,
+            generation,
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            size: source.size,
+            etag: source.etag.clone(),
+            metadata: metadata.clone(),
+            created_at: timestamp,
+            modified_at: timestamp,
+            blocks: source.blocks.clone(),
+        };
         Ok((object, old_blocks))
     }
 }

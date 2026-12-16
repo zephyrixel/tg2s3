@@ -15,6 +15,7 @@ fn parses_full_suffix_and_open_ranges() -> Result<()> {
 fn etag_conditions_take_precedence_over_date_conditions() -> Result<()> {
     let object = ObjectRecord {
         id: 1,
+        generation: "fixture".to_string(),
         bucket: "bucket".to_string(),
         key: "key".to_string(),
         size: 0,

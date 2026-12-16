@@ -278,6 +278,17 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         .await?
         .expect("delete source");
     assert!(db.get_object("bucket", "two").await?.is_some());
+
+    // Reusing the SQLite row ID must not resurrect a previously read copy
+    // source. The original blocks still exist because "two" holds them.
+    sqlx::query(
+        "INSERT INTO objects
+         (id,bucket,object_key,size,etag,metadata_json,created_at,modified_at,generation)
+         VALUES(?1,'bucket','one',0,'new','{}',1,1,'new-generation')",
+    )
+    .bind(source.id)
+    .execute(db.pool())
+    .await?;
     assert!(
         db.copy_object(
             &source,
@@ -348,6 +359,7 @@ async fn baseline_adopts_existing_database_without_losing_metadata() -> Result<(
     let object = db.get_object("legacy", "file.txt").await?.expect("object");
     assert_eq!(object.size, 3);
     assert_eq!(object.etag, "etag");
+    assert_eq!(object.generation.len(), 32);
     assert!(db.get_bucket_cors("legacy").await?.is_none());
     Ok(())
 }

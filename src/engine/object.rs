@@ -101,24 +101,22 @@ impl Engine {
         let Some(deleted) = deleted else {
             return Ok(false);
         };
-        self.reclaim_blocks(deleted.blocks);
+        self.reclaim_blocks(deleted);
         Ok(true)
     }
 
     pub async fn copy_object(
         &self,
-        source_bucket: &str,
-        source_key: &str,
+        source: &ObjectRecord,
         bucket: &str,
         key: &str,
         metadata: &ObjectMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectRecord> {
         self.require_bucket(bucket).await?;
-        let source = self.get_object(source_bucket, source_key).await?;
         let (object, released_blocks) = self
             .db
-            .copy_object(&source, bucket, key, metadata, condition)
+            .copy_object(source, bucket, key, metadata, condition)
             .await?;
         self.reclaim_blocks(released_blocks);
         Ok(object)
