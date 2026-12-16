@@ -1,9 +1,9 @@
 use super::task::{UploadTasks, start_file_task};
 use super::{BlockSpec, UploadContext, UploadedBlock, block_size, drain_tasks, reap_one};
 use crate::config::Config;
+use crate::engine::WriteStream;
 use crate::limits::{SpoolBudget, TransferDirection, TransferLimits};
 use anyhow::{Result, anyhow, bail};
-use axum::body::Body;
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ pub(super) async fn upload_unknown_length(
     context: &UploadContext,
     upload_id: &str,
     part_number: i32,
-    body: Body,
+    body: WriteStream,
 ) -> Result<(Vec<UploadedBlock>, i64, Md5)> {
     let spool = spool_body(
         &context.config,
@@ -123,7 +123,7 @@ async fn spool_body(
     limits: &TransferLimits,
     upload_id: &str,
     part_number: i32,
-    body: Body,
+    body: WriteStream,
 ) -> Result<Spool> {
     let directory = config.data_dir.join("upload-spool");
     fs::create_dir_all(&directory).await?;
@@ -147,10 +147,10 @@ async fn spool_body(
         .open(&spool.path)
         .await?;
     spool.cleanup_on_drop = true;
-    let mut source = body.into_data_stream();
+    let mut source = body;
     let result = async {
         while let Some(frame) = source.next().await {
-            let data = frame.map_err(anyhow::Error::from)?;
+            let data = frame?;
             let next_size = spool
                 .size
                 .checked_add(data.len() as i64)

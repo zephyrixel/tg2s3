@@ -1,11 +1,11 @@
 use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART, now};
+use crate::engine::WriteStream;
 use crate::limits::check_size;
 use crate::model::{
     MultipartCompletion, MultipartPage, MultipartSearch, ObjectCondition, ObjectMetadata,
     PartListing, PartRecord, UploadRecord, common_prefix, key_successor, normalize_etag,
 };
 use anyhow::{Result, anyhow, bail};
-use axum::body::Body;
 use md5::{Digest, Md5};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -35,23 +35,19 @@ impl Engine {
 
     pub async fn upload_part(
         &self,
+        bucket: &str,
+        key: &str,
         upload_id: &str,
         part_number: i32,
-        body: Body,
+        body: WriteStream,
         expected_length: Option<i64>,
     ) -> Result<PartRecord> {
         if !(1..=10_000).contains(&part_number) {
-            bail!("part number must be between 1 and 10,000");
+            bail!("InvalidArgument: part number must be between 1 and 10,000");
         }
-        let upload = self
-            .db
-            .get_upload(upload_id)
-            .await?
-            .ok_or_else(|| anyhow!("NoSuchUpload"))?;
-        if upload.kind != "multipart" {
-            bail!("NoSuchUpload");
-        }
+        self.require_upload(bucket, key, upload_id).await?;
         check_size(expected_length, self.config.max_object_size)?;
+        let _permit = self.limits.admission.acquire().await?;
         let (part, size) = self
             .upload_stream(upload_id, part_number, body, expected_length)
             .await?;
@@ -85,6 +81,7 @@ impl Engine {
         requested: &[(i32, String)],
         condition: &ObjectCondition,
     ) -> Result<MultipartCompletion> {
+        self.require_bucket(bucket).await?;
         if requested.is_empty() || requested.len() > MAX_MULTIPART_PARTS {
             bail!("InvalidPart");
         }
@@ -133,14 +130,7 @@ impl Engine {
         condition: &ObjectCondition,
         fingerprint: &str,
     ) -> Result<MultipartCompletion> {
-        let upload = self
-            .db
-            .get_upload(upload_id)
-            .await?
-            .ok_or_else(|| anyhow!("NoSuchUpload"))?;
-        if upload.kind != "multipart" || upload.bucket != bucket || upload.key != key {
-            bail!("NoSuchUpload");
-        }
+        self.require_upload(bucket, key, upload_id).await?;
         let stored = self.db.get_parts(upload_id, false).await?;
         // S3 allows completing with a subset of the uploaded parts; unused
         // parts are released by the commit transaction.
@@ -291,7 +281,19 @@ impl Engine {
         Ok(page)
     }
 
-    pub async fn abort_multipart(&self, upload_id: &str) -> Result<bool> {
+    async fn require_upload(&self, bucket: &str, key: &str, upload_id: &str) -> Result<()> {
+        self.require_bucket(bucket).await?;
+        if self.db.get_upload(upload_id).await?.is_some_and(|upload| {
+            upload.kind == "multipart" && upload.bucket == bucket && upload.key == key
+        }) {
+            Ok(())
+        } else {
+            bail!("NoSuchUpload")
+        }
+    }
+
+    pub async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> Result<bool> {
+        self.require_upload(bucket, key, upload_id).await?;
         let released_blocks = self.db.abort_upload_with_blocks(upload_id).await?;
         let Some(released_blocks) = released_blocks else {
             return Ok(false);

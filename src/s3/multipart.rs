@@ -173,9 +173,7 @@ fn page_limit(query: &[(String, String)], name: &str) -> Result<usize> {
 }
 
 pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> Result<Response> {
-    if !engine.db.bucket_exists(bucket).await? {
-        bail!("NoSuchBucket");
-    }
+    engine.require_bucket(bucket).await?;
     let bytes = to_bytes(body, 4 * 1024 * 1024).await?;
     let request: DeleteRequest =
         from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!("MalformedXML"))?)

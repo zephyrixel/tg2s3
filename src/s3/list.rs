@@ -4,13 +4,13 @@ use super::xml::{
 use super::{format_time, query_value, quoted};
 use crate::engine::Engine;
 use crate::model::{common_prefix, key_successor};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use axum::response::Response;
 use base64::Engine as _;
 use std::collections::HashSet;
 
 pub(super) async fn list_buckets(engine: &Engine) -> Result<Response> {
-    let buckets = engine.db.list_buckets().await?;
+    let buckets = engine.list_buckets().await?;
     let response = ListAllMyBuckets {
         buckets: Buckets {
             bucket: buckets
@@ -30,9 +30,7 @@ pub(super) async fn list_objects(
     bucket: &str,
     query: &[(String, String)],
 ) -> Result<Response> {
-    if !engine.db.bucket_exists(bucket).await? {
-        bail!("NoSuchBucket");
-    }
+    engine.require_bucket(bucket).await?;
     let prefix = query_value(query, "prefix").unwrap_or_default();
     let delimiter = query_value(query, "delimiter").unwrap_or_default();
     let max_keys = match query_value(query, "max-keys") {
@@ -77,8 +75,7 @@ pub(super) async fn list_objects(
     if max_keys > 0 {
         'scan: loop {
             let entries = engine
-                .db
-                .list_objects(bucket, &prefix, &lower, lower_inclusive, SCAN_BATCH_SIZE)
+                .scan_objects(bucket, &prefix, &lower, lower_inclusive, SCAN_BATCH_SIZE)
                 .await?;
             let page_len = entries.len();
             if page_len == 0 {
@@ -115,8 +112,7 @@ pub(super) async fn list_objects(
                     }
                     if contents.len() + common_prefixes.len() >= max_keys {
                         truncated = !engine
-                            .db
-                            .list_objects(bucket, &prefix, &lower, lower_inclusive, 1)
+                            .scan_objects(bucket, &prefix, &lower, lower_inclusive, 1)
                             .await?
                             .is_empty();
                         if truncated {
@@ -136,8 +132,7 @@ pub(super) async fn list_objects(
                     });
                     if contents.len() + common_prefixes.len() >= max_keys {
                         truncated = !engine
-                            .db
-                            .list_objects(bucket, &prefix, &lower, false, 1)
+                            .scan_objects(bucket, &prefix, &lower, false, 1)
                             .await?
                             .is_empty();
                         if truncated {

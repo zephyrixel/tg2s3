@@ -1,3 +1,4 @@
+use crate::engine::WriteStream;
 use anyhow::{Result, anyhow, bail};
 use axum::body::{Body, to_bytes};
 use axum::http::HeaderMap;
@@ -5,6 +6,13 @@ use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 
 const MAX_CONTROL_BODY: usize = 4 * 1024 * 1024;
+
+pub(super) fn into_write_stream(body: Body) -> WriteStream {
+    Box::pin(
+        body.into_data_stream()
+            .map(|item| item.map_err(anyhow::Error::from)),
+    )
+}
 
 pub(super) async fn attest_payload(
     headers: &HeaderMap,

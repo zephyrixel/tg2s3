@@ -5,7 +5,6 @@ use self::xml::{
 };
 use crate::auth::SigV4;
 use crate::engine::Engine;
-use crate::limits::check_size;
 use crate::model::{
     CorsConfiguration, ObjectCondition, ObjectMetadata, ObjectRecord, normalize_etag,
 };
@@ -57,12 +56,12 @@ async fn healthz() -> Response {
 }
 
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    match state.engine.db.ping().await {
+    match state.engine.ready().await {
         Ok(()) => empty_response(StatusCode::OK),
-        Err(error) => Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .body(Body::from(format!("database unavailable: {error}")))
-            .unwrap_or_else(|_| empty_response(StatusCode::SERVICE_UNAVAILABLE)),
+        Err(error) => {
+            tracing::warn!(error = %error, "catalog readiness check failed");
+            empty_response(StatusCode::SERVICE_UNAVAILABLE)
+        }
     }
 }
 
@@ -265,10 +264,9 @@ async fn dispatch_bucket(
     if query_has(query, "location") {
         return if method == Method::GET {
             xml_response(BucketLocation {
-                location: if state.engine.config.region == "us-east-1" {
-                    String::new()
-                } else {
-                    state.engine.config.region.clone()
+                location: {
+                    state.engine.require_bucket(bucket).await?;
+                    state.engine.bucket_location().to_string()
                 },
             })
         } else {
@@ -296,7 +294,7 @@ async fn dispatch_bucket(
     match method {
         Method::PUT => {
             validate_bucket(bucket)?;
-            state.engine.db.create_bucket(bucket).await?;
+            state.engine.create_bucket(bucket).await?;
             let mut response = empty_response(StatusCode::OK);
             response.headers_mut().insert(
                 header::LOCATION,
@@ -305,17 +303,13 @@ async fn dispatch_bucket(
             Ok(response)
         }
         Method::HEAD => {
-            if state.engine.db.bucket_exists(bucket).await? {
-                Ok(empty_response(StatusCode::OK))
-            } else {
-                Err(anyhow!("NoSuchBucket"))
-            }
+            state.engine.require_bucket(bucket).await?;
+            Ok(empty_response(StatusCode::OK))
         }
-        Method::DELETE => match state.engine.db.delete_bucket(bucket).await? {
-            None => Err(anyhow!("NoSuchBucket")),
-            Some(false) => Err(anyhow!("BucketNotEmpty")),
-            Some(true) => Ok(empty_response(StatusCode::NO_CONTENT)),
-        },
+        Method::DELETE => {
+            state.engine.delete_bucket(bucket).await?;
+            Ok(empty_response(StatusCode::NO_CONTENT))
+        }
         Method::GET => list_objects(&state.engine, bucket, query).await,
         _ => Err(anyhow!("MethodNotAllowed")),
     }
@@ -331,9 +325,6 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
         headers,
         body,
     } = request;
-    if !state.engine.db.bucket_exists(bucket).await? {
-        bail!("NoSuchBucket");
-    }
     if let Some(upload_id) = query_value(query, "uploadId") {
         if method == Method::POST {
             return complete_multipart(
@@ -345,15 +336,6 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
                 &object_condition(headers),
             )
             .await;
-        }
-        let upload = state
-            .engine
-            .db
-            .get_upload(&upload_id)
-            .await?
-            .ok_or_else(|| anyhow!("NoSuchUpload"))?;
-        if upload.bucket != bucket || upload.key != key {
-            bail!("NoSuchUpload");
         }
         return match method {
             Method::GET => list_parts(&state.engine, bucket, key, &upload_id, query).await,
@@ -368,11 +350,16 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
                     .parse::<i32>()
                     .map_err(|_| anyhow!("InvalidArgument"))?;
                 let length = request_content_length(headers)?;
-                check_size(length, state.engine.limits.max_object_size)?;
-                let _permit = state.engine.limits.admission.acquire().await?;
                 let part = state
                     .engine
-                    .upload_part(&upload_id, part_number, body, length)
+                    .upload_part(
+                        bucket,
+                        key,
+                        &upload_id,
+                        part_number,
+                        body::into_write_stream(body),
+                        length,
+                    )
                     .await?;
                 let mut response = empty_response(StatusCode::OK);
                 response
@@ -381,7 +368,11 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
                 Ok(response)
             }
             Method::DELETE => {
-                if !state.engine.abort_multipart(&upload_id).await? {
+                if !state
+                    .engine
+                    .abort_multipart(bucket, key, &upload_id)
+                    .await?
+                {
                     bail!("NoSuchUpload");
                 }
                 Ok(empty_response(StatusCode::NO_CONTENT))
@@ -395,18 +386,21 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
             .and_then(|value| value.to_str().ok())
         {
             let condition = object_condition(headers);
-            check_write_conditions(state.engine.db.get_object(bucket, key).await?, &condition)?;
             return copy_object(state, bucket, key, source, headers, &condition).await;
         }
         let condition = object_condition(headers);
-        check_write_conditions(state.engine.db.get_object(bucket, key).await?, &condition)?;
         let metadata = metadata_from_headers(headers);
         let length = request_content_length(headers)?;
-        check_size(length, state.engine.limits.max_object_size)?;
-        let _permit = state.engine.limits.admission.acquire().await?;
         let object = state
             .engine
-            .put_object(bucket, key, body, metadata, length, condition)
+            .put_object(
+                bucket,
+                key,
+                body::into_write_stream(body),
+                metadata,
+                length,
+                condition,
+            )
             .await?;
         let mut response = empty_response(StatusCode::OK);
         response
@@ -431,7 +425,6 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
         get_object(&state.engine, bucket, key, headers, method == Method::HEAD).await
     } else if method == Method::DELETE {
         let condition = object_condition(headers);
-        check_write_conditions(state.engine.db.get_object(bucket, key).await?, &condition)?;
         let _ = state.engine.delete_object(bucket, key, &condition).await?;
         Ok(empty_response(StatusCode::NO_CONTENT))
     } else {
@@ -439,21 +432,20 @@ async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
     }
 }
 
-async fn effective_cors(state: &AppState, uri: &Uri, headers: &HeaderMap) -> CorsConfiguration {
-    let Ok(target) = Target::parse(uri, headers, state.public_host.as_deref()) else {
-        return state.cors.clone();
-    };
+async fn effective_cors(
+    state: &AppState,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<CorsConfiguration> {
+    let target = Target::parse(uri, headers, state.public_host.as_deref())?;
     let Some(bucket) = target.bucket else {
-        return state.cors.clone();
+        return Ok(state.cors.clone());
     };
-    state
+    Ok(state
         .engine
-        .db
-        .get_bucket_cors(&bucket)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| state.cors.clone())
+        .cors_override(&bucket)
+        .await?
+        .unwrap_or_else(|| state.cors.clone()))
 }
 
 async fn apply_cors(
@@ -468,7 +460,9 @@ async fn apply_cors(
     else {
         return response;
     };
-    let cors = effective_cors(state, uri, request_headers).await;
+    let Ok(cors) = effective_cors(state, uri, request_headers).await else {
+        return response;
+    };
     let origin_allowed = cors
         .allowed_origins
         .iter()
@@ -522,47 +516,28 @@ fn allow_methods(cors: &CorsConfiguration) -> Vec<String> {
 }
 
 async fn get_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
-    if !state.engine.db.bucket_exists(bucket).await? {
-        bail!("NoSuchBucket");
-    }
-    let configuration = effective_bucket_cors(state, bucket).await;
+    state.engine.require_bucket(bucket).await?;
+    let configuration = state
+        .engine
+        .cors_override(bucket)
+        .await?
+        .unwrap_or_else(|| state.cors.clone());
     xml_response(CorsConfigurationXml::from(&configuration))
 }
 
 async fn put_bucket_cors(state: &AppState, bucket: &str, body: Body) -> Result<Response> {
-    if !state.engine.db.bucket_exists(bucket).await? {
-        bail!("NoSuchBucket");
-    }
     let bytes = to_bytes(body, 1024 * 1024).await?;
     let xml: CorsConfigurationXml =
         from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!("MalformedXML"))?)
             .map_err(|_| anyhow!("MalformedXML"))?;
     let configuration = xml.into_configuration()?;
-    state
-        .engine
-        .db
-        .set_bucket_cors(bucket, &configuration)
-        .await?;
+    state.engine.set_cors(bucket, Some(&configuration)).await?;
     Ok(empty_response(StatusCode::OK))
 }
 
 async fn delete_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
-    if !state.engine.db.bucket_exists(bucket).await? {
-        bail!("NoSuchBucket");
-    }
-    state.engine.db.delete_bucket_cors(bucket).await?;
+    state.engine.set_cors(bucket, None).await?;
     Ok(empty_response(StatusCode::NO_CONTENT))
-}
-
-async fn effective_bucket_cors(state: &AppState, bucket: &str) -> CorsConfiguration {
-    state
-        .engine
-        .db
-        .get_bucket_cors(bucket)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| state.cors.clone())
 }
 
 fn parse_copy_source(source: &str) -> Result<(String, String)> {
@@ -716,13 +691,6 @@ fn object_condition(headers: &HeaderMap) -> ObjectCondition {
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned),
     }
-}
-
-fn check_write_conditions(object: Option<ObjectRecord>, condition: &ObjectCondition) -> Result<()> {
-    if !condition.allows(object.as_ref().map(|object| object.etag.as_str())) {
-        bail!("PreconditionFailed");
-    }
-    Ok(())
 }
 
 fn check_copy_source_conditions(object: &ObjectRecord, headers: &HeaderMap) -> Result<()> {

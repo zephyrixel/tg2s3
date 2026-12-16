@@ -48,7 +48,9 @@ impl Db {
     }
 
     pub async fn delete_bucket(&self, name: &str) -> Result<Option<bool>> {
-        let mut tx = self.pool.begin().await?;
+        // WAL cannot upgrade a stale read snapshot to a writer. Take the
+        // write transaction before the existence/condition lookup.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists =
             sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)")
                 .bind(name)

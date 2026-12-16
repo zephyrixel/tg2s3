@@ -1,14 +1,14 @@
 use super::Engine;
+use crate::engine::WriteStream;
 use crate::model::PartRecord;
 use anyhow::Result;
-use axum::body::Body;
 
 impl Engine {
     pub(super) async fn upload_stream(
         &self,
         upload_id: &str,
         part_number: i32,
-        body: Body,
+        body: WriteStream,
         expected_length: Option<i64>,
     ) -> Result<(PartRecord, i64)> {
         let context = crate::transfer::UploadContext::new(

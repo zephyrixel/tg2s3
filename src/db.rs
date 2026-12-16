@@ -75,7 +75,9 @@ impl Db {
         chat_id: i64,
         adopt_legacy: bool,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        // WAL cannot upgrade a stale read snapshot to a writer. Take the
+        // write transaction before the existence/condition lookup.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(binding) = sqlx::query_as::<_, (i64, i64)>(
             "SELECT bot_id, chat_id FROM telegram_storage_binding WHERE singleton = 1",
         )

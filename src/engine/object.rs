@@ -1,8 +1,8 @@
 use super::{Engine, now};
+use crate::engine::WriteStream;
 use crate::limits::check_size;
 use crate::model::{ObjectCondition, ObjectMetadata, ObjectRecord, UploadRecord};
 use anyhow::{Result, anyhow, bail};
-use axum::body::Body;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -11,13 +11,17 @@ impl Engine {
         &self,
         bucket: &str,
         key: &str,
-        body: Body,
+        body: WriteStream,
         metadata: ObjectMetadata,
         expected_length: Option<i64>,
         condition: ObjectCondition,
     ) -> Result<ObjectRecord> {
         self.require_bucket(bucket).await?;
         check_size(expected_length, self.config.max_object_size)?;
+        if !condition.allows(self.db.etag(bucket, key).await?.as_deref()) {
+            bail!("PreconditionFailed");
+        }
+        let _permit = self.limits.admission.acquire().await?;
         let upload_id = format!("put-{}", Uuid::new_v4());
         self.db
             .create_upload(&UploadRecord {

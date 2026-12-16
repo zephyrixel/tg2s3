@@ -1,8 +1,8 @@
 use super::task::{UploadTasks, finish_pipe_task, start_pipe_task};
 use super::{BlockSpec, UploadContext, UploadedBlock, block_size, drain_tasks, reap_one};
+use crate::engine::WriteStream;
 use crate::limits::TransferDirection;
 use anyhow::{Result, anyhow, bail};
-use axum::body::Body;
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
 use tokio::io::AsyncWriteExt;
@@ -11,13 +11,13 @@ pub(super) async fn upload_known_length(
     context: &UploadContext,
     upload_id: &str,
     part_number: i32,
-    body: Body,
+    body: WriteStream,
     expected_length: i64,
 ) -> Result<(Vec<UploadedBlock>, i64, Md5)> {
     if expected_length < 0 {
         bail!("InvalidRequest");
     }
-    let mut source = body.into_data_stream();
+    let mut source = body;
     let mut tasks = UploadTasks::new();
     let mut uploaded = Vec::new();
     let mut current = None;

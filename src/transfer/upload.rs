@@ -10,11 +10,11 @@ mod tests;
 
 use crate::config::Config;
 use crate::db::Db;
+use crate::engine::WriteStream;
 use crate::limits::TransferLimits;
 use crate::model::{BlockRef, PartRecord, TelegramBackend};
 use crate::telegram::{StoredDocument, TelegramClient};
 use anyhow::{Result, anyhow};
-use axum::body::Body;
 use md5::Digest;
 use std::path::Path;
 use std::sync::Arc;
@@ -103,7 +103,7 @@ pub(crate) async fn upload(
     mut context: UploadContext,
     upload_id: &str,
     part_number: i32,
-    body: Body,
+    body: WriteStream,
     expected_length: Option<i64>,
 ) -> Result<(PartRecord, i64)> {
     let mut cleanup = UploadCleanupGuard::new(&context.db, &context.telegram);

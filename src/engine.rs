@@ -3,10 +3,14 @@ use crate::db::Db;
 use crate::limits::TransferLimits;
 use crate::telegram::TelegramClient;
 use anyhow::Result;
+use bytes::Bytes;
+use futures_util::Stream;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore};
 
+mod bucket;
 mod download;
 mod gc;
 mod multipart;
@@ -18,12 +22,20 @@ mod transfer;
 pub const MIN_MULTIPART_PART: i64 = 5 * 1024 * 1024;
 pub const MAX_MULTIPART_PARTS: usize = 10_000;
 
+pub type WriteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + 'static>>;
+
+pub struct StorageInspection {
+    pub buckets: usize,
+    pub integrity: String,
+    pub unknown_upload_attempts: i64,
+}
+
 #[derive(Clone)]
 pub struct Engine {
-    pub db: Db,
-    pub telegram: TelegramClient,
-    pub config: Arc<Config>,
-    pub limits: Arc<TransferLimits>,
+    db: Db,
+    telegram: TelegramClient,
+    config: Arc<Config>,
+    limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
     download_slots: Arc<Semaphore>,
     gc_lock: Arc<Mutex<()>>,
@@ -50,7 +62,19 @@ impl Engine {
         }
     }
 
-    async fn require_bucket(&self, bucket: &str) -> Result<()> {
+    pub async fn inspect(&self) -> Result<StorageInspection> {
+        Ok(StorageInspection {
+            buckets: self.db.list_buckets().await?.len(),
+            integrity: self.db.integrity_check().await?,
+            unknown_upload_attempts: self.db.unknown_upload_attempts().await?,
+        })
+    }
+
+    pub(crate) async fn ready(&self) -> Result<()> {
+        self.db.ping().await
+    }
+
+    pub(crate) async fn require_bucket(&self, bucket: &str) -> Result<()> {
         if !self.db.bucket_exists(bucket).await? {
             anyhow::bail!("NoSuchBucket");
         }

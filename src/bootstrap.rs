@@ -37,26 +37,18 @@ pub async fn prepare(config: Config, verify_telegram: bool) -> Result<Engine> {
     } else {
         TelegramClient::new(&config)?
     };
-    let engine = Engine::new(config, db, telegram, retained_spool_bytes);
-
-    let integrity = engine.db.integrity_check().await?;
+    let integrity = db.integrity_check().await?;
     if integrity != "ok" {
         bail!("SQLite integrity check failed: {integrity}");
     }
     if verify_telegram {
-        let check = engine.telegram.verify().await?;
-        engine
-            .db
-            .bind_storage(
-                check.bot_id,
-                engine.config.chat_id,
-                engine.config.adopt_legacy_storage,
-            )
+        let check = telegram.verify().await?;
+        db.bind_storage(check.bot_id, config.chat_id, config.adopt_legacy_storage)
             .await?;
         tracing::info!(chat = %check.title, kind = %check.kind, "Telegram storage chat verified");
     }
-    for bucket in &engine.config.init_buckets {
-        engine.db.create_bucket(bucket).await?;
+    for bucket in &config.init_buckets {
+        db.create_bucket(bucket).await?;
     }
-    Ok(engine)
+    Ok(Engine::new(config, db, telegram, retained_spool_bytes))
 }

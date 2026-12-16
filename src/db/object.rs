@@ -29,6 +29,16 @@ impl Db {
         Ok(Some(ObjectRead { object, pin }))
     }
 
+    pub(crate) async fn etag(&self, bucket: &str, key: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT etag FROM objects WHERE bucket = ?1 AND object_key = ?2")
+                .bind(bucket)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectRecord>> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
@@ -114,7 +124,9 @@ impl Db {
         key: &str,
         condition: &ObjectCondition,
     ) -> Result<Option<Vec<crate::model::BlockRef>>> {
-        let mut tx = self.pool.begin().await?;
+        // WAL cannot upgrade a stale read snapshot to a writer. Take the
+        // write transaction before the existence/condition lookup.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some((_, old_blocks)) = remove_existing_object(&mut tx, bucket, key, condition).await?
         else {
             tx.rollback().await?;

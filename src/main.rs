@@ -53,9 +53,10 @@ async fn main() -> Result<()> {
 
 async fn init(config: Config) -> Result<()> {
     let engine = bootstrap::prepare(config.clone(), true).await?;
+    let inspection = engine.inspect().await?;
     println!("initialized database: {}", config.db_path.display());
-    println!("buckets: {}", engine.db.list_buckets().await?.len());
-    println!("SQLite integrity: {}", engine.db.integrity_check().await?);
+    println!("buckets: {}", inspection.buckets);
+    println!("SQLite integrity: {}", inspection.integrity);
     Ok(())
 }
 
@@ -105,28 +106,29 @@ async fn serve(config: Config) -> Result<()> {
 
 async fn doctor(config: Config) -> Result<()> {
     let engine = bootstrap::prepare(config, true).await?;
-    println!("SQLite integrity: {}", engine.db.integrity_check().await?);
-    println!("buckets: {}", engine.db.list_buckets().await?.len());
+    let inspection = engine.inspect().await?;
+    println!("SQLite integrity: {}", inspection.integrity);
+    println!("buckets: {}", inspection.buckets);
     Ok(())
 }
 
 async fn inspect(config: Config) -> Result<()> {
     let engine = bootstrap::prepare(config, false).await?;
+    let inspection = engine.inspect().await?;
     println!("database ready");
     println!(
         "Telegram upload attempts with unknown outcome: {}",
-        engine.db.unknown_upload_attempts().await?
+        inspection.unknown_upload_attempts
     );
-    println!("SQLite integrity: {}", engine.db.integrity_check().await?);
-    println!("buckets: {}", engine.db.list_buckets().await?.len());
+    println!("SQLite integrity: {}", inspection.integrity);
+    println!("buckets: {}", inspection.buckets);
     Ok(())
 }
 
 async fn gc(config: Config, limit: Option<usize>) -> Result<()> {
+    let limit = limit.unwrap_or(config.gc_limit);
     let engine = bootstrap::prepare(config, true).await?;
-    let processed = engine
-        .run_gc(limit.unwrap_or(engine.config.gc_limit))
-        .await?;
+    let processed = engine.run_gc(limit).await?;
     println!("processed {processed} garbage records");
     Ok(())
 }

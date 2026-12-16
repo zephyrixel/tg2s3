@@ -10,6 +10,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use futures_util::TryStreamExt;
 use futures_util::stream;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -331,7 +332,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
                 .put_object(
                     "bucket",
                     "streamed",
-                    Body::from_stream(body_stream),
+                    Box::pin(body_stream.map_err(anyhow::Error::from)),
                     ObjectMetadata::default(),
                     Some(8),
                     ObjectCondition::default(),
@@ -350,9 +351,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .put_object(
             "bucket",
             "spooled",
-            Body::from_stream(stream::iter(vec![Ok::<_, std::convert::Infallible>(
-                Bytes::from_static(b"unknown length body"),
-            )])),
+            write_bytes(Bytes::from_static(b"unknown length body")),
             ObjectMetadata::default(),
             None,
             ObjectCondition::default(),
@@ -367,15 +366,15 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .put_object(
             "bucket",
             "file",
-            Body::from(data.to_vec()),
+            write_bytes(Bytes::copy_from_slice(data)),
             ObjectMetadata::default(),
             Some(data.len() as i64),
             ObjectCondition::default(),
         )
         .await?;
     assert_eq!(object.size, data.len() as i64);
-    let read = engine.open_read(&object.bucket, &object.key).await?;
-    let mut stream = Box::pin(engine.range_stream(read, 6, 13, None));
+    let read = engine.open_read(&object.bucket, &object.key, true).await?;
+    let mut stream = Box::pin(engine.range_stream(read, 6, 13));
     let mut result = Vec::new();
     while let Some(chunk) = stream.next().await {
         result.extend_from_slice(&chunk?);
@@ -468,24 +467,52 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         reqwest::StatusCode::NOT_FOUND
     );
 
-    let delete_count_before_failed_replace = delete_count.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        engine
-            .put_object(
-                "bucket",
-                "http-key",
-                Body::from("replace"),
-                ObjectMetadata::default(),
-                Some(7),
-                ObjectCondition {
-                    if_match: Some("\"stale-etag\"".to_string()),
-                    ..ObjectCondition::default()
-                },
-            )
-            .await
-            .is_err()
+    // A competing write can commit after preflight. The catalog must still
+    // reject stale conditions atomically and reclaim the losing upload.
+    let raced = format!("http://{s3_address}/bucket/raced-create");
+    let source_polled = Arc::new(Notify::new());
+    let resume_source = Arc::new(Notify::new());
+    let racing_put = {
+        let engine = engine.clone();
+        let source_polled = source_polled.clone();
+        let resume_source = resume_source.clone();
+        tokio::spawn(async move {
+            let source = stream::once(async move {
+                source_polled.notify_one();
+                resume_source.notified().await;
+                Ok(Bytes::from_static(b"loser"))
+            });
+            engine
+                .put_object(
+                    "bucket",
+                    "raced-create",
+                    Box::pin(source),
+                    ObjectMetadata::default(),
+                    Some(5),
+                    ObjectCondition {
+                        if_none_match: Some("*".to_string()),
+                        ..ObjectCondition::default()
+                    },
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), source_polled.notified()).await?;
+    assert_eq!(
+        client.put(&raced).body("winner").send().await?.status(),
+        StatusCode::OK
     );
-    wait_for_deletes(&delete_count, delete_count_before_failed_replace + 1).await?;
+    let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
+    resume_source.notify_one();
+    assert!(
+        racing_put
+            .await?
+            .unwrap_err()
+            .to_string()
+            .starts_with("PreconditionFailed")
+    );
+    wait_for_deletes(&delete_count, before + 1).await?;
+    assert_eq!(client.get(&raced).send().await?.bytes().await?, "winner");
 
     let response = client
         .put(&endpoint)
@@ -509,6 +536,16 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     assert_eq!(response.bytes().await?, Bytes::from_static(b"bcd"));
+    let cross_block = client
+        .get(format!("http://{s3_address}/bucket/file"))
+        .header("range", "bytes=6-10")
+        .send()
+        .await?;
+    assert_eq!(cross_block.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(cross_block.headers()["content-range"], "bytes 6-10/22");
+    assert_eq!(cross_block.headers()["content-length"], "5");
+    assert_eq!(cross_block.bytes().await?, "teleg");
+
     wrong_range.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Ok(response) = client
         .get(&endpoint)
@@ -625,13 +662,15 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert!(v1_second.contains("<Key>lst/c</Key>"));
     let delete_count_before_lst_cleanup = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     for key in ["lst/a/1", "lst/a/2", "lst/b/1", "lst/c"] {
+        let response = client
+            .delete(format!("http://{s3_address}/bucket/{key}"))
+            .send()
+            .await?;
         assert_eq!(
-            client
-                .delete(format!("http://{s3_address}/bucket/{key}"))
-                .send()
-                .await?
-                .status(),
-            reqwest::StatusCode::NO_CONTENT
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "{key}: {}",
+            response.text().await?
         );
     }
     wait_for_deletes(&delete_count, delete_count_before_lst_cleanup + 4).await?;
@@ -971,7 +1010,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         "expected"
     );
 
-    let pinned = engine.open_read("bucket", "content-check").await?;
+    let pinned = engine.open_read("bucket", "content-check", true).await?;
     let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
         engine
@@ -980,7 +1019,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     );
     assert!(engine.get_object("bucket", "content-check").await.is_err());
     assert_eq!(engine.run_gc(100).await?, 0);
-    let mut stream = Box::pin(engine.range_stream(pinned, 0, 7, None));
+    let mut stream = Box::pin(engine.range_stream(pinned, 0, 7));
     let bytes = stream.next().await.expect("pinned bytes")?;
     assert_eq!(bytes, "expected");
     drop(stream);
@@ -1057,6 +1096,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         "<NextUploadIdMarker>{}</NextUploadIdMarker>",
         ids[0]
     )));
+    assert!(second.contains(&format!("<UploadId>{}</UploadId>", ids[0])));
+    assert!(!second.contains(&format!("<UploadId>{}</UploadId>", ids[1])));
     assert!(second.contains("<Key>page%2Fitem%20a</Key>"));
     let third = client
         .get(format!(
@@ -1071,4 +1112,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert!(!third.contains(&format!("<UploadId>{}</UploadId>", ids[0])));
     assert!(third.contains("<IsTruncated>false</IsTruncated>"));
     Ok(())
+}
+
+fn write_bytes(bytes: Bytes) -> WriteStream {
+    Box::pin(stream::iter([Ok(bytes)]))
 }
