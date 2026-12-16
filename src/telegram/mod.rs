@@ -119,14 +119,14 @@ impl TelegramClient {
         match block.backend {
             TelegramBackend::BotApi => {
                 self.bot_api
-                    .download_stream(&block.file_id, start, end)
+                    .download_stream(&block.file_id, block.size, start, end)
                     .await
             }
             TelegramBackend::Grammers => {
                 self.grammers
                     .as_ref()
                     .ok_or_else(|| anyhow!("grammers backend is not initialized"))?
-                    .download_stream(block.message_id, start, end)
+                    .download_stream(block, start, end)
                     .await
             }
         }

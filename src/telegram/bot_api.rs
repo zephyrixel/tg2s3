@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::sleep;
@@ -18,7 +18,7 @@ pub struct BotApiClient {
     token: String,
     chat_id: i64,
     api_url: String,
-    local_bot_api: bool,
+    local_files_root: Option<PathBuf>,
     client: Client,
 }
 
@@ -141,7 +141,9 @@ impl BotApiClient {
             token: config.bot_token.clone(),
             chat_id: config.chat_id,
             api_url: config.telegram_api_url.clone(),
-            local_bot_api: config.local_bot_api,
+            local_files_root: config
+                .local_bot_api
+                .then(|| config.local_bot_api_files_root.clone()),
             client,
         })
     }
@@ -262,10 +264,11 @@ impl BotApiClient {
     pub async fn download_stream(
         &self,
         file_id: &str,
+        block_size: i64,
         start: i64,
         end: i64,
     ) -> Result<DownloadStream> {
-        if start < 0 || end < start {
+        if start < 0 || end < start || end >= block_size {
             return Err(anyhow!("invalid Telegram range"));
         }
         let info: FileInfo = self
@@ -280,8 +283,19 @@ impl BotApiClient {
                 .ok_or_else(|| anyhow!("Telegram range is too large"))?,
         )
         .map_err(|_| anyhow!("Telegram range is too large"))?;
-        if self.local_bot_api && Path::new(&path).is_absolute() {
-            let mut file = tokio::fs::File::open(&path).await?;
+        if Path::new(&path).is_absolute() {
+            let root = self
+                .local_files_root
+                .as_deref()
+                .ok_or_else(|| anyhow!("Telegram returned a local file path in public API mode"))?;
+            let path = confined_local_path(root, Path::new(&path)).await?;
+            let mut file = tokio::fs::File::open(path).await?;
+            let metadata = file.metadata().await?;
+            if !metadata.is_file() || metadata.len() != block_size as u64 {
+                return Err(anyhow!(
+                    "local Telegram document size does not match the block"
+                ));
+            }
             file.seek(std::io::SeekFrom::Start(start as u64)).await?;
             let source = ReaderStream::with_capacity(
                 file.take(expected),
@@ -290,22 +304,28 @@ impl BotApiClient {
             .map(|result| result.map_err(anyhow::Error::new));
             return Ok(exact_range_stream(source, 0, expected));
         }
-        let url = format!(
-            "{}/file/bot{}/{}",
-            self.api_url,
-            self.token,
-            path.trim_start_matches('/')
-        );
+        let mut url = reqwest::Url::parse(&format!("{}/file/bot{}/", self.api_url, self.token))
+            .map_err(|_| anyhow!("invalid Telegram file endpoint"))?;
+        let segments = path.split('/').collect::<Vec<_>>();
+        if segments.iter().any(|segment| {
+            segment.is_empty() || *segment == "." || *segment == ".." || segment.contains('\\')
+        }) {
+            return Err(anyhow!("invalid Telegram file path"));
+        }
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("invalid Telegram file endpoint"))?
+            .pop_if_empty()
+            .extend(segments);
         let response = self
             .retry("file download", true, || async {
                 let response = self
                     .client
-                    .get(&url)
+                    .get(url.clone())
                     .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
                     .send()
                     .await?;
                 let status = response.status();
-                if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+                if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
                     return Err(anyhow!(TelegramFailure {
                         status,
                         description: status.to_string(),
@@ -316,8 +336,29 @@ impl BotApiClient {
             })
             .await?;
         let skip = if response.status() == StatusCode::PARTIAL_CONTENT {
+            let content_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok());
+            if parse_content_range(content_range) != Some((start, end, block_size))
+                || response
+                    .content_length()
+                    .is_some_and(|length| length != expected)
+            {
+                return Err(anyhow!(
+                    "Telegram returned a different Content-Range than requested"
+                ));
+            }
             0
         } else {
+            if response
+                .content_length()
+                .is_some_and(|length| length != block_size as u64)
+            {
+                return Err(anyhow!(
+                    "Telegram full response size does not match the block"
+                ));
+            }
             start as u64
         };
         let source = response
@@ -470,6 +511,23 @@ impl BotApiClient {
     }
 }
 
+fn parse_content_range(header: Option<&str>) -> Option<(i64, i64, i64)> {
+    let (range, total) = header?.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
+}
+
+async fn confined_local_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let file = tokio::fs::canonicalize(path).await?;
+    if file == root || !file.starts_with(&root) {
+        return Err(anyhow!(
+            "Telegram file is outside the configured local files root"
+        ));
+    }
+    Ok(file)
+}
+
 fn has_admin_permission(member: &ChatMember, permission: Option<bool>) -> bool {
     member.status == "creator" || permission == Some(true)
 }
@@ -581,7 +639,7 @@ mod tests {
             token: String::new(),
             chat_id: 0,
             api_url: String::new(),
-            local_bot_api: false,
+            local_files_root: None,
             client: reqwest::Client::new(),
         };
         let response = client
@@ -631,7 +689,7 @@ mod tests {
             token: "token".to_string(),
             chat_id: -100,
             api_url: format!("http://{address}"),
-            local_bot_api: false,
+            local_files_root: None,
             client: reqwest::Client::new(),
         };
         let reader: UploadReader =

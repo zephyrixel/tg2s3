@@ -191,14 +191,15 @@ impl GrammersClient {
 
     pub async fn download_stream(
         &self,
-        message_id: i64,
+        block: &crate::model::BlockRef,
         start: i64,
         end: i64,
     ) -> Result<DownloadStream> {
-        if start < 0 || end < start {
+        if start < 0 || end < start || end >= block.size {
             bail!("invalid Telegram range");
         }
-        let message_id = i32::try_from(message_id).context("Telegram message ID is too large")?;
+        let message_id =
+            i32::try_from(block.message_id).context("Telegram message ID is too large")?;
         let message = self
             .client
             .get_messages_by_id(self.peer, &[message_id])
@@ -212,10 +213,14 @@ impl GrammersClient {
             Some(Media::Document(document)) => document,
             _ => bail!("Telegram message has no document"),
         };
-        if let Some(size) = document.size()
-            && end >= i64::try_from(size).unwrap_or(i64::MAX)
+        if block
+            .document_id
+            .is_some_and(|expected| document.id() != expected)
+            || document
+                .size()
+                .is_some_and(|size| Some(size) != usize::try_from(block.size).ok())
         {
-            bail!("Telegram range exceeds document size");
+            bail!("Telegram returned a different document than the indexed block");
         }
         let chunk_size = i64::from(DOWNLOAD_CHUNK_SIZE);
         let skip = start / chunk_size;

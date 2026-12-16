@@ -50,6 +50,13 @@ pub struct ConfigArgs {
     #[arg(long, env = "TG2S3_LOCAL_BOT_API", default_value_t = false)]
     pub local_bot_api: bool,
 
+    #[arg(
+        long,
+        env = "TG2S3_LOCAL_BOT_API_FILES_ROOT",
+        default_value = "/var/lib/telegram-bot-api"
+    )]
+    pub local_bot_api_files_root: PathBuf,
+
     #[arg(long, env = "TG2S3_CHUNK_SIZE")]
     pub chunk_size: Option<usize>,
 
@@ -154,6 +161,7 @@ pub struct Config {
     pub telegram_backend: TelegramBackend,
     pub telegram_api_url: String,
     pub local_bot_api: bool,
+    pub local_bot_api_files_root: PathBuf,
     pub chunk_size: usize,
     pub upload_concurrency: usize,
     pub download_concurrency: usize,
@@ -336,6 +344,7 @@ impl ConfigArgs {
             telegram_backend,
             telegram_api_url,
             local_bot_api: self.local_bot_api,
+            local_bot_api_files_root: self.local_bot_api_files_root,
             chunk_size,
             upload_concurrency: self.upload_concurrency,
             download_concurrency: self.download_concurrency,
@@ -457,6 +466,7 @@ mod tests {
             telegram_backend: "bot_api".to_string(),
             telegram_api_url: "https://api.telegram.org".to_string(),
             local_bot_api: false,
+            local_bot_api_files_root: PathBuf::from("/var/lib/telegram-bot-api"),
             chunk_size: Some(16 * 1024 * 1024),
             upload_concurrency: 1,
             download_concurrency: 1,

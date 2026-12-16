@@ -23,6 +23,7 @@ struct MockState {
     next_id: Arc<std::sync::atomic::AtomicI64>,
     delete_count: Arc<std::sync::atomic::AtomicUsize>,
     upload_started: Arc<Notify>,
+    wrong_range: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn mock_telegram(State(state): State<MockState>, request: Request<Body>) -> Response {
@@ -119,6 +120,17 @@ async fn mock_telegram(State(state): State<MockState>, request: Request<Body>) -
         };
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        let reported_start = if state.wrong_range.load(std::sync::atomic::Ordering::SeqCst) {
+            start + 1
+        } else {
+            start
+        };
+        response.headers_mut().insert(
+            "content-range",
+            format!("bytes {reported_start}-{end}/{}", data.len())
+                .parse()
+                .unwrap(),
+        );
         return response;
     }
     status_response(StatusCode::NOT_FOUND)
@@ -230,7 +242,9 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         next_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
         delete_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         upload_started: Arc::new(Notify::new()),
+        wrong_range: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
+    let wrong_range = state.wrong_range.clone();
     let delete_count = state.delete_count.clone();
     let upload_started = state.upload_started.clone();
     let app = axum::Router::new()
@@ -256,6 +270,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         telegram_backend: TelegramBackend::BotApi,
         telegram_api_url: format!("http://{address}"),
         local_bot_api: false,
+        local_bot_api_files_root: directory.path().join("bot-api"),
         chunk_size: 8,
         upload_concurrency: 2,
         download_concurrency: 2,
@@ -473,6 +488,19 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
     assert_eq!(response.bytes().await?, Bytes::from_static(b"bcd"));
+    wrong_range.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(response) = client
+        .get(&endpoint)
+        .header("range", "bytes=1-3")
+        .send()
+        .await
+    {
+        assert!(
+            response.bytes().await.is_err(),
+            "wrong backend range must not yield a successful body"
+        );
+    }
+    wrong_range.store(false, std::sync::atomic::Ordering::SeqCst);
     let response = client
         .put(format!("http://{s3_address}/bucket/copied"))
         .header("x-amz-copy-source", "/bucket/http-key")

@@ -49,6 +49,9 @@ The optional `compose.local-bot-api.yaml` overlay builds the Bot API server
 from the upstream Telegram source and runs it only on the Compose network. It
 mounts the Bot API working directory at the same absolute path in both
 containers because local `getFile` responses contain absolute file paths.
+Absolute paths must resolve inside `TG2S3_LOCAL_BOT_API_FILES_ROOT`
+(default `/var/lib/telegram-bot-api`); point this at your read-only mount
+when using a custom location.
 
 Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in `.env`, log the bot out from
 the public Bot API once, then start the overlay:
