@@ -26,7 +26,8 @@ logical Telegram document size, not a memory allocation.
 This is a single-process local service. All commands take an exclusive
 database ownership lock (`<database>.tg2s3.lock`); stop the server before
 running a separate `inspect`, `doctor`, or `gc` command on the same volume.
-Do not move or replace the database or lock file while it is open.
+Do not move or replace the database or lock file while it is open. Do not
+share one data directory between instances using different catalog paths.
 Telegram is not a replicated object store: back up `./data` and preserve the same Bot identity. Objects are stored
 in plaintext in the configured Telegram chat.
 
@@ -242,6 +243,22 @@ colocated local Bot API Server can be selected with
 The grammers backend additionally needs an API ID/API hash and a persistent
 session file. It defaults to 64 MiB chunks when `TG2S3_CHUNK_SIZE` is omitted
 and does not use the local Bot API cache.
+
+## Storage boundaries and Multipart listing
+
+The S3 HTTP adapter owns signing, headers, XML and status codes. The object
+service owns write conditions, transfer limits and read leases; its SQLite
+catalog serializes metadata changes. The transfer layer sees the Telegram
+adapter through a byte-stream block interface, independent of HTTP/S3.
+
+Multipart lists use S3 markers. Active uploads sort by object key and then by
+initiation time; same-key/same-time IDs break ties. Replay both returned
+markers when an upload ends a page. A new upload ID retains its cursor
+position if that upload completes or is aborted after a page is read. If a
+marker belongs to a now-removed legacy upload, restart the listing to avoid
+skipping its remaining same-key uploads. Lists are not a snapshot across
+requests. AWS compatibility is limited to the operations this service
+implements; directory buckets and S3 versioning are not implemented.
 
 ## Database migrations
 

@@ -90,7 +90,7 @@ impl Db {
         prefix: &str,
         lower: &str,
         inclusive: bool,
-        after_upload: Option<&str>,
+        after_upload: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<Vec<UploadListing>> {
         let upper = key_successor(prefix);
@@ -99,15 +99,16 @@ impl Db {
              WHERE bucket = ?1 AND kind = 'multipart'
                AND object_key >= ?2 AND (?3 IS NULL OR object_key < ?3)
                AND object_key >= ?4
-               AND (object_key > ?4 OR ?5 OR upload_id > ?6)
-             ORDER BY object_key, upload_id LIMIT ?7",
+               AND (object_key > ?4 OR ?5 OR (created_at, upload_id) > (?6, ?7))
+             ORDER BY object_key, created_at, upload_id LIMIT ?8",
         )
         .bind(bucket)
         .bind(prefix)
         .bind(upper)
         .bind(lower)
         .bind(inclusive)
-        .bind(after_upload)
+        .bind(after_upload.map(|(created_at, _)| created_at))
+        .bind(after_upload.map(|(_, id)| id))
         .bind(i64::try_from(limit)?)
         .fetch_all(&self.pool)
         .await?;

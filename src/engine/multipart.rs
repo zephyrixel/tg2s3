@@ -1,4 +1,4 @@
-use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART, now};
+use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART};
 use crate::engine::WriteStream;
 use crate::limits::check_size;
 use crate::model::{
@@ -10,6 +10,7 @@ use anyhow::{Result, anyhow, bail};
 use md5::{Digest, Md5};
 use sha2::Sha256;
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 impl Engine {
@@ -20,7 +21,15 @@ impl Engine {
         metadata: ObjectMetadata,
     ) -> Result<String> {
         self.require_bucket(bucket).await?;
-        let upload_id = Uuid::new_v4().to_string();
+        let initiated = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let created_at = i64::try_from(initiated.as_secs())?;
+        // A client may continue from an upload that completed or was aborted
+        // after the previous page. The opaque ID carries its original sort key.
+        let upload_id = format!(
+            "m-{created_at:016x}-{:08x}-{}",
+            initiated.subsec_nanos(),
+            Uuid::new_v4().simple()
+        );
         self.db
             .create_upload(&UploadRecord {
                 upload_id: upload_id.clone(),
@@ -28,7 +37,7 @@ impl Engine {
                 key: key.to_string(),
                 metadata,
                 kind: "multipart".to_string(),
-                created_at: now(),
+                created_at,
             })
             .await?;
         Ok(upload_id)
@@ -221,7 +230,26 @@ impl Engine {
             return Ok(page);
         }
         let mut lower = request.marker.to_string();
-        let mut after_id = request.upload_id_marker.map(str::to_owned);
+        let mut after = if let Some(id) = request.upload_id_marker {
+            let timestamp = if let Some(timestamp) = upload_id_timestamp(id) {
+                Some(timestamp)
+            } else {
+                // Older IDs do not encode a timestamp; resolve a live legacy
+                // marker from the catalog. A removed legacy ID is key-only.
+                self.db
+                    .get_upload(id)
+                    .await?
+                    .filter(|upload| {
+                        upload.kind == "multipart"
+                            && upload.bucket == bucket
+                            && upload.key == request.marker
+                    })
+                    .map(|upload| upload.created_at)
+            };
+            timestamp.map(|timestamp| (timestamp, id.to_owned()))
+        } else {
+            None
+        };
         let mut inclusive = false;
         let mut last = None;
         const BATCH: usize = 128;
@@ -233,7 +261,9 @@ impl Engine {
                     request.prefix,
                     &lower,
                     inclusive,
-                    after_id.as_deref(),
+                    after
+                        .as_ref()
+                        .map(|(timestamp, id)| (*timestamp, id.as_str())),
                     BATCH,
                 )
                 .await?;
@@ -244,7 +274,9 @@ impl Engine {
                 if upload.key < lower
                     || (upload.key == lower
                         && !inclusive
-                        && after_id.as_ref().is_none_or(|id| upload.upload_id <= *id))
+                        && after.as_ref().is_none_or(|(ts, id)| {
+                            (upload.created_at, upload.upload_id.as_str()) <= (*ts, id.as_str())
+                        }))
                 {
                     continue;
                 }
@@ -263,14 +295,14 @@ impl Engine {
                     };
                     lower = successor;
                     inclusive = true;
-                    after_id = None;
+                    after = None;
                 } else {
                     if page.uploads.len() + page.common_prefixes.len() == request.limit {
                         page.next = last;
                         break 'fetch;
                     }
                     lower = upload.key.clone();
-                    after_id = Some(upload.upload_id.clone());
+                    after = Some((upload.created_at, upload.upload_id.clone()));
                     inclusive = false;
                     last = Some((upload.key.clone(), Some(upload.upload_id.clone())));
                     page.uploads.push(upload);
@@ -303,4 +335,20 @@ impl Engine {
         self.reclaim_blocks(released_blocks);
         Ok(true)
     }
+}
+
+fn upload_id_timestamp(id: &str) -> Option<i64> {
+    let (seconds, tail) = id.strip_prefix("m-")?.split_once('-')?;
+    let (nanos, nonce) = tail.split_once('-')?;
+    if seconds.len() != 16
+        || nanos.len() != 8
+        || nonce.len() != 32
+        || !nanos
+            .bytes()
+            .chain(nonce.bytes())
+            .all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    i64::from_str_radix(seconds, 16).ok()
 }

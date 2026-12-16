@@ -1080,7 +1080,6 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             ids.push(id);
         }
     }
-    ids.sort();
     let listing = format!(
         "http://{s3_address}/bucket?uploads&prefix=page%2F&delimiter=%2F&max-uploads=1&encoding-type=url"
     );
@@ -1100,6 +1099,14 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert!(second.contains(&format!("<UploadId>{}</UploadId>", ids[0])));
     assert!(!second.contains(&format!("<UploadId>{}</UploadId>", ids[1])));
     assert!(second.contains("<Key>page%2Fitem%20a</Key>"));
+    let aborted = client
+        .delete(format!(
+            "http://{s3_address}/bucket/page/item%20a?uploadId={}",
+            ids[0]
+        ))
+        .send()
+        .await?;
+    assert_eq!(aborted.status(), StatusCode::NO_CONTENT);
     let third = client
         .get(format!(
             "{listing}&key-marker=page%2Fitem%20a&upload-id-marker={}",
