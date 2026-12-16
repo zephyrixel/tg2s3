@@ -656,3 +656,21 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     assert_eq!(db.unknown_upload_attempts().await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn legacy_storage_adoption_never_rebinds_a_catalog() -> Result<()> {
+    let directory = tempdir()?;
+    let path = directory.path().join("storage.sqlite3");
+    let db = Db::open(&path).await?;
+    db.add_staged_block(&block(1, 4)).await?;
+    assert!(db.bind_storage(1, -100, false).await.is_err());
+    assert!(db.bind_storage(1, -200, true).await.is_err());
+    db.bind_storage(1, -100, true).await?;
+    drop(db);
+
+    let db = Db::open(&path).await?;
+    db.bind_storage(1, -100, false).await?;
+    assert!(db.bind_storage(2, -100, true).await.is_err());
+    assert!(db.bind_storage(1, -200, true).await.is_err());
+    Ok(())
+}

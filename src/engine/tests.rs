@@ -252,6 +252,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         listen: "127.0.0.1:0".parse().unwrap(),
         bot_token: "token".to_string(),
         chat_id: -100,
+        adopt_legacy_storage: false,
         telegram_backend: TelegramBackend::BotApi,
         telegram_api_url: format!("http://{address}"),
         local_bot_api: false,

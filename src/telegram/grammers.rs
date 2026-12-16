@@ -112,6 +112,10 @@ impl GrammersClient {
             }
         }
         Ok(ChatCheck {
+            bot_id: me
+                .id()
+                .bare_id()
+                .context("could not verify Telegram bot identity")?,
             title: channel.title().to_string(),
             kind: "channel".to_string(),
         })

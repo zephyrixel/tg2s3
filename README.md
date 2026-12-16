@@ -269,6 +269,12 @@ succeeded. The service does not replay that Telegram send automatically.
 attempt ID (document name `tg2s3-<attempt-id>.part`) and the recorded chat/backend
 to investigate. Retain the catalog and Telegram identity together.
 
+A catalog binds to the verified numeric bot and chat identities; rotating a
+token for the same bot is allowed. Before adopting a legacy catalog with
+stored blocks, independently confirm its original bot and chat, then run
+once with `--adopt-legacy-storage` (or `TG2S3_ADOPT_LEGACY_STORAGE=true`).
+tg2s3 refuses mixed-chat legacy data and will not rebind an owned catalog.
+
 The storage-core migrations are forward-only. Test them on a copy. Before
 admitting writes to the upgraded catalog, rolling back means restoring the
 previous binary and its pre-migration database backup. After admitting writes,

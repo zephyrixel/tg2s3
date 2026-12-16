@@ -33,6 +33,7 @@ pub struct UploadedDocument {
 
 #[derive(Clone, Debug)]
 pub struct ChatCheck {
+    pub bot_id: i64,
     pub title: String,
     pub kind: String,
 }
@@ -93,7 +94,6 @@ impl std::error::Error for TelegramFailure {}
 
 #[derive(Debug, Deserialize)]
 struct Chat {
-    #[allow(dead_code)]
     id: i64,
     #[serde(rename = "type")]
     kind: String,
@@ -150,18 +150,22 @@ impl BotApiClient {
         let chat: Chat = self
             .call_get("getChat", &[("chat_id", self.chat_id.to_string())])
             .await?;
+        if chat.id != self.chat_id {
+            return Err(anyhow!("Telegram returned a different storage chat"));
+        }
         if chat.kind != "supergroup" && chat.kind != "channel" {
             return Err(anyhow!(
                 "storage chat must be a supergroup or channel, got {}",
                 chat.kind
             ));
         }
+        let bot_id = self.get_me_id().await?;
         let member: ChatMember = self
             .call_get(
                 "getChatMember",
                 &[
                     ("chat_id", self.chat_id.to_string()),
-                    ("user_id", self.get_me_id().await?.to_string()),
+                    ("user_id", bot_id.to_string()),
                 ],
             )
             .await?;
@@ -189,6 +193,7 @@ impl BotApiClient {
             ));
         }
         Ok(ChatCheck {
+            bot_id,
             title: chat.title,
             kind: chat.kind,
         })

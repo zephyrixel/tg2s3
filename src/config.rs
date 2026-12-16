@@ -33,6 +33,10 @@ pub struct ConfigArgs {
     #[arg(long, env = "TG2S3_CHAT_ID")]
     pub chat_id: Option<i64>,
 
+    /// Bind an existing catalog only after verifying its original bot and chat.
+    #[arg(long, env = "TG2S3_ADOPT_LEGACY_STORAGE", default_value_t = false)]
+    pub adopt_legacy_storage: bool,
+
     #[arg(long, env = "TG2S3_TELEGRAM_BACKEND", default_value = "bot_api")]
     pub telegram_backend: String,
 
@@ -146,6 +150,7 @@ pub struct Config {
     pub listen: SocketAddr,
     pub bot_token: String,
     pub chat_id: i64,
+    pub adopt_legacy_storage: bool,
     pub telegram_backend: TelegramBackend,
     pub telegram_api_url: String,
     pub local_bot_api: bool,
@@ -327,6 +332,7 @@ impl ConfigArgs {
             listen: self.listen,
             bot_token,
             chat_id,
+            adopt_legacy_storage: self.adopt_legacy_storage,
             telegram_backend,
             telegram_api_url,
             local_bot_api: self.local_bot_api,
@@ -447,6 +453,7 @@ mod tests {
             listen: "127.0.0.1:9000".parse().unwrap(),
             bot_token: None,
             chat_id: None,
+            adopt_legacy_storage: false,
             telegram_backend: "bot_api".to_string(),
             telegram_api_url: "https://api.telegram.org".to_string(),
             local_bot_api: false,
