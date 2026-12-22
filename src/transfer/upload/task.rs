@@ -1,68 +1,38 @@
 use super::{BlockRef, BlockSpec, UploadContext};
-use crate::block_store::{SharedBlockStore, StoredDocument, UploadReader};
-use crate::db::{BlockAttempt, Db};
+use crate::block_store::UploadReader;
+use crate::db::BlockAttempt;
 use crate::model::TelegramBackend;
-use anyhow::{Result, anyhow, bail};
-use tokio::sync::OwnedSemaphorePermit;
+use anyhow::{Context, Result, anyhow, bail};
 
-struct MessageCleanupGuard {
-    telegram: SharedBlockStore,
+/// A returned message belongs to the sender until the catalog adopts it.
+/// Even cancellation during the database write must release that message.
+struct UnconfirmedMessage<'a> {
+    context: &'a UploadContext,
+    attempt: &'a str,
+    adopted: bool,
     backend: TelegramBackend,
-    chat_id: i64,
     message_id: i64,
-    armed: bool,
 }
 
-impl MessageCleanupGuard {
-    fn new(telegram: &SharedBlockStore, chat_id: i64, document: &StoredDocument) -> Self {
-        Self {
-            telegram: telegram.clone(),
-            backend: document.backend,
-            chat_id,
-            message_id: document.message_id,
-            armed: true,
-        }
-    }
-
-    async fn cleanup(mut self) -> bool {
-        let result = self
-            .telegram
-            .delete_message_by_id(self.backend, self.chat_id, self.message_id)
-            .await;
-        self.armed = false;
-        match result {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(message_id = self.message_id, error = %error, "failed to delete Telegram upload message");
-                false
-            }
-        }
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for MessageCleanupGuard {
+impl Drop for UnconfirmedMessage<'_> {
     fn drop(&mut self) {
-        if !self.armed {
+        if self.adopted {
             return;
         }
-        let telegram = self.telegram.clone();
+        let attempt = self.attempt.to_owned();
+        let telegram = self.context.telegram.clone();
+        let db = self.context.db.clone();
+        let chat_id = self.context.config.chat_id;
         let backend = self.backend;
-        let chat_id = self.chat_id;
         let message_id = self.message_id;
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(
-                message_id,
-                "cannot schedule cleanup for Telegram upload message without a Tokio runtime"
-            );
-            return;
-        };
-        handle.spawn(async move {
-            if let Err(error) = telegram.delete_message_by_id(backend, chat_id, message_id).await {
-                tracing::warn!(message_id, error = %error, "failed to delete Telegram upload message");
+        tokio::spawn(async move {
+            if let Err(error) = telegram
+                .delete_message_by_id(backend, chat_id, message_id)
+                .await
+            {
+                tracing::warn!(message_id, %error, "failed to delete unconfirmed Telegram message");
+            } else if let Err(error) = db.forget_deleted_attempt(&attempt).await {
+                tracing::warn!(attempt, %error, "could not record Telegram message deletion");
             }
         });
     }
@@ -73,9 +43,9 @@ pub(super) async fn upload_one(
     spec: BlockSpec,
     reader: UploadReader,
 ) -> Result<BlockRef> {
-    let _permit: OwnedSemaphorePermit = context
+    let _permit = context
         .upload_slots
-        .acquire_owned()
+        .acquire()
         .await
         .map_err(|_| anyhow!("upload semaphore closed"))?;
     let attempt = context
@@ -90,22 +60,19 @@ pub(super) async fn upload_one(
         })
         .await?;
     let filename = format!("tg2s3-{attempt}.part");
-    let document = match context
+    let document = context
         .telegram
         .upload_stream(reader, spec.size, &filename)
         .await
-    {
-        Ok(document) => document,
-        Err(error) => {
-            record_failure(&context.db, &attempt, false).await;
-            return Err(error.context("Telegram upload outcome could not be confirmed"));
-        }
+        .context("Telegram upload outcome could not be confirmed")?;
+    let mut message = UnconfirmedMessage {
+        context: &context,
+        attempt: &attempt,
+        adopted: false,
+        backend: document.backend,
+        message_id: document.message_id,
     };
-    let message_cleanup =
-        MessageCleanupGuard::new(&context.telegram, context.config.chat_id, &document);
     if document.file_size != 0 && document.file_size != spec.size as i64 {
-        let remote_absent = message_cleanup.cleanup().await;
-        record_failure(&context.db, &attempt, remote_absent).await;
         bail!(
             "Telegram stored chunk with size {}, expected {}",
             document.file_size,
@@ -125,23 +92,8 @@ pub(super) async fn upload_one(
         file_unique_id: document.file_unique_id,
         message_date: document.message_date,
     };
-    block.id = match context.db.confirm_block_attempt(&attempt, &block).await {
-        Ok(id) => id,
-        Err(error) => {
-            let remote_absent = message_cleanup.cleanup().await;
-            record_failure(&context.db, &attempt, remote_absent).await;
-            return Err(error);
-        }
-    };
+    block.id = context.db.confirm_block_attempt(&attempt, &block).await?;
     context.staged.register(block.id);
-    message_cleanup.disarm();
+    message.adopted = true;
     Ok(block)
-}
-
-async fn record_failure(db: &Db, attempt: &str, remote_absent: bool) {
-    if let Err(error) = db.finish_failed_block_attempt(attempt, remote_absent).await {
-        // The original intent is already on disk, so process restart still
-        // surfaces it as unknown if this update cannot be written.
-        tracing::warn!(attempt, error = %error, "could not record Telegram upload outcome");
-    }
 }

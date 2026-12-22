@@ -100,10 +100,10 @@ impl BandwidthLimiter {
             return Ok(());
         }
         let (rate, schedule) = match direction {
-            TransferDirection::Upload => (self.upload_rate, self.global_upload.clone()),
-            TransferDirection::Download => (self.download_rate, self.global_download.clone()),
+            TransferDirection::Upload => (self.upload_rate, &self.global_upload),
+            TransferDirection::Download => (self.download_rate, &self.global_download),
         };
-        let Some(wait) = reserve(&schedule, rate, bytes, bounded.then_some(self.wait)) else {
+        let Some(wait) = reserve(schedule, rate, bytes, bounded.then_some(self.wait)) else {
             bail!(LimitError::SlowDown);
         };
         if !wait.is_zero() {

@@ -7,70 +7,27 @@ pub(crate) fn exact_range_stream<S>(source: S, skip: u64, length: u64) -> Downlo
 where
     S: Stream<Item = anyhow::Result<Bytes>> + Send + 'static,
 {
-    Box::pin(stream::unfold(
-        RangeState {
-            source: Box::pin(source),
-            skip,
-            remaining: length,
-            terminated: false,
-        },
-        |mut state| async move {
-            if state.terminated || state.remaining == 0 {
-                return None;
+    Box::pin(stream::try_unfold(
+        (Box::pin(source), skip, length),
+        |(mut source, mut skip, remaining)| async move {
+            if remaining == 0 {
+                return Ok(None);
             }
-            loop {
-                match state.source.next().await {
-                    Some(Ok(chunk)) if chunk.is_empty() => continue,
-                    Some(Ok(chunk)) => {
-                        if state.skip >= chunk.len() as u64 {
-                            state.skip -= chunk.len() as u64;
-                            continue;
-                        }
-                        if state.skip > 0 {
-                            let skip = state.skip as usize;
-                            state.skip = 0;
-                            let chunk = chunk.slice(skip..);
-                            return Some((Ok(state.take(chunk)), state));
-                        }
-                        return Some((Ok(state.take(chunk)), state));
-                    }
-                    Some(Err(error)) => {
-                        state.terminated = true;
-                        return Some((Err(error), state));
-                    }
-                    None => {
-                        state.terminated = true;
-                        return Some((
-                            Err(anyhow!(
-                                "Telegram returned a short stream: {} bytes remain",
-                                state.remaining
-                            )),
-                            state,
-                        ));
-                    }
+            while let Some(chunk) = source.next().await {
+                let chunk = chunk?;
+                if skip >= chunk.len() as u64 {
+                    skip -= chunk.len() as u64;
+                    continue;
                 }
+                let len = remaining.min(chunk.len() as u64 - skip);
+                let bytes = chunk.slice(skip as usize..(skip + len) as usize);
+                return Ok(Some((bytes, (source, 0, remaining - len))));
             }
+            Err(anyhow!(
+                "Telegram returned a short stream: {remaining} bytes remain"
+            ))
         },
     ))
-}
-
-struct RangeState {
-    source: std::pin::Pin<Box<dyn Stream<Item = anyhow::Result<Bytes>> + Send>>,
-    skip: u64,
-    remaining: u64,
-    terminated: bool,
-}
-
-impl RangeState {
-    fn take(&mut self, chunk: Bytes) -> Bytes {
-        let length = self.remaining.min(chunk.len() as u64) as usize;
-        self.remaining -= length as u64;
-        if length == chunk.len() {
-            chunk
-        } else {
-            chunk.slice(..length)
-        }
-    }
 }
 
 #[cfg(test)]

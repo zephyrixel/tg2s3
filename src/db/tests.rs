@@ -638,6 +638,7 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     db.begin_block_attempt(attempt(1)).await?;
     let message = block(501, 4);
     let id = db.confirm_block_attempt(&confirmed, &message).await?;
+    assert_eq!(db.unknown_upload_attempts().await?, 1);
     assert_eq!(db.queue_stale_blocks(now() + 7200, 10).await?, 0);
     // The same crash also interrupts an ordinary PUT after part adoption.
     let put = UploadRecord {

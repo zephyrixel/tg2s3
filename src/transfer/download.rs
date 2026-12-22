@@ -8,9 +8,11 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::task::AbortOnDropHandle;
 
 struct ActiveBlock {
     ordinal: i64,
+    remaining: i64,
     stream: DownloadStream,
     _slot: OwnedSemaphorePermit,
 }
@@ -22,6 +24,7 @@ struct Download {
     limits: Arc<TransferLimits>,
     blocks: std::vec::IntoIter<BlockRef>,
     current: Option<ActiveBlock>,
+    ahead: Option<AbortOnDropHandle<io::Result<ActiveBlock>>>,
     _pin: Arc<HashSet<i64>>,
     _permit: AdmissionPermit,
 }
@@ -44,49 +47,89 @@ pub(crate) fn range_stream(
         limits,
         blocks: blocks.into_iter(),
         current: None,
+        ahead: None,
         _pin: pin,
         _permit: permit,
     };
     stream::try_unfold(state, |mut state| async move {
         loop {
-            if let Some(active) = &mut state.current {
-                match active.stream.next().await {
-                    Some(Ok(bytes)) if bytes.is_empty() => continue,
-                    Some(Ok(bytes)) => {
-                        state
-                            .limits
-                            .bandwidth
-                            .throttle(TransferDirection::Download, bytes.len(), false)
-                            .await
-                            .map_err(io::Error::other)?;
-                        return Ok(Some((bytes, state)));
-                    }
-                    Some(Err(error)) => return Err(block_error(active.ordinal, error)),
-                    None => state.current = None,
-                }
+            if state.current.is_none() {
+                state.current = state.next_block().await?;
             }
-            let Some(block) = state.blocks.next() else {
+            let Some(active) = &mut state.current else {
                 return Ok(None);
             };
-            let start = state.range.start.max(block.offset) - block.offset;
-            let end = state.range.end.min(block.offset + block.size) - block.offset - 1;
-            let slot = state
-                .slots
-                .clone()
-                .acquire_owned()
+            let Some(chunk) = active.stream.next().await else {
+                state.current = None;
+                continue;
+            };
+            let bytes = chunk.map_err(|error| block_error(active.ordinal, error))?;
+            active.remaining -= bytes.len() as i64;
+            if active.remaining <= super::STREAM_BUFFER_SIZE as i64 {
+                state.prepare_next();
+            }
+            state
+                .limits
+                .bandwidth
+                .throttle(TransferDirection::Download, bytes.len(), false)
                 .await
                 .map_err(io::Error::other)?;
-            let stream = state
-                .telegram
-                .download_stream(&block, start, end)
-                .await
-                .map_err(|error| block_error(block.ordinal, error))?;
-            state.current = Some(ActiveBlock {
-                ordinal: block.ordinal,
-                stream,
-                _slot: slot,
-            });
+            return Ok(Some((bytes, state)));
         }
+    })
+}
+
+impl Download {
+    async fn next_block(&mut self) -> io::Result<Option<ActiveBlock>> {
+        if let Some(ahead) = self.ahead.take() {
+            return ahead.await.map_err(io::Error::other)?.map(Some);
+        }
+        let Some(block) = self.blocks.next() else {
+            return Ok(None);
+        };
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)?;
+        open_block(self.telegram.clone(), block, self.range.clone(), slot)
+            .await
+            .map(Some)
+    }
+
+    /// Overlap the next backend handshake with the last buffer of the
+    /// current block. Never queue ahead of a reader waiting for a slot.
+    fn prepare_next(&mut self) {
+        if self.ahead.is_some() || self.blocks.len() == 0 {
+            return;
+        }
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let block = self.blocks.next().expect("next block exists");
+        let open = open_block(self.telegram.clone(), block, self.range.clone(), slot);
+        self.ahead = Some(AbortOnDropHandle::new(tokio::spawn(open)));
+    }
+}
+
+async fn open_block(
+    telegram: SharedBlockStore,
+    block: BlockRef,
+    range: Range<i64>,
+    slot: OwnedSemaphorePermit,
+) -> io::Result<ActiveBlock> {
+    let start = range.start.max(block.offset) - block.offset;
+    let end = range.end.min(block.offset + block.size) - block.offset;
+    let stream = telegram
+        .download_stream(&block, start, end - 1)
+        .await
+        .map_err(|error| block_error(block.ordinal, error))?;
+    Ok(ActiveBlock {
+        ordinal: block.ordinal,
+        remaining: end - start,
+        stream,
+        _slot: slot,
     })
 }
 

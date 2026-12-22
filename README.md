@@ -26,8 +26,11 @@ no spool space. The quota does not guarantee free space on the volume.
 
 HEAD reads only object metadata. Range GET seeks to the first matching block
 and pins just the blocks needed for the response. GET waits for the first
-data frame before sending success headers. Later stream failures are logged
-with the request ID, block number and number of bytes produced.
+data frame before sending success headers. Near the end of a block, a spare
+download slot can open the next block while the client consumes the current
+one. Each request can look ahead by one block. Disconnecting cancels that
+work. Later stream failures are logged with the request ID, block number and
+number of bytes produced.
 
 This is a single-process local service. All commands take an exclusive
 database ownership lock (`<database>.tg2s3.lock`); stop the server before
@@ -215,6 +218,12 @@ in-flight transfer limit, shared by all clients. `TG2S3_LIMIT_WAIT_SECS`
 bounds admission waiting. When the global limit is reached, the service
 returns `503 SlowDown` with `Retry-After: 5`.
 
+`TG2S3_TELEGRAM_TIMEOUT_SECS` (300 by default) bounds inactivity during
+Bot API file transfers. Each upload frame consumed by the HTTP client resets
+the wait for progress. Downloads time out while waiting for headers or the
+next chunk. Time spent serving a slow S3 reader is excluded. Bot API control
+requests keep a total deadline per attempt.
+
 `TG2S3_UPLOAD_RATE_BPS` and `TG2S3_DOWNLOAD_RATE_BPS` apply global
 byte-per-second backpressure. A value of `0` disables that rate. Upload
 throttling can return `SlowDown` if the next bounded wait exceeds
@@ -310,9 +319,10 @@ same path, upload ID, ordered parts and conditions. The receipt records that
 the operation completed, not that the key still points to that object. The
 GC job expires these receipts after seven days.
 
-Every Telegram send has a local attempt record before it starts. If the
-response is lost, or the service stops before the acknowledgment is indexed,
-the record is preserved as unknown. This does not mean the send failed or
+Each Telegram send starts with a durable record of an unknown outcome.
+The catalog removes it atomically when adopting the message, or after a
+confirmed remote cleanup. A lost response, cancelled request or crash can
+leave this record for investigation. This does not mean the send failed or
 succeeded. The service does not replay that Telegram send automatically.
 `inspect` shows the count when the server is stopped; operators can use the
 attempt ID (document name `tg2s3-<attempt-id>.part`) and the recorded chat/backend

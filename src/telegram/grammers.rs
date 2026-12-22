@@ -233,15 +233,9 @@ impl GrammersClient {
             .iter_download(&document)
             .chunk_size(DOWNLOAD_CHUNK_SIZE)
             .skip_chunks(skip);
-        let source = stream::unfold((iterator, true), |(mut iterator, active)| async move {
-            if !active {
-                return None;
-            }
-            match iterator.next().await {
-                Ok(Some(chunk)) => Some((Ok(Bytes::from(chunk)), (iterator, true))),
-                Ok(None) => None,
-                Err(error) => Some((Err(invocation_error(error)), (iterator, false))),
-            }
+        let source = stream::try_unfold(iterator, |mut iterator| async move {
+            let next = iterator.next().await.map_err(invocation_error)?;
+            Ok(next.map(|chunk| (Bytes::from(chunk), iterator)))
         });
         let expected = u64::try_from(
             end.checked_sub(start)

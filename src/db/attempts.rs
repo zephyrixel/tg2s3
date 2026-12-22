@@ -17,11 +17,13 @@ pub(crate) struct BlockAttempt<'a> {
 
 impl Db {
     pub(crate) async fn begin_block_attempt(&self, block: BlockAttempt<'_>) -> Result<String> {
+        // Persist uncertainty before any network I/O. An aborted future may
+        // never run cleanup, including when cancellation races this INSERT.
         let id = Uuid::new_v4().simple().to_string();
         let result = sqlx::query(
             "INSERT INTO telegram_upload_attempts
              (attempt_id, upload_id, part_number, ordinal, backend, chat_id, size, created_at, state)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'sending'
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'unknown'
              WHERE EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = ?2)",
         )
         .bind(&id)
@@ -45,7 +47,7 @@ impl Db {
         // Adoption and removal of the uncertainty record commit together.
         let owner = sqlx::query_scalar::<_, String>(
             "DELETE FROM telegram_upload_attempts WHERE attempt_id = ?1
-              AND state = 'sending' AND backend = ?2 AND chat_id = ?3 AND size = ?4
+              AND backend = ?2 AND chat_id = ?3 AND size = ?4
              RETURNING upload_id",
         )
         .bind(id)
@@ -62,24 +64,11 @@ impl Db {
         Ok(block_id)
     }
 
-    pub(crate) async fn finish_failed_block_attempt(
-        &self,
-        id: &str,
-        remote_absent: bool,
-    ) -> Result<()> {
-        if remote_absent {
-            sqlx::query("DELETE FROM telegram_upload_attempts WHERE attempt_id = ?1")
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
-        } else {
-            sqlx::query(
-                "UPDATE telegram_upload_attempts SET state = 'unknown' WHERE attempt_id = ?1",
-            )
+    pub(crate) async fn forget_deleted_attempt(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM telegram_upload_attempts WHERE attempt_id = ?1")
             .bind(id)
             .execute(&self.pool)
             .await?;
-        }
         Ok(())
     }
 

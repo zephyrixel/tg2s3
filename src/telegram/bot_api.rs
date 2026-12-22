@@ -3,14 +3,16 @@ use super::{DownloadStream, UploadReader};
 use crate::config::Config;
 use crate::model::{BlockRef, TelegramBackend};
 use anyhow::{Result, anyhow};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::time::sleep;
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
 use tokio_util::io::ReaderStream;
 
 #[derive(Clone)]
@@ -20,6 +22,7 @@ pub struct BotApiClient {
     api_url: String,
     local_files_root: Option<PathBuf>,
     client: Client,
+    timeout: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -69,7 +72,7 @@ fn retry_policy(error: &anyhow::Error, idempotent: bool) -> (bool, Option<Durati
         );
     }
     (
-        idempotent && error.downcast_ref::<reqwest::Error>().is_some(),
+        idempotent && (error.is::<reqwest::Error>() || error.is::<tokio::time::error::Elapsed>()),
         None,
     )
 }
@@ -135,7 +138,6 @@ impl BotApiClient {
                 (config.upload_concurrency + config.download_concurrency).max(8),
             )
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(config.telegram_timeout_secs))
             .build()?;
         Ok(Self {
             token: config.bot_token.clone(),
@@ -145,6 +147,7 @@ impl BotApiClient {
                 .local_bot_api
                 .then(|| config.local_bot_api_files_root.clone()),
             client,
+            timeout: Duration::from_secs(config.telegram_timeout_secs),
         })
     }
 
@@ -216,26 +219,37 @@ impl BotApiClient {
         filename: &str,
     ) -> Result<UploadedDocument> {
         let api_url = self.method_url("sendDocument");
-        let document = reqwest::multipart::Part::stream_with_length(
-            reqwest::Body::wrap_stream(ReaderStream::with_capacity(
-                reader,
-                crate::transfer::STREAM_BUFFER_SIZE,
-            )),
-            size,
-        )
-        .file_name(filename.to_string());
+        let progress = Arc::new(Notify::new());
+        let signal = progress.clone();
+        let source = ReaderStream::with_capacity(reader, crate::transfer::STREAM_BUFFER_SIZE)
+            .inspect_ok(move |_| signal.notify_one());
+        let document =
+            reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(source), size)
+                .file_name(filename.to_string());
         let form = reqwest::multipart::Form::new()
             .text("chat_id", self.chat_id.to_string())
             .text("disable_notification", "true")
             .part("document", document);
-        let response = self
-            .client
-            .post(&api_url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        let message: Message = self.decode(response, "sendDocument").await?;
+        // A document can take longer than the timeout while making steady
+        // progress. Bound idle time, including the wait for the final reply.
+        let send = async {
+            let response = self
+                .client
+                .post(&api_url)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            self.decode(response, "sendDocument").await
+        };
+        tokio::pin!(send);
+        let message: Message = loop {
+            tokio::select! {
+                result = &mut send => break result?,
+                _ = progress.notified() => {}
+                _ = sleep(self.timeout) => return Err(anyhow!("Telegram upload stalled")),
+            }
+        };
         let document = match message.document {
             Some(document) => document,
             None => {
@@ -318,12 +332,11 @@ impl BotApiClient {
             .extend(segments);
         let response = self
             .retry("file download", true, || async {
-                let response = self
+                let request = self
                     .client
                     .get(url.clone())
-                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-                    .send()
-                    .await?;
+                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+                let response = timeout(self.timeout, request.send()).await??;
                 let status = response.status();
                 if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
                     return Err(anyhow!(TelegramFailure {
@@ -361,9 +374,15 @@ impl BotApiClient {
             }
             start as u64
         };
-        let source = response
-            .bytes_stream()
-            .map(|result| result.map_err(|error| anyhow::Error::new(error.without_url())));
+        // Start each timer only when the consumer requests more bytes.
+        // Backpressure from an S3 client never counts as Telegram inactivity.
+        let idle = self.timeout;
+        let source = stream::try_unfold(response, move |mut response| async move {
+            let chunk = timeout(idle, response.chunk())
+                .await?
+                .map_err(reqwest::Error::without_url)?;
+            Ok::<_, anyhow::Error>(chunk.map(|bytes| (bytes, response)))
+        });
         Ok(exact_range_stream(source, skip, expected))
     }
 
@@ -404,7 +423,7 @@ impl BotApiClient {
     ) -> Result<T> {
         let url = self.method_url(method);
         self.retry(method, true, || async {
-            let mut request = self.client.get(&url);
+            let mut request = self.client.get(&url).timeout(self.timeout);
             let query: Vec<(&str, &str)> = params
                 .iter()
                 .map(|(key, value)| (*key, value.as_str()))
@@ -427,7 +446,13 @@ impl BotApiClient {
             for (key, value) in params {
                 form.insert(*key, value.as_str());
             }
-            let response = self.client.post(&url).form(&form).send().await?;
+            let response = self
+                .client
+                .post(&url)
+                .timeout(self.timeout)
+                .form(&form)
+                .send()
+                .await?;
             self.decode(response, method).await
         })
         .await
@@ -641,6 +666,7 @@ mod tests {
             api_url: String::new(),
             local_files_root: None,
             client: reqwest::Client::new(),
+            timeout: Duration::from_secs(5),
         };
         let response = client
             .client
@@ -691,6 +717,7 @@ mod tests {
             api_url: format!("http://{address}"),
             local_files_root: None,
             client: reqwest::Client::new(),
+            timeout: Duration::from_secs(5),
         };
         let reader: UploadReader =
             Box::pin(tokio_util::io::StreamReader::new(stream::iter(vec![Ok::<

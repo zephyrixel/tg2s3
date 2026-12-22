@@ -56,13 +56,12 @@ impl UploadContext {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct BlockSpec {
-    pub(super) upload_id: String,
-    pub(super) part_number: i32,
-    pub(super) ordinal: i64,
-    pub(super) offset: i64,
-    pub(super) size: u64,
+struct BlockSpec {
+    upload_id: String,
+    part_number: i32,
+    ordinal: i64,
+    offset: i64,
+    size: u64,
 }
 
 pub(crate) async fn upload(
@@ -74,8 +73,7 @@ pub(crate) async fn upload(
 ) -> Result<PartRecord> {
     let config = &context.config;
     let mut input = UploadBody::new(body, expected_length, &context.limits);
-    let mut tasks = JoinSet::<Result<BlockRef>>::new();
-    let mut blocks = Vec::new();
+    let mut uploads = InFlight::default();
     let mut ordinal = 0;
     // A small quota can still stream arbitrarily many blocks. Reap a
     // completed upload before starting another file that would exceed it.
@@ -85,9 +83,9 @@ pub(crate) async fn upload(
             .clamp(1, config.upload_concurrency as u64) as usize,
     };
 
-    while input.has_data().await? {
-        if tasks.len() == concurrency {
-            blocks.push(tasks.join_next().await.expect("nonempty upload set")??);
+    while uploads.during(input.has_data()).await? {
+        if uploads.tasks.len() == concurrency {
+            uploads.reap().await?;
         }
         let offset = input.position;
         let size = block_size(
@@ -105,23 +103,39 @@ pub(crate) async fn upload(
         };
         if expected_length.is_some() {
             let (mut writer, reader) = tokio::io::duplex(super::STREAM_BUFFER_SIZE);
-            tasks.spawn(task::upload_one(context.clone(), spec, Box::pin(reader)));
-            while let Some(bytes) = input.next_until(end).await? {
-                writer.write_all(&bytes).await?;
-            }
+            uploads
+                .tasks
+                .spawn(task::upload_one(context.clone(), spec, Box::pin(reader)));
+            uploads
+                .during(async {
+                    while let Some(bytes) = input.next_until(end).await? {
+                        writer.write_all(&bytes).await?;
+                    }
+                    Ok(())
+                })
+                .await?;
         } else {
-            let mut spool = Spool::new(&config.data_dir, context.limits.spool.clone()).await?;
-            while let Some(bytes) = input.next_until(end).await? {
-                spool.write(&bytes).await?;
-            }
-            spec.size = spool.rewind().await?;
-            tasks.spawn(task::upload_one(context.clone(), spec, Box::pin(spool)));
+            let spool = uploads
+                .during(async {
+                    let mut spool =
+                        Spool::new(&config.data_dir, context.limits.spool.clone()).await?;
+                    while let Some(bytes) = input.next_until(end).await? {
+                        spool.write(&bytes).await?;
+                    }
+                    spec.size = spool.rewind().await?;
+                    Ok(spool)
+                })
+                .await?;
+            uploads
+                .tasks
+                .spawn(task::upload_one(context.clone(), spec, Box::pin(spool)));
         }
         ordinal += 1;
     }
-    while let Some(result) = tasks.join_next().await {
-        blocks.push(result??);
+    while !uploads.tasks.is_empty() {
+        uploads.reap().await?;
     }
+    let mut blocks = uploads.blocks;
     blocks.sort_unstable_by_key(|block| block.ordinal);
     Ok(PartRecord {
         upload_id: upload_id.to_owned(),
@@ -130,6 +144,34 @@ pub(crate) async fn upload(
         etag: input.etag(),
         blocks,
     })
+}
+
+#[derive(Default)]
+struct InFlight {
+    tasks: JoinSet<Result<BlockRef>>,
+    blocks: Vec<BlockRef>,
+}
+
+impl InFlight {
+    async fn reap(&mut self) -> Result<()> {
+        let block = self.tasks.join_next().await.expect("in-flight upload")??;
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    /// Report backend failures even when a slow client has stopped writing.
+    /// Keep the same input future alive across completions to preserve frames.
+    async fn during<T>(&mut self, input: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::pin!(input);
+        while !self.tasks.is_empty() {
+            tokio::select! {
+                biased;
+                result = self.reap() => result?,
+                result = &mut input => return result,
+            }
+        }
+        input.await
+    }
 }
 
 fn block_size(chunk_size: usize, offset: i64, total: i64) -> Result<u64> {
