@@ -303,6 +303,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     db.create_bucket("bucket").await?;
     let telegram = TelegramClient::new(&config)?;
     let engine = Engine::new(config, db, Arc::new(telegram), 0);
+    let gc = tokio::spawn(engine.clone().run_background_gc());
 
     let source_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release_source = Arc::new(Notify::new());
@@ -374,8 +375,12 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         )
         .await?;
     assert_eq!(object.size, data.len() as i64);
-    let read = engine.open_read(&object.bucket, &object.key, true).await?;
-    let mut stream = Box::pin(engine.range_stream(read, 6, 13));
+    let read = engine
+        .open_read(&object.bucket, &object.key, |_| Ok(6..14))
+        .await?;
+    assert_eq!(read.snapshot.blocks.len(), 2);
+    assert_eq!(read.snapshot.pin.len(), 2);
+    let mut stream = Box::pin(engine.range_stream(read));
     let mut result = Vec::new();
     while let Some(chunk) = stream.next().await {
         result.extend_from_slice(&chunk?);
@@ -409,7 +414,10 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             vec![b'x'; 65],
         ))]))
     };
+    // Quota limits live files. An upload can reuse the same capacity many times.
+    engine.limits.spool.reserve(64)?;
     let rejected = client.put(&excessive).body(chunked()).send().await?;
+    engine.limits.spool.release(64);
     assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(rejected.text().await?.contains("SlowDown"));
     assert_eq!(
@@ -422,6 +430,13 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             .next_entry()
             .await?
             .is_none()
+    );
+    let rolled = client.put(&excessive).body(chunked()).send().await?;
+    assert_eq!(rolled.status(), StatusCode::OK);
+    assert_eq!(engine.limits.spool.reserved(), 0);
+    assert_eq!(
+        client.get(&excessive).send().await?.bytes().await?.as_ref(),
+        &[b'x'; 65]
     );
     let endpoint = format!("http://{s3_address}/bucket/http-key");
     let preflight = client
@@ -449,6 +464,19 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     );
     let response = client.put(&endpoint).body("abcdef").send().await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    // None of these operations may fall through to replacing or deleting
+    // the current object, even when the versioned key is last in a batch.
+    for request in [
+        client.put(format!("{endpoint}?tagging")).body("<Tagging/>"),
+        client.delete(format!("{endpoint}?versionId=old")),
+        client.post(format!("http://{s3_address}/bucket/?delete")).body(
+            "<Delete><Object><Key>http-key</Key></Object><Object><Key>file</Key><VersionId>v</VersionId></Object></Delete>"
+        ),
+    ] {
+        assert_eq!(request.send().await?.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+    assert_eq!(client.get(&endpoint).send().await?.bytes().await?, "abcdef");
 
     // aws-chunked streaming payloads carry chunk framing and must be rejected
     // instead of stored verbatim.
@@ -548,17 +576,13 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert_eq!(cross_block.bytes().await?, "teleg");
 
     wrong_range.store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(response) = client
+    let wrong = client
         .get(&endpoint)
         .header("range", "bytes=1-3")
         .send()
-        .await
-    {
-        assert!(
-            response.bytes().await.is_err(),
-            "wrong backend range must not yield a successful body"
-        );
-    }
+        .await?;
+    assert_eq!(wrong.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(wrong.text().await?.contains("InternalError"));
     wrong_range.store(false, std::sync::atomic::Ordering::SeqCst);
     let response = client
         .put(format!("http://{s3_address}/bucket/copied"))
@@ -948,6 +972,10 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     );
     wait_for_deletes(&delete_count, delete_count_before_shared_copy_delete + 1).await?;
 
+    // From here on the test drives the GC explicitly.
+    gc.abort();
+    let _ = gc.await;
+
     // A different chat can have the same numeric message ID. Never let the
     // current adapter issue a download or a physical GC for that locator.
     let mut foreign = BlockRef {
@@ -964,7 +992,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         message_date: now(),
     };
     foreign.id = engine.db.add_staged_block(&foreign).await?;
-    assert!(engine.db.queue_abandoned_block(foreign.id).await?);
+    assert_eq!(engine.db.queue_stale_blocks(now() + 1, 1).await?, 1);
     assert!(
         engine
             .telegram
@@ -1011,7 +1039,9 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         "expected"
     );
 
-    let pinned = engine.open_read("bucket", "content-check", true).await?;
+    let pinned = engine
+        .open_read("bucket", "content-check", |head| Ok(0..head.size))
+        .await?;
     let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
         engine
@@ -1020,7 +1050,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     );
     assert!(engine.get_object("bucket", "content-check").await.is_err());
     assert_eq!(engine.run_gc(100).await?, 0);
-    let mut stream = Box::pin(engine.range_stream(pinned, 0, 7));
+    let mut stream = Box::pin(engine.range_stream(pinned));
     let bytes = stream.next().await.expect("pinned bytes")?;
     assert_eq!(bytes, "expected");
     drop(stream);
@@ -1048,14 +1078,15 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .bind(newer)
         .execute(engine.db.pool())
         .await?;
-    assert!(engine.db.queue_abandoned_block(older).await?);
+    assert_eq!(engine.db.queue_stale_blocks(now(), 1).await?, 1);
     let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(engine.run_gc(1).await?, 1);
     assert_eq!(
         delete_count.load(std::sync::atomic::Ordering::SeqCst),
         before + 1
     );
-    assert_eq!(engine.db.stale_blocks(now(), 10).await?[0].block_id, newer);
+    assert_eq!(engine.db.queue_stale_blocks(now(), 10).await?, 1);
+    assert_eq!(engine.db.gc_candidates(now(), 1).await?[0].block_id, newer);
 
     let mut ids = Vec::new();
     for key in [

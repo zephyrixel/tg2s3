@@ -102,7 +102,7 @@ async fn loads_public_and_internal_part_blocks() -> Result<()> {
     assert_eq!(public_parts.len(), 2);
     assert_eq!(public_parts[0].blocks.len(), 2);
     assert_eq!(public_parts[1].blocks.len(), 1);
-    assert!(!db.queue_abandoned_block(first_id).await?);
+    assert_eq!(db.queue_stale_blocks(now() + 1, 10).await?, 0);
     let all_parts = db.get_parts(&upload.upload_id, true).await?;
     assert_eq!(all_parts.len(), 3);
     assert_eq!(all_parts[0].part_number, 0);
@@ -115,26 +115,23 @@ async fn bounds_stale_scan_and_rejects_live_blocks() -> Result<()> {
     let db = Db::open(&dir.path().join("test.sqlite3")).await?;
     let staged_id = db.add_staged_block(&block(1, 3)).await?;
     let another_staged_id = db.add_staged_block(&block(2, 3)).await?;
-    assert_eq!(db.stale_blocks(now() + 1, 1).await?.len(), 1);
-    assert_eq!(db.stale_blocks(now() + 1, 10).await?.len(), 2);
-    assert!(db.queue_abandoned_block(staged_id).await?);
-    assert!(db.queue_abandoned_block(staged_id).await?);
-    assert_eq!(db.gc_candidates(now(), 10).await?.len(), 1);
+    assert_eq!(db.queue_stale_blocks(now() + 1, 1).await?, 1);
+    assert_eq!(db.gc_candidates(now(), 10).await?[0].block_id, staged_id);
 
     let committed_id = db.add_staged_block(&block(3, 3)).await?;
     sqlx::query("UPDATE telegram_blocks SET state = 'committed' WHERE id = ?1")
         .bind(committed_id)
         .execute(db.pool())
         .await?;
-    assert!(!db.queue_abandoned_block(committed_id).await?);
-    assert!(
-        db.gc_candidates(now(), 10)
-            .await?
-            .iter()
-            .all(|candidate| candidate.block_id != committed_id)
-    );
-    assert!(db.queue_abandoned_block(another_staged_id).await?);
-    assert_eq!(db.gc_candidates(now(), 10).await?.len(), 2);
+    assert_eq!(db.queue_stale_blocks(now() + 1, 10).await?, 1);
+    assert_eq!(db.queue_stale_blocks(now() + 1, 10).await?, 0);
+    let ids: Vec<_> = db
+        .gc_candidates(now(), 10)
+        .await?
+        .into_iter()
+        .map(|b| b.block_id)
+        .collect();
+    assert_eq!(ids, [staged_id, another_staged_id]);
     Ok(())
 }
 
@@ -174,7 +171,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         &upload.upload_id,
         3,
         &etag,
-        &[part],
+        vec![part],
         &ObjectCondition::default(),
     )
     .await?
@@ -232,7 +229,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
             &conditional_upload.upload_id,
             3,
             "replacement-etag",
-            &[replacement_part],
+            vec![replacement_part],
             &stale_condition,
         )
         .await
@@ -419,7 +416,7 @@ async fn queued_stale_block_cannot_be_reused_for_commit() -> Result<()> {
     let staged = block(1, 3);
     let id = db.add_staged_block(&staged).await?;
     let staged = BlockRef { id, ..staged };
-    db.queue_abandoned_block(id).await?;
+    assert_eq!(db.queue_stale_blocks(now() + 1, 1).await?, 1);
     let part = PartRecord {
         upload_id: upload.upload_id.clone(),
         part_number: 0,
@@ -476,7 +473,7 @@ async fn commit_rejects_a_stale_part_snapshot() -> Result<()> {
             &upload.upload_id,
             3,
             "object-etag",
-            &snapshot,
+            snapshot,
             &ObjectCondition::default(),
         )
         .await
@@ -574,17 +571,17 @@ async fn completing_and_aborting_upload_are_serialized() -> Result<()> {
                     &upload_id,
                     3,
                     "object-etag",
-                    &[part_for_commit],
+                    vec![part_for_commit],
                     &ObjectCondition::default(),
                 )
                 .await
         },
-        async move { abort_db.abort_upload_with_blocks("racing-upload").await }
+        async move { abort_db.abort_upload("racing-upload").await }
     );
     let commit = commit?;
     let abort = abort?;
     match (commit, abort) {
-        (Some((object, _)), None) => {
+        (Some(object), false) => {
             assert_eq!(object.key, "object");
             let ref_count: i64 =
                 sqlx::query_scalar("SELECT ref_count FROM telegram_blocks WHERE id = ?1")
@@ -594,8 +591,7 @@ async fn completing_and_aborting_upload_are_serialized() -> Result<()> {
             assert_eq!(ref_count, 1);
             assert!(db.gc_candidates(now(), 10).await?.is_empty());
         }
-        (None, Some(blocks)) => {
-            assert_eq!(blocks.len(), 1);
+        (None, true) => {
             assert!(db.get_object("bucket", "object").await?.is_none());
             assert_eq!(db.gc_candidates(now(), 10).await?.len(), 1);
         }
@@ -642,16 +638,38 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     db.begin_block_attempt(attempt(1)).await?;
     let message = block(501, 4);
     let id = db.confirm_block_attempt(&confirmed, &message).await?;
-    assert!(db.stale_blocks(now() + 7200, 10).await?.is_empty());
-    assert!(!db.queue_abandoned_block(id).await?);
-    assert_eq!(db.unknown_upload_attempts().await?, 0);
+    assert_eq!(db.queue_stale_blocks(now() + 7200, 10).await?, 0);
+    // The same crash also interrupts an ordinary PUT after part adoption.
+    let put = UploadRecord {
+        kind: "put".into(),
+        upload_id: "put-1".into(),
+        ..upload.clone()
+    };
+    db.create_upload(&put).await?;
+    let mut attached = block(502, 4);
+    attached.id = db.add_staged_block(&attached).await?;
+    db.replace_part(
+        &put.upload_id,
+        0,
+        4,
+        "etag",
+        std::slice::from_ref(&attached),
+    )
+    .await?;
     drop(db);
 
     let db = Db::open(&path).await?;
-    assert_eq!(db.unknown_upload_attempts().await?, 1);
+    assert!(db.get_upload(&put.upload_id).await?.is_none());
+    let queued = db.gc_candidates(now(), 10).await?;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].block_id, attached.id);
     assert!(db.abort_upload(&upload.upload_id).await?);
-    assert_eq!(db.stale_blocks(now() + 7200, 10).await?[0].block_id, id);
-    assert!(db.queue_abandoned_block(id).await?);
+    assert!(
+        db.gc_candidates(now(), 10)
+            .await?
+            .iter()
+            .any(|b| b.block_id == id)
+    );
     assert!(db.begin_block_attempt(attempt(2)).await.is_err());
     assert_eq!(db.unknown_upload_attempts().await?, 1);
     Ok(())

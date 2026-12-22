@@ -1,12 +1,10 @@
-use self::target::{Target, decode_path};
-use self::xml::{
-    BucketLocation, CorsConfigurationXml, ErrorXml, InitiateMultipartUpload, with_namespace,
-    xml_response,
-};
+use self::cors::apply_cors;
+use self::target::decode_path;
+use self::xml::{ErrorXml, with_namespace};
 use crate::auth::SigV4;
 use crate::engine::Engine;
 use crate::model::{
-    CorsConfiguration, ObjectCondition, ObjectMetadata, ObjectRecord, normalize_etag,
+    CorsConfiguration, ObjectCondition, ObjectHead, ObjectMetadata, ObjectRecord, normalize_etag,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
@@ -15,7 +13,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::get;
-use quick_xml::{de::from_str, se::to_string};
+use quick_xml::se::to_string;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,17 +22,15 @@ use url::form_urlencoded;
 use uuid::Uuid;
 
 mod body;
+mod cors;
 mod list;
 mod multipart;
 mod object;
+mod route;
 mod target;
 #[cfg(test)]
 mod tests;
 mod xml;
-
-use self::list::{list_buckets, list_objects};
-use self::multipart::{complete_multipart, list_multipart_uploads, list_parts, multi_delete};
-use self::object::{copy_object, get_object};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -69,12 +65,13 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
 async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
     let (parts, mut body) = request.into_parts();
     let request_id = Uuid::new_v4().simple().to_string();
-    let request_uri = parts.uri.clone();
-    let request_headers = parts.headers.clone();
-    let query_keys = query_keys(&parts.uri);
-    let is_cors_put = parts.method == Method::PUT
-        && form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
-            .any(|(key, _)| key.eq_ignore_ascii_case("cors"));
+    let request_uri = &parts.uri;
+    let request_headers = &parts.headers;
+    let query: Vec<_> = form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect();
+    let query_keys: Vec<_> = query.iter().map(|(key, _)| key).collect();
+    let is_cors_put = parts.method == Method::PUT && query.iter().any(|(key, _)| key == "cors");
     let payload_hash = if is_cors_put && !parts.headers.contains_key("x-amz-content-sha256") {
         match to_bytes(body, 1024 * 1024).await {
             Ok(bytes) => {
@@ -87,10 +84,10 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
                     StatusCode::BAD_REQUEST,
                     "InvalidRequest".to_string(),
                     &format!("read CORS request body: {error}"),
-                    &request_uri,
+                    request_uri,
                     &request_id,
                 );
-                return apply_cors(&state, &request_uri, &request_headers, response).await;
+                return apply_cors(&state, request_uri, request_headers, response).await;
             }
         }
     } else {
@@ -129,8 +126,8 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
             .to_string();
         return apply_cors(
             &state,
-            &request_uri,
-            &request_headers,
+            request_uri,
+            request_headers,
             error_response(
                 StatusCode::FORBIDDEN,
                 code.clone(),
@@ -156,13 +153,13 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
             StatusCode::NOT_IMPLEMENTED,
             "NotImplemented".to_string(),
             "aws-chunked streaming payloads are not supported; retry with a non-streaming payload",
-            &request_uri,
+            request_uri,
             &request_id,
         );
-        return apply_cors(&state, &request_uri, &request_headers, response).await;
+        return apply_cors(&state, request_uri, request_headers, response).await;
     }
-    let request_method = parts.method.clone();
-    let response = match dispatch(&state, parts.method, parts.uri, parts.headers, body).await {
+    let request_method = &parts.method;
+    let mut response = match route::dispatch(&state, &parts, &query, body, &request_id).await {
         Ok(response) => response,
         Err(error) => {
             let status = status_for(&error);
@@ -170,381 +167,24 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
             let message = public_error_message(&code).to_string();
             log_request_failure(
                 &request_id,
-                &request_method,
+                request_method,
                 request_uri.path(),
                 status,
                 &code,
                 &error,
             );
-            error_response(status, code, &message, &request_uri, &request_id)
+            error_response(status, code, &message, request_uri, &request_id)
         }
     };
-    tracing::info!(
-        request_id = %request_id,
-        status = %response.status(),
-        "S3 request completed"
-    );
-    apply_cors(&state, &request_uri, &request_headers, response).await
-}
-
-async fn dispatch(
-    state: &AppState,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<Response> {
-    let target = Target::parse(&uri, &headers, state.public_host.as_deref())?;
-    let query: Vec<(String, String)> =
-        form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-            .into_owned()
-            .collect();
-    if method == Method::OPTIONS {
-        return Ok(empty_response(StatusCode::NO_CONTENT));
-    }
-    let body = if matches!(method, Method::PUT | Method::POST | Method::DELETE) {
-        let streamed = method == Method::PUT
-            && target.key.is_some()
-            && !headers.contains_key("x-amz-copy-source");
-        body::attest_payload(&headers, body, streamed).await?
-    } else {
-        body
-    };
-    if target.bucket.is_none() {
-        return match method {
-            Method::GET => list_buckets(&state.engine).await,
-            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
-        };
-    }
-    let Some(bucket) = target.bucket.as_deref() else {
-        return Err(anyhow!(RequestError::InvalidRequest));
-    };
-    let Some(key) = target.key.as_deref() else {
-        return dispatch_bucket(state, method, bucket, &query, body).await;
-    };
-    dispatch_object(ObjectRequest {
-        state,
-        method,
-        bucket,
-        key,
-        query: &query,
-        headers: &headers,
-        body,
-    })
-    .await
-}
-
-struct ObjectRequest<'a> {
-    state: &'a AppState,
-    method: Method,
-    bucket: &'a str,
-    key: &'a str,
-    query: &'a [(String, String)],
-    headers: &'a HeaderMap,
-    body: Body,
-}
-
-async fn dispatch_bucket(
-    state: &AppState,
-    method: Method,
-    bucket: &str,
-    query: &[(String, String)],
-    body: Body,
-) -> Result<Response> {
-    if query_has(query, "cors") {
-        return match method {
-            Method::GET => get_bucket_cors(state, bucket).await,
-            Method::PUT => put_bucket_cors(state, bucket, body).await,
-            Method::DELETE => delete_bucket_cors(state, bucket).await,
-            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
-        };
-    }
-    if query_has(query, "uploads") {
-        return match method {
-            Method::GET => list_multipart_uploads(&state.engine, bucket, query).await,
-            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
-        };
-    }
-    if query_has(query, "location") {
-        return if method == Method::GET {
-            xml_response(BucketLocation {
-                location: {
-                    state.engine.require_bucket(bucket).await?;
-                    state.engine.bucket_location().to_string()
-                },
-            })
-        } else {
-            Err(anyhow!(RequestError::MethodNotAllowed))
-        };
-    }
-    if query_has(query, "delete") {
-        return if method == Method::POST {
-            multi_delete(&state.engine, bucket, body).await
-        } else {
-            Err(anyhow!(RequestError::MethodNotAllowed))
-        };
-    }
-    if query_value(query, "list-type").as_deref() == Some("2")
-        || query_has(query, "prefix")
-        || query_has(query, "delimiter")
-        || query_has(query, "max-keys")
-    {
-        return if method == Method::GET {
-            list_objects(&state.engine, bucket, query).await
-        } else {
-            Err(anyhow!(RequestError::MethodNotAllowed))
-        };
-    }
-    match method {
-        Method::PUT => {
-            validate_bucket(bucket)?;
-            state.engine.create_bucket(bucket).await?;
-            let mut response = empty_response(StatusCode::OK);
-            response.headers_mut().insert(
-                header::LOCATION,
-                HeaderValue::from_str(&format!("/{bucket}"))?,
-            );
-            Ok(response)
-        }
-        Method::HEAD => {
-            state.engine.require_bucket(bucket).await?;
-            Ok(empty_response(StatusCode::OK))
-        }
-        Method::DELETE => {
-            state.engine.delete_bucket(bucket).await?;
-            Ok(empty_response(StatusCode::NO_CONTENT))
-        }
-        Method::GET => list_objects(&state.engine, bucket, query).await,
-        _ => Err(anyhow!(RequestError::MethodNotAllowed)),
-    }
-}
-
-async fn dispatch_object(request: ObjectRequest<'_>) -> Result<Response> {
-    let ObjectRequest {
-        state,
-        method,
-        bucket,
-        key,
-        query,
-        headers,
-        body,
-    } = request;
-    if let Some(upload_id) = query_value(query, "uploadId") {
-        if method == Method::POST {
-            return complete_multipart(
-                &state.engine,
-                bucket,
-                key,
-                &upload_id,
-                body,
-                &object_condition(headers),
-            )
-            .await;
-        }
-        return match method {
-            Method::GET => list_parts(&state.engine, bucket, key, &upload_id, query).await,
-            Method::PUT => {
-                if headers.contains_key("x-amz-copy-source") {
-                    // UploadPartCopy has no request body; treating it as a
-                    // regular part upload would store an empty part.
-                    return Err(anyhow!(RequestError::NotImplemented));
-                }
-                let part_number = query_value(query, "partNumber")
-                    .ok_or_else(|| anyhow!(RequestError::InvalidArgument))?
-                    .parse::<i32>()
-                    .map_err(|_| anyhow!(RequestError::InvalidArgument))?;
-                let length = request_content_length(headers)?;
-                let part = state
-                    .engine
-                    .upload_part(
-                        bucket,
-                        key,
-                        &upload_id,
-                        part_number,
-                        body::into_write_stream(body),
-                        length,
-                    )
-                    .await?;
-                let mut response = empty_response(StatusCode::OK);
-                response
-                    .headers_mut()
-                    .insert(header::ETAG, HeaderValue::from_str(&quoted(&part.etag))?);
-                Ok(response)
-            }
-            Method::DELETE => {
-                if !state
-                    .engine
-                    .abort_multipart(bucket, key, &upload_id)
-                    .await?
-                {
-                    bail!(RequestError::NoSuchUpload);
-                }
-                Ok(empty_response(StatusCode::NO_CONTENT))
-            }
-            _ => Err(anyhow!(RequestError::MethodNotAllowed)),
-        };
-    }
-    if method == Method::PUT {
-        if let Some(source) = headers
-            .get("x-amz-copy-source")
-            .and_then(|value| value.to_str().ok())
-        {
-            let condition = object_condition(headers);
-            return copy_object(state, bucket, key, source, headers, &condition).await;
-        }
-        let condition = object_condition(headers);
-        let metadata = metadata_from_headers(headers);
-        let length = request_content_length(headers)?;
-        let object = state
-            .engine
-            .put_object(
-                bucket,
-                key,
-                body::into_write_stream(body),
-                metadata,
-                length,
-                condition,
-            )
-            .await?;
-        let mut response = empty_response(StatusCode::OK);
-        response
-            .headers_mut()
-            .insert(header::ETAG, HeaderValue::from_str(&quoted(&object.etag))?);
-        Ok(response)
-    } else if method == Method::POST && query_has(query, "uploads") {
-        let upload_id = state
-            .engine
-            .create_multipart(bucket, key, metadata_from_headers(headers))
-            .await?;
-        xml_response(InitiateMultipartUpload {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            upload_id,
-        })
-    } else if method == Method::POST && query_has(query, "delete") {
-        multi_delete(&state.engine, bucket, body).await
-    } else if method == Method::POST {
-        Err(anyhow!(RequestError::NotImplemented))
-    } else if method == Method::GET || method == Method::HEAD {
-        get_object(&state.engine, bucket, key, headers, method == Method::HEAD).await
-    } else if method == Method::DELETE {
-        let condition = object_condition(headers);
-        let _ = state.engine.delete_object(bucket, key, &condition).await?;
-        Ok(empty_response(StatusCode::NO_CONTENT))
-    } else {
-        Err(anyhow!(RequestError::MethodNotAllowed))
-    }
-}
-
-async fn effective_cors(
-    state: &AppState,
-    uri: &Uri,
-    headers: &HeaderMap,
-) -> Result<CorsConfiguration> {
-    let target = Target::parse(uri, headers, state.public_host.as_deref())?;
-    let Some(bucket) = target.bucket else {
-        return Ok(state.cors.clone());
-    };
-    Ok(state
-        .engine
-        .cors_override(&bucket)
-        .await?
-        .unwrap_or_else(|| state.cors.clone()))
-}
-
-async fn apply_cors(
-    state: &AppState,
-    uri: &Uri,
-    request_headers: &HeaderMap,
-    mut response: Response,
-) -> Response {
-    let Some(origin) = request_headers
-        .get("origin")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return response;
-    };
-    let Ok(cors) = effective_cors(state, uri, request_headers).await else {
-        return response;
-    };
-    let origin_allowed = cors
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(origin));
-    if !origin_allowed {
-        return response;
-    }
-    let allow_origin = if cors.allowed_origins.iter().any(|allowed| allowed == "*") {
-        "*"
-    } else {
-        origin
-    };
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Allow-Origin",
-        allow_origin,
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Allow-Methods",
-        &allow_methods(&cors).join(", "),
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Allow-Headers",
-        &cors.allowed_headers.join(", "),
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Expose-Headers",
-        &cors.expose_headers.join(", "),
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Max-Age",
-        &cors.max_age_seconds.to_string(),
-    );
-    insert_header(response.headers_mut(), header::VARY, "Origin");
-    response
-}
-
-fn allow_methods(cors: &CorsConfiguration) -> Vec<String> {
-    let mut methods = cors.allowed_methods.clone();
-    if !methods
-        .iter()
-        .any(|method| method.eq_ignore_ascii_case("OPTIONS"))
-    {
-        methods.push("OPTIONS".to_string());
-    }
-    methods
-}
-
-async fn get_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
-    state.engine.require_bucket(bucket).await?;
-    let configuration = state
-        .engine
-        .cors_override(bucket)
-        .await?
-        .unwrap_or_else(|| state.cors.clone());
-    xml_response(CorsConfigurationXml::from(&configuration))
-}
-
-async fn put_bucket_cors(state: &AppState, bucket: &str, body: Body) -> Result<Response> {
-    let bytes = to_bytes(body, 1024 * 1024).await?;
-    let xml: CorsConfigurationXml =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!(RequestError::MalformedXML))?)
-            .map_err(|_| anyhow!(RequestError::MalformedXML))?;
-    let configuration = xml.into_configuration()?;
-    state.engine.set_cors(bucket, Some(&configuration)).await?;
-    Ok(empty_response(StatusCode::OK))
-}
-
-async fn delete_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
-    state.engine.set_cors(bucket, None).await?;
-    Ok(empty_response(StatusCode::NO_CONTENT))
+    insert_header(response.headers_mut(), "x-amz-request-id", &request_id);
+    tracing::info!(%request_id, status = %response.status(), "S3 response ready");
+    apply_cors(&state, request_uri, request_headers, response).await
 }
 
 fn parse_copy_source(source: &str) -> Result<(String, String)> {
+    if source.contains('?') {
+        bail!(RequestError::NotImplemented);
+    }
     let source = source.trim_start_matches('/');
     let mut parts = source.splitn(2, '/');
     let bucket = decode_path(parts.next().unwrap_or_default())?;
@@ -580,13 +220,8 @@ fn metadata_from_headers(headers: &HeaderMap) -> ObjectMetadata {
     }
 }
 
-fn object_headers(
-    object: &ObjectRecord,
-    length: i64,
-    start: i64,
-    end: i64,
-    partial: bool,
-) -> HeaderMap {
+fn object_headers(object: &ObjectHead, range: &std::ops::Range<i64>, partial: bool) -> HeaderMap {
+    let length = range.end - range.start;
     let mut headers = HeaderMap::new();
     insert_header(&mut headers, header::ETAG, &quoted(&object.etag));
     insert_header(
@@ -628,13 +263,13 @@ fn object_headers(
         insert_header(
             &mut headers,
             header::CONTENT_RANGE,
-            &format!("bytes {start}-{end}/{}", object.size),
+            &format!("bytes {}-{}/{}", range.start, range.end - 1, object.size),
         );
     }
     headers
 }
 
-fn check_conditions(object: &ObjectRecord, headers: &HeaderMap) -> Result<()> {
+fn check_conditions(object: &ObjectHead, headers: &HeaderMap) -> Result<()> {
     let has_if_match = headers.contains_key(header::IF_MATCH);
     if let Some(value) = headers
         .get(header::IF_MATCH)
@@ -721,12 +356,15 @@ fn check_copy_source_conditions(object: &ObjectRecord, headers: &HeaderMap) -> R
     Ok(())
 }
 
-fn parse_range(value: Option<&str>, size: i64) -> Result<(i64, i64, bool)> {
+fn parse_range(value: Option<&str>, size: i64) -> Result<std::ops::Range<i64>> {
     if size == 0 {
-        return Ok((0, -1, false));
+        if value.is_some() {
+            bail!(RequestError::InvalidRange);
+        }
+        return Ok(0..0);
     }
     let Some(value) = value else {
-        return Ok((0, size - 1, false));
+        return Ok(0..size);
     };
     let value = value
         .strip_prefix("bytes=")
@@ -744,7 +382,7 @@ fn parse_range(value: Option<&str>, size: i64) -> Result<(i64, i64, bool)> {
         if suffix <= 0 {
             bail!(RequestError::InvalidRange);
         }
-        return Ok((size.saturating_sub(suffix), size - 1, true));
+        return Ok((size - suffix).max(0)..size);
     }
     let start = start
         .parse::<i64>()
@@ -762,7 +400,7 @@ fn parse_range(value: Option<&str>, size: i64) -> Result<(i64, i64, bool)> {
     if end < start {
         bail!(RequestError::InvalidRange);
     }
-    Ok((start, end, true))
+    Ok(start..end + 1)
 }
 
 fn validate_bucket(bucket: &str) -> Result<()> {
@@ -777,16 +415,6 @@ fn validate_bucket(bucket: &str) -> Result<()> {
         bail!(RequestError::InvalidBucketName);
     }
     Ok(())
-}
-
-fn query_has(query: &[(String, String)], name: &str) -> bool {
-    query.iter().any(|(key, _)| key == name)
-}
-
-fn query_keys(uri: &Uri) -> Vec<String> {
-    form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-        .map(|(key, _)| key.into_owned())
-        .collect()
 }
 
 fn query_value(query: &[(String, String)], name: &str) -> Option<String> {
@@ -978,17 +606,4 @@ fn request_content_length(headers: &HeaderMap) -> Result<Option<i64>> {
         bail!(RequestError::InvalidRequest);
     }
     Ok(Some(value))
-}
-
-trait IntoResponseExt {
-    fn into_response(self) -> Response;
-}
-impl IntoResponseExt for (StatusCode, HeaderMap, Body) {
-    fn into_response(self) -> Response {
-        let (status, headers, body) = self;
-        let mut response = Response::new(body);
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-        response
-    }
 }

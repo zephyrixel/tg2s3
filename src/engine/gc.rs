@@ -1,68 +1,74 @@
 use super::{Engine, now};
 use crate::config::MAX_GC_LIMIT;
-use crate::model::{BlockRef, GarbageRecord, TelegramBackend};
+use crate::model::{GarbageRecord, TelegramBackend};
 use anyhow::{Result, bail};
+use std::time::Duration;
+use tokio::time::{MissedTickBehavior, interval};
 
 impl Engine {
+    /// A single worker serves both periodic maintenance and coalesced wakeups.
+    /// The durable queue holds the work, so a slow backend never accumulates
+    /// tasks or block manifests in memory.
+    pub async fn run_background_gc(self) {
+        let mut timer = interval(Duration::from_secs(self.config.gc_interval));
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let limit = self.config.gc_limit;
+        loop {
+            let maintenance = tokio::select! {
+                _ = timer.tick() => true,
+                _ = self.db.gc_notified() => false,
+            };
+            match self.collect(limit, maintenance).await {
+                Ok(processed) if processed > 0 => {
+                    tracing::info!(
+                        processed,
+                        "background Telegram garbage collection completed"
+                    );
+                    if processed == limit {
+                        self.db.wake_gc();
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(%error, "background Telegram garbage collection failed")
+                }
+            }
+        }
+    }
+
     pub async fn run_gc(&self, limit: usize) -> Result<usize> {
         if limit == 0 || limit > MAX_GC_LIMIT {
             bail!("GC limit must be between 1 and {MAX_GC_LIMIT}");
         }
+        self.collect(limit, true).await
+    }
+
+    async fn collect(&self, limit: usize, maintenance: bool) -> Result<usize> {
         let _gc_guard = self.gc_lock.lock().await;
         let timestamp = now();
-        let _ = self.db.expire_uploads(timestamp - 7 * 24 * 3600).await?;
+        if maintenance {
+            if self.limits.spool.has_retained_files() {
+                match crate::transfer::cleanup_stale_spools(&self.config.data_dir).await {
+                    Ok((_, retained)) => self.limits.spool.set_retained(retained),
+                    Err(error) => tracing::warn!(%error, "could not recheck legacy upload spools"),
+                }
+            }
+            self.db
+                .expire_uploads(timestamp - 7 * 24 * 3600, limit)
+                .await?;
+        }
         // Advance the durable queue before discovering new work; otherwise
         // a full stale batch can repeatedly consume the entire GC budget.
         let candidates = self.db.gc_candidates(timestamp, limit).await?;
         let mut processed = self.process_gc_candidates(candidates, timestamp).await?;
         let remaining = limit.saturating_sub(processed);
-        if remaining > 0 {
-            for stale in self.db.stale_blocks(timestamp - 3600, remaining).await? {
-                if self.db.queue_abandoned_block(stale.block_id).await? {
-                    processed += 1;
-                }
-            }
+        if maintenance && remaining > 0 {
+            processed += self
+                .db
+                .queue_stale_blocks(timestamp - 3600, remaining)
+                .await?;
         }
         Ok(processed)
-    }
-
-    /// Schedules released blocks for immediate best-effort Telegram cleanup in
-    /// the background. The gc_queue rows written by the releasing transaction
-    /// guarantee a retry through `run_gc` if this task never completes, so the
-    /// caller does not have to wait for Telegram.
-    pub(super) fn reclaim_blocks(&self, blocks: Vec<BlockRef>) {
-        if blocks.is_empty() {
-            return;
-        }
-        let engine = self.clone();
-        tokio::spawn(async move {
-            engine.reclaim_blocks_now(blocks).await;
-        });
-    }
-
-    async fn reclaim_blocks_now(&self, blocks: Vec<BlockRef>) {
-        let _gc_guard = self.gc_lock.lock().await;
-        let timestamp = now();
-        let mut candidates = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            match self.db.gc_candidate(block.id, timestamp).await {
-                Ok(Some(candidate)) => candidates.push(candidate),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        block_id = block.id,
-                        error = %error,
-                        "failed to load released Telegram block for immediate cleanup"
-                    );
-                }
-            }
-        }
-        if let Err(error) = self.process_gc_candidates(candidates, timestamp).await {
-            tracing::warn!(
-                error = %error,
-                "failed to immediately clean up released Telegram blocks"
-            );
-        }
     }
 
     /// Marks expired Bot API candidates as orphans, then deletes the rest in
@@ -121,12 +127,9 @@ impl Engine {
                 .await
             {
                 Ok(()) => {
-                    let mut processed = 0;
-                    for candidate in group {
-                        self.db.gc_success(candidate.block_id).await?;
-                        processed += 1;
-                    }
-                    return Ok(processed);
+                    let ids: Vec<_> = group.iter().map(|record| record.block_id).collect();
+                    self.db.gc_success_batch(&ids).await?;
+                    return Ok(ids.len());
                 }
                 Err(error) => {
                     tracing::warn!(

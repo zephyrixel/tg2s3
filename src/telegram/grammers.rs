@@ -55,8 +55,10 @@ impl GrammersClient {
             auto_cache_peers: true,
         };
         let client = Client::with_configuration(pool.handle, client_configuration);
+        // The pool delivers even our own updates via an unbounded channel.
+        // This storage client uses RPC results only, so close the receiver.
+        drop(pool.updates);
         tokio::spawn(async move {
-            let _updates = pool.updates;
             pool.runner.run().await;
             tracing::error!("grammers sender pool stopped");
         });

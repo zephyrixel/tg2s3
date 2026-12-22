@@ -1,0 +1,76 @@
+use crate::engine::WriteStream;
+use crate::limits::{TransferDirection, TransferLimits};
+use crate::request_error::RequestError;
+use anyhow::{Result, anyhow, bail};
+use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt, stream::Fuse};
+use md5::{Digest, Md5};
+
+/// The input stream is checked and hashed once, irrespective of how its
+/// frames happen to straddle Telegram document boundaries.
+pub(super) struct UploadBody<'a> {
+    source: Fuse<WriteStream>,
+    pending: Bytes,
+    expected: Option<i64>,
+    limits: &'a TransferLimits,
+    digest: Md5,
+    pub(super) position: i64,
+}
+
+impl<'a> UploadBody<'a> {
+    pub(super) fn new(
+        source: WriteStream,
+        expected: Option<i64>,
+        limits: &'a TransferLimits,
+    ) -> Self {
+        Self {
+            source: source.fuse(),
+            expected,
+            limits,
+            pending: Bytes::new(),
+            digest: Md5::new(),
+            position: 0,
+        }
+    }
+
+    pub(super) async fn has_data(&mut self) -> Result<bool> {
+        while self.pending.is_empty() {
+            let Some(frame) = self.source.try_next().await? else {
+                if self.expected.is_some_and(|length| self.position != length) {
+                    bail!(RequestError::IncompleteBody);
+                }
+                return Ok(false);
+            };
+            let end = self
+                .position
+                .checked_add(frame.len() as i64)
+                .ok_or_else(|| anyhow!(RequestError::EntityTooLarge))?;
+            if end > self.limits.max_object_size {
+                bail!(RequestError::EntityTooLarge);
+            }
+            if self.expected.is_some_and(|length| end > length) {
+                bail!(RequestError::IncompleteBody);
+            }
+            self.limits
+                .bandwidth
+                .throttle(TransferDirection::Upload, frame.len(), true)
+                .await?;
+            self.digest.update(&frame);
+            self.pending = frame;
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn next_until(&mut self, end: i64) -> Result<Option<Bytes>> {
+        if self.position == end || !self.has_data().await? {
+            return Ok(None);
+        }
+        let len = (end - self.position).min(self.pending.len() as i64);
+        self.position += len;
+        Ok(Some(self.pending.split_to(len as usize)))
+    }
+
+    pub(super) fn etag(self) -> String {
+        format!("{:x}", self.digest.finalize())
+    }
+}

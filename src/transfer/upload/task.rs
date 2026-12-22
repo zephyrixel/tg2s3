@@ -1,97 +1,9 @@
-use super::{BlockSpec, UploadContext, UploadTask, UploadedBlock, uploaded_block};
+use super::{BlockRef, BlockSpec, UploadContext};
 use crate::block_store::{SharedBlockStore, StoredDocument, UploadReader};
 use crate::db::{BlockAttempt, Db};
 use crate::model::TelegramBackend;
 use anyhow::{Result, anyhow, bail};
-use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::path::PathBuf;
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::OwnedSemaphorePermit;
-
-pub(super) struct UploadTasks {
-    inner: FuturesUnordered<UploadTask>,
-}
-
-impl UploadTasks {
-    pub(super) fn new() -> Self {
-        Self {
-            inner: FuturesUnordered::new(),
-        }
-    }
-
-    pub(super) fn push(&mut self, task: UploadTask) {
-        self.inner.push(task);
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    pub(super) async fn next(
-        &mut self,
-    ) -> Option<std::result::Result<Result<UploadedBlock>, tokio::task::JoinError>> {
-        self.inner.next().await
-    }
-}
-
-impl Drop for UploadTasks {
-    fn drop(&mut self) {
-        for task in self.inner.iter_mut() {
-            task.abort();
-        }
-    }
-}
-
-pub(super) struct PipeTask {
-    pub(super) writer: tokio::io::DuplexStream,
-    pub(super) size: u64,
-    pub(super) written: u64,
-    task: UploadTask,
-}
-
-pub(super) fn start_pipe_task(context: &UploadContext, spec: BlockSpec) -> PipeTask {
-    let (writer, reader) = tokio::io::duplex(super::super::STREAM_BUFFER_SIZE);
-    let reader: UploadReader = Box::pin(reader);
-    let size = spec.size;
-    let task = spawn_upload_task(context.clone(), spec, reader);
-    PipeTask {
-        writer,
-        size,
-        written: 0,
-        task,
-    }
-}
-
-pub(super) async fn finish_pipe_task(mut block: PipeTask, tasks: &mut UploadTasks) -> Result<()> {
-    if let Err(error) = block.writer.shutdown().await {
-        block.task.abort();
-        return Err(error.into());
-    }
-    tasks.push(block.task);
-    Ok(())
-}
-
-pub(super) fn start_file_task(
-    context: &UploadContext,
-    spec: BlockSpec,
-    path: PathBuf,
-) -> UploadTask {
-    let context = context.clone();
-    let offset = spec.offset;
-    let size = spec.size;
-    let task = async move {
-        let mut file = File::open(path).await?;
-        file.seek(std::io::SeekFrom::Start(offset as u64)).await?;
-        let reader: UploadReader = Box::pin(file.take(size));
-        upload_one(context, spec, reader).await
-    };
-    tokio::spawn(task)
-}
-
-fn spawn_upload_task(context: UploadContext, spec: BlockSpec, reader: UploadReader) -> UploadTask {
-    tokio::spawn(upload_one(context, spec, reader))
-}
 
 struct MessageCleanupGuard {
     telegram: SharedBlockStore,
@@ -156,11 +68,11 @@ impl Drop for MessageCleanupGuard {
     }
 }
 
-async fn upload_one(
+pub(super) async fn upload_one(
     context: UploadContext,
     spec: BlockSpec,
     reader: UploadReader,
-) -> Result<UploadedBlock> {
+) -> Result<BlockRef> {
     let _permit: OwnedSemaphorePermit = context
         .upload_slots
         .acquire_owned()
@@ -200,9 +112,20 @@ async fn upload_one(
             spec.size
         );
     }
-    let mut block = uploaded_block(spec.ordinal, spec.offset, spec.size as i64, document);
-    let reference = block.to_block_ref(context.config.chat_id);
-    block.id = match context.db.confirm_block_attempt(&attempt, &reference).await {
+    let mut block = BlockRef {
+        id: 0,
+        ordinal: spec.ordinal,
+        offset: spec.offset,
+        size: spec.size as i64,
+        chat_id: context.config.chat_id,
+        message_id: document.message_id,
+        backend: document.backend,
+        document_id: document.document_id,
+        file_id: document.file_id,
+        file_unique_id: document.file_unique_id,
+        message_date: document.message_date,
+    };
+    block.id = match context.db.confirm_block_attempt(&attempt, &block).await {
         Ok(id) => id,
         Err(error) => {
             let remote_absent = message_cleanup.cleanup().await;
@@ -210,9 +133,7 @@ async fn upload_one(
             return Err(error);
         }
     };
-    context
-        .cleanup
-        .register(block.to_block_ref(context.config.chat_id));
+    context.staged.register(block.id);
     message_cleanup.disarm();
     Ok(block)
 }

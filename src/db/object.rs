@@ -2,34 +2,15 @@ use crate::model::{ListingRecord, ObjectCondition, ObjectMetadata, ObjectRecord,
 use crate::request_error::RequestError;
 use anyhow::Result;
 use sqlx::Row;
-use std::collections::HashSet;
-use std::sync::Arc;
 use uuid::Uuid;
 
 use super::Db;
 use super::support::{
-    ensure_blocks_not_queued, load_object_blocks_tx, now, parse_metadata, remove_existing_object,
+    ensure_blocks_not_queued, insert_object_blocks, load_object_blocks_tx, now, parse_metadata,
+    remove_existing_object,
 };
 
-pub(crate) struct ObjectRead {
-    pub(crate) object: ObjectRecord,
-    pub(crate) pin: Arc<HashSet<i64>>,
-}
-
 impl Db {
-    pub(crate) async fn pin_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectRead>> {
-        // GC selects candidates under this same gate. If a writer removes
-        // this name while we read its snapshot, GC must see the pin first.
-        let mut pins = self.read_pins.lock().await;
-        let Some(object) = self.get_object(bucket, key).await? else {
-            return Ok(None);
-        };
-        let pin = Arc::new(object.blocks.iter().map(|block| block.id).collect());
-        pins.retain(|pin| pin.strong_count() != 0);
-        pins.push(Arc::downgrade(&pin));
-        Ok(Some(ObjectRead { object, pin }))
-    }
-
     pub(crate) async fn etag(&self, bucket: &str, key: &str) -> Result<Option<String>> {
         Ok(
             sqlx::query_scalar("SELECT etag FROM objects WHERE bucket = ?1 AND object_key = ?2")
@@ -124,17 +105,17 @@ impl Db {
         bucket: &str,
         key: &str,
         condition: &ObjectCondition,
-    ) -> Result<Option<Vec<crate::model::BlockRef>>> {
+    ) -> Result<Option<usize>> {
         // WAL cannot upgrade a stale read snapshot to a writer. Take the
         // write transaction before the existence/condition lookup.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let Some((_, old_blocks)) = remove_existing_object(&mut tx, bucket, key, condition).await?
-        else {
+        let Some(released) = remove_existing_object(&mut tx, bucket, key, condition).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
         tx.commit().await?;
-        Ok(Some(old_blocks))
+        self.released(released);
+        Ok(Some(released))
     }
 
     pub async fn copy_object(
@@ -144,7 +125,7 @@ impl Db {
         key: &str,
         metadata: &ObjectMetadata,
         condition: &ObjectCondition,
-    ) -> Result<(ObjectRecord, Vec<crate::model::BlockRef>)> {
+    ) -> Result<ObjectRecord> {
         let mut tx = self.pool.begin().await?;
         let source_lock = sqlx::query(
             "UPDATE objects SET modified_at = modified_at
@@ -166,9 +147,8 @@ impl Db {
             .map(|block| block.id)
             .collect::<Vec<_>>();
         ensure_blocks_not_queued(&mut tx, &source_block_ids).await?;
-        let old_blocks = remove_existing_object(&mut tx, bucket, key, condition)
+        let released = remove_existing_object(&mut tx, bucket, key, condition)
             .await?
-            .map(|(_, blocks)| blocks)
             .unwrap_or_default();
         let timestamp = now();
         let generation = Uuid::new_v4().simple().to_string();
@@ -188,32 +168,24 @@ impl Db {
         .fetch_one(&mut *tx)
         .await?;
         let object_id: i64 = object_row.get("id");
-        for block in &source.blocks {
-            sqlx::query(
-                "UPDATE telegram_blocks SET ref_count = ref_count + 1, state = 'committed'
-                 WHERE id = ?1",
-            )
-            .bind(block.id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM gc_queue WHERE block_id = ?1")
-                .bind(block.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "INSERT INTO object_blocks
-                 (object_id, ordinal, block_id, byte_offset, size)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
-            )
-            .bind(object_id)
-            .bind(block.ordinal)
-            .bind(block.id)
-            .bind(block.offset)
-            .bind(block.size)
-            .execute(&mut *tx)
-            .await?;
-        }
+        insert_object_blocks(&mut tx, object_id, &source.blocks).await?;
+        sqlx::query(
+            "UPDATE telegram_blocks SET ref_count = ref_count + 1, state = 'committed'
+                     WHERE id IN (SELECT block_id FROM object_blocks WHERE object_id = ?1)",
+        )
+        .bind(object_id)
+        .execute(&mut *tx)
+        .await?;
+        // A metadata-only copy onto itself may just have queued these IDs.
+        sqlx::query(
+            "DELETE FROM gc_queue WHERE block_id IN (
+                     SELECT block_id FROM object_blocks WHERE object_id = ?1)",
+        )
+        .bind(object_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
+        self.released(released);
         let object = ObjectRecord {
             id: object_id,
             generation,
@@ -226,6 +198,6 @@ impl Db {
             modified_at: timestamp,
             blocks: source.blocks.clone(),
         };
-        Ok((object, old_blocks))
+        Ok(object)
     }
 }

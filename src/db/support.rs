@@ -4,6 +4,7 @@ use crate::model::{
 };
 use crate::request_error::RequestError;
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::TryStreamExt;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
 use std::collections::{HashMap, HashSet};
@@ -58,16 +59,19 @@ pub(super) async fn load_object_blocks_tx(
     tx: &mut Transaction<'_, Sqlite>,
     object_id: i64,
 ) -> Result<Vec<BlockRef>> {
-    let rows = sqlx::query(
+    let mut rows = sqlx::query(
         "SELECT b.id, ob.ordinal, ob.byte_offset, ob.size, b.chat_id, b.message_id,
                 b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date
          FROM object_blocks ob JOIN telegram_blocks b ON b.id = ob.block_id
          WHERE ob.object_id = ?1 ORDER BY ob.ordinal",
     )
     .bind(object_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    rows.into_iter().map(block_from_row).collect()
+    .fetch(&mut **tx);
+    let mut blocks = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        blocks.push(block_from_row(row)?);
+    }
+    Ok(blocks)
 }
 
 pub(super) fn block_from_row(row: SqliteRow) -> Result<BlockRef> {
@@ -93,30 +97,61 @@ pub(super) fn parse_backend(value: String) -> Result<TelegramBackend> {
         .map_err(|error| anyhow!("invalid Telegram block backend: {error}"))
 }
 
-pub(super) async fn decrement_block(tx: &mut Transaction<'_, Sqlite>, block_id: i64) -> Result<()> {
-    sqlx::query(
-        "UPDATE telegram_blocks SET ref_count = CASE
-         WHEN ref_count > 0 THEN ref_count - 1 ELSE 0 END WHERE id = ?1",
-    )
-    .bind(block_id)
-    .execute(&mut **tx)
-    .await?;
-    let zero = sqlx::query(
-        "SELECT chat_id, message_id, message_date FROM telegram_blocks
-         WHERE id = ?1 AND ref_count = 0",
-    )
-    .bind(block_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if zero.is_some() {
-        sqlx::query(
-            "INSERT OR IGNORE INTO gc_queue(block_id, next_attempt, state)
-             VALUES(?1, ?2, 'pending')",
+// Bound SQL statement and bind sizes independently of object size.
+pub(super) const ID_BATCH: usize = 512;
+
+pub(super) fn id_query<'a>(sql: &'static str, ids: &[i64]) -> QueryBuilder<'a, Sqlite> {
+    let mut query = QueryBuilder::new(sql);
+    query.push(" (");
+    let mut values = query.separated(", ");
+    for &id in ids {
+        values.push_bind(id);
+    }
+    values.push_unseparated(")");
+    query
+}
+
+/// A release and its durable deletion intent always commit together.
+pub(super) async fn release_blocks(tx: &mut Transaction<'_, Sqlite>, ids: &[i64]) -> Result<()> {
+    for batch in ids.chunks(ID_BATCH) {
+        id_query(
+            "UPDATE telegram_blocks SET ref_count = MAX(0, ref_count - 1) WHERE id IN",
+            batch,
         )
-        .bind(block_id)
-        .bind(now())
+        .build()
         .execute(&mut **tx)
         .await?;
+        id_query(
+            "INSERT OR IGNORE INTO gc_queue(block_id, next_attempt)
+                  SELECT id, unixepoch() FROM telegram_blocks WHERE ref_count = 0 AND id IN",
+            batch,
+        )
+        .build()
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Insert the manifest in bounded batches. Offsets and ordinals already
+/// describe the final object, regardless of how the parts were uploaded.
+pub(super) async fn insert_object_blocks(
+    tx: &mut Transaction<'_, Sqlite>,
+    object_id: i64,
+    blocks: &[BlockRef],
+) -> Result<()> {
+    for batch in blocks.chunks(160) {
+        let mut sql = QueryBuilder::new(
+            "INSERT INTO object_blocks(object_id, ordinal, block_id, byte_offset, size) ",
+        );
+        sql.push_values(batch, |mut row, block| {
+            row.push_bind(object_id)
+                .push_bind(block.ordinal)
+                .push_bind(block.id)
+                .push_bind(block.offset)
+                .push_bind(block.size);
+        });
+        sql.build().execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -129,7 +164,7 @@ pub(super) async fn remove_existing_object(
     bucket: &str,
     key: &str,
     condition: &ObjectCondition,
-) -> Result<Option<(i64, Vec<BlockRef>)>> {
+) -> Result<Option<usize>> {
     let old = sqlx::query("SELECT id, etag FROM objects WHERE bucket = ?1 AND object_key = ?2")
         .bind(bucket)
         .bind(key)
@@ -143,15 +178,17 @@ pub(super) async fn remove_existing_object(
         return Ok(None);
     };
     let object_id: i64 = row.get("id");
-    let old_blocks = load_object_blocks_tx(tx, object_id).await?;
+    let block_ids =
+        sqlx::query_scalar::<_, i64>("SELECT block_id FROM object_blocks WHERE object_id = ?1")
+            .bind(object_id)
+            .fetch_all(&mut **tx)
+            .await?;
     sqlx::query("DELETE FROM objects WHERE id = ?1")
         .bind(object_id)
         .execute(&mut **tx)
         .await?;
-    for block in &old_blocks {
-        decrement_block(tx, block.id).await?;
-    }
-    Ok(Some((object_id, old_blocks)))
+    release_blocks(tx, &block_ids).await?;
+    Ok(Some(block_ids.len()))
 }
 
 // A writer must not resurrect a block after GC has claimed it.
@@ -159,19 +196,13 @@ pub(super) async fn ensure_blocks_not_queued(
     tx: &mut Transaction<'_, Sqlite>,
     block_ids: &[i64],
 ) -> Result<()> {
-    if block_ids.is_empty() {
-        return Ok(());
-    }
-    let mut query =
-        QueryBuilder::<Sqlite>::new("SELECT block_id FROM gc_queue WHERE block_id IN (");
-    let mut separated = query.separated(", ");
-    for block_id in block_ids {
-        separated.push_bind(block_id);
-    }
-    separated.push_unseparated(")");
-    if query.build().fetch_optional(&mut **tx).await?.is_some() {
-        return Err(anyhow::anyhow!(RequestError::SlowDown)
-            .context("upload block is pending garbage collection"));
+    // Stay below SQLite's variable limit even with small Telegram chunks.
+    for batch in block_ids.chunks(ID_BATCH) {
+        let mut query = id_query("SELECT block_id FROM gc_queue WHERE block_id IN", batch);
+        if query.build().fetch_optional(&mut **tx).await?.is_some() {
+            return Err(anyhow!(RequestError::SlowDown)
+                .context("upload block is pending garbage collection"));
+        }
     }
     Ok(())
 }
@@ -184,58 +215,58 @@ pub(super) async fn verify_parts_tx(
     upload_id: &str,
     parts: &[PartRecord],
 ) -> Result<()> {
-    let rows = sqlx::query(
-        "SELECT part_number, size, etag FROM multipart_parts
-         WHERE upload_id = ?1 ORDER BY part_number",
-    )
-    .bind(upload_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut persisted: HashMap<i32, (i64, String)> = rows
-        .into_iter()
-        .map(|row| (row.get("part_number"), (row.get("size"), row.get("etag"))))
-        .collect();
-
-    let block_rows = sqlx::query(
-        "SELECT part_number, ordinal, block_id, byte_offset, size
-         FROM multipart_part_blocks WHERE upload_id = ?1
-         ORDER BY part_number, ordinal",
-    )
-    .bind(upload_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut persisted_blocks: HashMap<i32, Vec<(i64, i64, i64)>> = HashMap::new();
-    for row in block_rows {
-        persisted_blocks
-            .entry(row.get("part_number"))
-            .or_default()
-            .push((row.get("block_id"), row.get("byte_offset"), row.get("size")));
+    let mut expected = HashMap::with_capacity(parts.len());
+    for part in parts {
+        if expected.insert(part.part_number, part).is_some() {
+            bail!(RequestError::InvalidPart);
+        }
+    }
+    let mut blocks = HashMap::with_capacity(parts.len());
+    {
+        let mut rows =
+            sqlx::query("SELECT part_number, size, etag FROM multipart_parts WHERE upload_id = ?1")
+                .bind(upload_id)
+                .fetch(&mut **tx);
+        while let Some(row) = rows.try_next().await? {
+            let number = row.get::<i32, _>("part_number");
+            let Some(part) = expected.remove(&number) else {
+                continue;
+            };
+            if row.get::<i64, _>("size") != part.size
+                || normalize_etag(row.get("etag")) != normalize_etag(&part.etag)
+            {
+                bail!(RequestError::InvalidPart);
+            }
+            blocks.insert(number, part.blocks.iter());
+        }
+    }
+    if !expected.is_empty() {
+        bail!(RequestError::InvalidPart);
     }
 
-    let mut seen = HashSet::with_capacity(parts.len());
-    for part in parts {
-        if !seen.insert(part.part_number) {
-            bail!(RequestError::InvalidPart);
-        }
-        let Some((size, etag)) = persisted.remove(&part.part_number) else {
+    // Compare in ordinal order without constructing a second block manifest.
+    let mut rows = sqlx::query(
+        "SELECT part_number, block_id, byte_offset, size FROM multipart_part_blocks
+         WHERE upload_id = ?1 ORDER BY part_number, ordinal",
+    )
+    .bind(upload_id)
+    .fetch(&mut **tx);
+    while let Some(row) = rows.try_next().await? {
+        let Some(part) = blocks.get_mut(&row.get::<i32, _>("part_number")) else {
+            continue;
+        };
+        let Some(block) = part.next() else {
             bail!(RequestError::InvalidPart);
         };
-        if size != part.size || normalize_etag(&etag) != normalize_etag(&part.etag) {
-            bail!(RequestError::InvalidPart);
-        }
-        let actual = persisted_blocks
-            .remove(&part.part_number)
-            .unwrap_or_default();
-        if actual.len() != part.blocks.len()
-            || actual
-                .iter()
-                .zip(&part.blocks)
-                .any(|((id, offset, size), block)| {
-                    *id != block.id || *offset != block.offset || *size != block.size
-                })
+        if row.get::<i64, _>("block_id") != block.id
+            || row.get::<i64, _>("byte_offset") != block.offset
+            || row.get::<i64, _>("size") != block.size
         {
             bail!(RequestError::InvalidPart);
         }
+    }
+    if blocks.values().any(|part| part.len() != 0) {
+        bail!(RequestError::InvalidPart);
     }
     Ok(())
 }

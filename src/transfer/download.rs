@@ -4,114 +4,92 @@ use crate::model::BlockRef;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use std::collections::HashSet;
+use std::io;
+use std::ops::Range;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(crate) fn range_stream(
-    telegram: SharedBlockStore,
-    download_slots: Arc<Semaphore>,
-    blocks: Vec<BlockRef>,
-    pin: Arc<HashSet<i64>>,
-    range: (i64, i64),
-    admission_permit: Option<AdmissionPermit>,
-    limits: Arc<TransferLimits>,
-) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
-    stream::unfold(
-        RangeState {
-            telegram,
-            download_slots,
-            blocks,
-            index: 0,
-            start: range.0,
-            end: range.1,
-            _pin: pin,
-            _admission_permit: admission_permit,
-            limits,
-            download_permit: None,
-            current: None,
-            terminated: false,
-        },
-        |mut state| async move {
-            if state.terminated {
-                return None;
-            }
-            loop {
-                if let Some(mut current) = state.current.take() {
-                    match current.next().await {
-                        Some(Ok(bytes)) if bytes.is_empty() => {
-                            state.current = Some(current);
-                            continue;
-                        }
-                        Some(Ok(bytes)) => {
-                            state.current = Some(current);
-                            if let Err(error) = state
-                                .limits
-                                .bandwidth
-                                .throttle(TransferDirection::Download, bytes.len(), false)
-                                .await
-                            {
-                                state.terminated = true;
-                                state.download_permit.take();
-                                return Some((Err(std::io::Error::other(error)), state));
-                            }
-                            return Some((Ok(bytes), state));
-                        }
-                        Some(Err(error)) => {
-                            state.terminated = true;
-                            state.download_permit.take();
-                            return Some((Err(std::io::Error::other(error)), state));
-                        }
-                        None => {
-                            state.download_permit.take();
-                        }
-                    }
-                }
-
-                let block = state.blocks.get(state.index).cloned()?;
-                state.index += 1;
-                let block_end = block.offset + block.size - 1;
-                if block_end < state.start || block.offset > state.end {
-                    continue;
-                }
-                let read_start = state.start.max(block.offset) - block.offset;
-                let read_end = state.end.min(block_end) - block.offset;
-                let permit = match state.download_slots.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(error) => {
-                        state.terminated = true;
-                        return Some((Err(std::io::Error::other(error)), state));
-                    }
-                };
-                match state
-                    .telegram
-                    .download_stream(&block, read_start, read_end)
-                    .await
-                {
-                    Ok(stream) => {
-                        state.download_permit = Some(permit);
-                        state.current = Some(stream);
-                    }
-                    Err(error) => {
-                        state.terminated = true;
-                        return Some((Err(std::io::Error::other(error)), state));
-                    }
-                }
-            }
-        },
-    )
+struct ActiveBlock {
+    ordinal: i64,
+    stream: DownloadStream,
+    _slot: OwnedSemaphorePermit,
 }
 
-struct RangeState {
+struct Download {
     telegram: SharedBlockStore,
-    download_slots: Arc<Semaphore>,
-    blocks: Vec<BlockRef>,
-    index: usize,
-    start: i64,
-    end: i64,
-    _pin: Arc<HashSet<i64>>,
-    _admission_permit: Option<AdmissionPermit>,
+    slots: Arc<Semaphore>,
+    range: Range<i64>,
     limits: Arc<TransferLimits>,
-    download_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    current: Option<DownloadStream>,
-    terminated: bool,
+    blocks: std::vec::IntoIter<BlockRef>,
+    current: Option<ActiveBlock>,
+    _pin: Arc<HashSet<i64>>,
+    _permit: AdmissionPermit,
+}
+
+/// Only intersecting blocks are passed in. Each backend stream owns one slot
+/// and releases it on EOF, failure, or cancellation by the HTTP client.
+pub(crate) fn range_stream(
+    telegram: SharedBlockStore,
+    slots: Arc<Semaphore>,
+    blocks: Vec<BlockRef>,
+    pin: Arc<HashSet<i64>>,
+    range: Range<i64>,
+    permit: AdmissionPermit,
+    limits: Arc<TransferLimits>,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    let state = Download {
+        telegram,
+        slots,
+        range,
+        limits,
+        blocks: blocks.into_iter(),
+        current: None,
+        _pin: pin,
+        _permit: permit,
+    };
+    stream::try_unfold(state, |mut state| async move {
+        loop {
+            if let Some(active) = &mut state.current {
+                match active.stream.next().await {
+                    Some(Ok(bytes)) if bytes.is_empty() => continue,
+                    Some(Ok(bytes)) => {
+                        state
+                            .limits
+                            .bandwidth
+                            .throttle(TransferDirection::Download, bytes.len(), false)
+                            .await
+                            .map_err(io::Error::other)?;
+                        return Ok(Some((bytes, state)));
+                    }
+                    Some(Err(error)) => return Err(block_error(active.ordinal, error)),
+                    None => state.current = None,
+                }
+            }
+            let Some(block) = state.blocks.next() else {
+                return Ok(None);
+            };
+            let start = state.range.start.max(block.offset) - block.offset;
+            let end = state.range.end.min(block.offset + block.size) - block.offset - 1;
+            let slot = state
+                .slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(io::Error::other)?;
+            let stream = state
+                .telegram
+                .download_stream(&block, start, end)
+                .await
+                .map_err(|error| block_error(block.ordinal, error))?;
+            state.current = Some(ActiveBlock {
+                ordinal: block.ordinal,
+                stream,
+                _slot: slot,
+            });
+        }
+    })
+}
+
+fn block_error(ordinal: i64, error: anyhow::Error) -> io::Error {
+    io::Error::other(error.context(format!("download block {ordinal}")))
 }

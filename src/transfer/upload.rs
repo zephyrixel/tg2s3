@@ -1,61 +1,26 @@
-#[path = "upload/known.rs"]
-mod known;
-#[path = "upload/spool.rs"]
+mod body;
 mod spool;
-#[path = "upload/task.rs"]
 mod task;
 #[cfg(test)]
-#[path = "upload/tests.rs"]
 mod tests;
 
-use crate::block_store::{SharedBlockStore, StoredDocument};
+use crate::block_store::SharedBlockStore;
 use crate::config::Config;
 use crate::db::Db;
 use crate::engine::WriteStream;
 use crate::limits::TransferLimits;
-use crate::model::{BlockRef, PartRecord, TelegramBackend};
+use crate::model::{BlockRef, PartRecord};
 use anyhow::{Result, anyhow};
-use md5::Digest;
-use std::path::Path;
+use body::UploadBody;
+use spool::Spool;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
-use super::cleanup::{UploadCleanup, UploadCleanupGuard, references_for_uploaded};
+use super::cleanup::StagedBlocks;
 
-#[derive(Clone, Debug)]
-pub(super) struct UploadedBlock {
-    pub(super) id: i64,
-    pub(super) ordinal: i64,
-    pub(super) offset: i64,
-    pub(super) data_size: i64,
-    pub(super) message_id: i64,
-    pub(super) backend: TelegramBackend,
-    pub(super) document_id: Option<i64>,
-    pub(super) file_id: String,
-    pub(super) file_unique_id: String,
-    pub(super) message_date: i64,
-}
-
-impl UploadedBlock {
-    pub(super) fn to_block_ref(&self, chat_id: i64) -> BlockRef {
-        BlockRef {
-            id: self.id,
-            ordinal: self.ordinal,
-            offset: self.offset,
-            size: self.data_size,
-            chat_id,
-            message_id: self.message_id,
-            backend: self.backend,
-            document_id: self.document_id,
-            file_id: self.file_id.clone(),
-            file_unique_id: self.file_unique_id.clone(),
-            message_date: self.message_date,
-        }
-    }
-}
-
-pub(super) type UploadTask = JoinHandle<Result<UploadedBlock>>;
+pub(crate) use spool::cleanup_stale_spools;
 
 #[derive(Clone)]
 pub(crate) struct UploadContext {
@@ -64,12 +29,17 @@ pub(crate) struct UploadContext {
     config: Arc<Config>,
     limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
-    cleanup: UploadCleanup,
+    staged: Arc<StagedBlocks>,
 }
 
 impl UploadContext {
+    pub(crate) fn adopted(&self) {
+        self.staged.adopted();
+    }
+
     pub(crate) fn new(
         db: &Db,
+        upload_id: &str,
         telegram: &SharedBlockStore,
         config: Arc<Config>,
         limits: Arc<TransferLimits>,
@@ -81,7 +51,7 @@ impl UploadContext {
             config,
             limits,
             upload_slots,
-            cleanup: UploadCleanup::new(db, telegram),
+            staged: Arc::new(StagedBlocks::new(db, upload_id)),
         }
     }
 }
@@ -95,98 +65,71 @@ pub(super) struct BlockSpec {
     pub(super) size: u64,
 }
 
-pub(crate) async fn cleanup_stale_spools(data_dir: &Path) -> Result<(usize, u64)> {
-    spool::cleanup_stale_spools(data_dir).await
-}
-
 pub(crate) async fn upload(
-    mut context: UploadContext,
+    context: &UploadContext,
     upload_id: &str,
     part_number: i32,
     body: WriteStream,
     expected_length: Option<i64>,
-) -> Result<(PartRecord, i64)> {
-    let mut cleanup = UploadCleanupGuard::new(&context.db, &context.telegram);
-    context.cleanup = cleanup.registry();
-    let result = match expected_length {
-        Some(expected_length) => {
-            known::upload_known_length(&context, upload_id, part_number, body, expected_length)
-                .await
-        }
-        None => spool::upload_unknown_length(&context, upload_id, part_number, body).await,
-    };
-    let (mut uploaded, total, digest) = match result {
-        Ok(result) => result,
-        Err(error) => {
-            cleanup.cleanup().await;
-            return Err(error);
-        }
+) -> Result<PartRecord> {
+    let config = &context.config;
+    let mut input = UploadBody::new(body, expected_length, &context.limits);
+    let mut tasks = JoinSet::<Result<BlockRef>>::new();
+    let mut blocks = Vec::new();
+    let mut ordinal = 0;
+    // A small quota can still stream arbitrarily many blocks. Reap a
+    // completed upload before starting another file that would exceed it.
+    let concurrency = match expected_length {
+        Some(_) => config.upload_concurrency,
+        None => (config.max_spool_bytes / config.chunk_size as u64)
+            .clamp(1, config.upload_concurrency as u64) as usize,
     };
 
-    uploaded.sort_by_key(|block| block.ordinal);
-    let refs = references_for_uploaded(context.config.chat_id, &uploaded);
-    let etag = format!("{:x}", digest.finalize());
-    cleanup.disarm();
-    Ok((
-        PartRecord {
-            upload_id: upload_id.to_string(),
+    while input.has_data().await? {
+        if tasks.len() == concurrency {
+            blocks.push(tasks.join_next().await.expect("nonempty upload set")??);
+        }
+        let offset = input.position;
+        let size = block_size(
+            config.chunk_size,
+            offset,
+            expected_length.unwrap_or(config.max_object_size),
+        )?;
+        let end = offset + size as i64;
+        let mut spec = BlockSpec {
+            upload_id: upload_id.to_owned(),
             part_number,
-            size: total,
-            etag,
-            blocks: refs,
-        },
-        total,
-    ))
-}
-
-fn uploaded_block(
-    ordinal: i64,
-    offset: i64,
-    data_size: i64,
-    document: StoredDocument,
-) -> UploadedBlock {
-    UploadedBlock {
-        id: 0,
-        ordinal,
-        offset,
-        data_size,
-        message_id: document.message_id,
-        backend: document.backend,
-        document_id: document.document_id,
-        file_id: document.file_id,
-        file_unique_id: document.file_unique_id,
-        message_date: document.message_date,
-    }
-}
-
-async fn reap_one(tasks: &mut task::UploadTasks, uploaded: &mut Vec<UploadedBlock>) -> Result<()> {
-    let result = tasks
-        .next()
-        .await
-        .ok_or_else(|| anyhow!("upload task disappeared"))?;
-    uploaded.push(join_task(result)?);
-    Ok(())
-}
-
-async fn drain_tasks(
-    tasks: &mut task::UploadTasks,
-    uploaded: &mut Vec<UploadedBlock>,
-    failure: &mut Option<anyhow::Error>,
-) {
-    while let Some(result) = tasks.next().await {
-        match join_task(result) {
-            Ok(block) => uploaded.push(block),
-            Err(error) => {
-                failure.get_or_insert(error);
+            ordinal,
+            offset,
+            size,
+        };
+        if expected_length.is_some() {
+            let (mut writer, reader) = tokio::io::duplex(super::STREAM_BUFFER_SIZE);
+            tasks.spawn(task::upload_one(context.clone(), spec, Box::pin(reader)));
+            while let Some(bytes) = input.next_until(end).await? {
+                writer.write_all(&bytes).await?;
             }
+        } else {
+            let mut spool = Spool::new(&config.data_dir, context.limits.spool.clone()).await?;
+            while let Some(bytes) = input.next_until(end).await? {
+                spool.write(&bytes).await?;
+            }
+            spec.size = spool.rewind().await?;
+            tasks.spawn(task::upload_one(context.clone(), spec, Box::pin(spool)));
         }
+        ordinal += 1;
     }
-}
-
-fn join_task(
-    result: std::result::Result<Result<UploadedBlock>, tokio::task::JoinError>,
-) -> Result<UploadedBlock> {
-    result.map_err(|error| anyhow!("Telegram upload task failed: {error}"))?
+    while let Some(result) = tasks.join_next().await {
+        blocks.push(result??);
+    }
+    blocks.sort_unstable_by_key(|block| block.ordinal);
+    Ok(PartRecord {
+        upload_id: upload_id.to_owned(),
+        part_number,
+        size: input.position,
+        etag: input.etag(),
+        blocks,
+    })
 }
 
 fn block_size(chunk_size: usize, offset: i64, total: i64) -> Result<u64> {
@@ -199,5 +142,5 @@ fn block_size(chunk_size: usize, offset: i64, total: i64) -> Result<u64> {
     if remaining <= 0 {
         anyhow::bail!("object storage layout is invalid");
     }
-    Ok(remaining.min(chunk_size as i64) as u64)
+    Ok((remaining as u64).min(chunk_size as u64))
 }

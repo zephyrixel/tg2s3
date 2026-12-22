@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::time::Duration;
 use tg2s3::auth::SigV4;
 use tg2s3::bootstrap;
 use tg2s3::config::{Config, ConfigArgs};
@@ -43,27 +42,38 @@ async fn main() -> Result<()> {
     let requires_auth = matches!(cli.command, Command::Serve);
     let config = cli.config.into_config(requires_telegram, requires_auth)?;
     match cli.command {
-        Command::Init => init(config).await,
         Command::Serve => serve(config).await,
-        Command::Doctor => doctor(config).await,
-        Command::Inspect => inspect(config).await,
+        Command::Init | Command::Doctor | Command::Inspect => {
+            let path = config.db_path.clone();
+            let engine = bootstrap::prepare(config, requires_telegram).await?;
+            let inspection = engine.inspect().await?;
+            let stats = inspection.catalog;
+            if matches!(cli.command, Command::Init) {
+                println!("initialized database: {}", path.display());
+            } else if matches!(cli.command, Command::Inspect) {
+                println!("database ready");
+            }
+            // prepare returns only after the catalog passes integrity_check.
+            println!("SQLite integrity: ok");
+            println!("buckets: {}", stats.buckets);
+            println!(
+                "Telegram upload attempts with unknown outcome: {}",
+                stats.unknown_upload_attempts
+            );
+            println!("pending GC blocks: {}", stats.gc_pending);
+            println!("orphaned GC blocks: {}", stats.gc_orphans);
+            if let Some(due) = stats.gc_next_attempt {
+                println!("earliest pending GC attempt (Unix seconds): {due}");
+            }
+            println!("upload spool bytes: {}", inspection.spool_bytes);
+            Ok(())
+        }
         Command::Gc { limit } => gc(config, limit).await,
     }
 }
 
-async fn init(config: Config) -> Result<()> {
-    let engine = bootstrap::prepare(config.clone(), true).await?;
-    let inspection = engine.inspect().await?;
-    println!("initialized database: {}", config.db_path.display());
-    println!("buckets: {}", inspection.buckets);
-    println!("SQLite integrity: {}", inspection.integrity);
-    Ok(())
-}
-
 async fn serve(config: Config) -> Result<()> {
     let listen = config.listen;
-    let gc_interval = config.gc_interval;
-    let gc_limit = config.gc_limit;
     let engine = bootstrap::prepare(config.clone(), true).await?;
     let auth = SigV4 {
         access_key: config.access_key,
@@ -77,51 +87,12 @@ async fn serve(config: Config) -> Result<()> {
         public_host: config.public_host,
         cors: config.cors,
     });
-    let gc_engine = engine.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(gc_interval));
-        loop {
-            interval.tick().await;
-            match gc_engine.run_gc(gc_limit).await {
-                Ok(processed) if processed > 0 => {
-                    tracing::info!(
-                        processed,
-                        "background Telegram garbage collection completed"
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::error!(%error, "background Telegram garbage collection failed");
-                }
-            }
-        }
-    });
+    tokio::spawn(engine.run_background_gc());
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "S3 endpoint listening");
     axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
-    Ok(())
-}
-
-async fn doctor(config: Config) -> Result<()> {
-    let engine = bootstrap::prepare(config, true).await?;
-    let inspection = engine.inspect().await?;
-    println!("SQLite integrity: {}", inspection.integrity);
-    println!("buckets: {}", inspection.buckets);
-    Ok(())
-}
-
-async fn inspect(config: Config) -> Result<()> {
-    let engine = bootstrap::prepare(config, false).await?;
-    let inspection = engine.inspect().await?;
-    println!("database ready");
-    println!(
-        "Telegram upload attempts with unknown outcome: {}",
-        inspection.unknown_upload_attempts
-    );
-    println!("SQLite integrity: {}", inspection.integrity);
-    println!("buckets: {}", inspection.buckets);
     Ok(())
 }
 

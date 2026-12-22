@@ -1,172 +1,47 @@
-use super::upload::UploadedBlock;
-use crate::block_store::SharedBlockStore;
 use crate::db::Db;
-use crate::model::BlockRef;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-pub(crate) fn references_for_uploaded(chat_id: i64, uploaded: &[UploadedBlock]) -> Vec<BlockRef> {
-    uploaded
-        .iter()
-        .map(|block| block.to_block_ref(chat_id))
-        .collect()
-}
-
-// Task clones register staged blocks here; the owning guard drains them on cancellation.
-#[derive(Clone)]
-pub(crate) struct UploadCleanup {
-    state: Arc<Mutex<CleanupState>>,
+/// Each in-flight block owns a share of this guard. When the last task exits,
+/// any acknowledged IDs not adopted by replace_part go to the durable queue.
+pub(super) struct StagedBlocks {
     db: Db,
-    telegram: SharedBlockStore,
+    upload_id: String,
+    ids: Mutex<Vec<i64>>,
 }
 
-struct CleanupState {
-    closed: bool,
-    references: Vec<BlockRef>,
-}
-
-impl UploadCleanup {
-    pub(crate) fn new(db: &Db, telegram: &SharedBlockStore) -> Self {
+impl StagedBlocks {
+    pub(super) fn new(db: &Db, upload_id: &str) -> Self {
         Self {
-            state: Arc::new(Mutex::new(CleanupState {
-                closed: false,
-                references: Vec::new(),
-            })),
             db: db.clone(),
-            telegram: telegram.clone(),
+            upload_id: upload_id.to_owned(),
+            ids: Mutex::default(),
         }
     }
 
-    pub(crate) fn register(&self, reference: BlockRef) {
-        let cleanup_now = {
-            let mut state = self.state.lock().expect("upload cleanup state poisoned");
-            if state.closed {
-                true
-            } else {
-                state.references.push(reference.clone());
-                false
-            }
-        };
-        if cleanup_now {
-            self.spawn_cleanup(vec![reference]);
-        }
+    pub(super) fn register(&self, id: i64) {
+        self.ids.lock().expect("staged blocks poisoned").push(id);
     }
 
-    fn close_and_take(&self) -> Vec<BlockRef> {
-        let mut state = self.state.lock().expect("upload cleanup state poisoned");
-        state.closed = true;
-        std::mem::take(&mut state.references)
+    pub(crate) fn adopted(&self) {
+        self.ids.lock().expect("staged blocks poisoned").clear();
     }
+}
 
-    fn close(&self) {
-        self.state
-            .lock()
-            .expect("upload cleanup state poisoned")
-            .closed = true;
-    }
-
-    fn snapshot(&self) -> Vec<BlockRef> {
-        self.state
-            .lock()
-            .expect("upload cleanup state poisoned")
-            .references
-            .clone()
-    }
-
-    fn clear(&self) {
-        self.state
-            .lock()
-            .expect("upload cleanup state poisoned")
-            .references
-            .clear();
-    }
-
-    fn spawn_cleanup(&self, references: Vec<BlockRef>) {
-        if references.is_empty() {
+impl Drop for StagedBlocks {
+    fn drop(&mut self) {
+        let ids = std::mem::take(self.ids.get_mut().expect("staged blocks poisoned"));
+        if ids.is_empty() {
             return;
         }
         let db = self.db.clone();
-        let telegram = self.telegram.clone();
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(
-                count = references.len(),
-                "cannot schedule cleanup for Telegram upload without a Tokio runtime"
-            );
-            return;
-        };
-        handle.spawn(async move {
-            cleanup_block_refs(&db, &telegram, references).await;
-        });
-    }
-}
-
-pub(crate) struct UploadCleanupGuard {
-    cleanup: UploadCleanup,
-    armed: bool,
-}
-
-impl UploadCleanupGuard {
-    pub(crate) fn new(db: &Db, telegram: &SharedBlockStore) -> Self {
-        Self {
-            cleanup: UploadCleanup::new(db, telegram),
-            armed: true,
+        let upload_id = std::mem::take(&mut self.upload_id);
+        // No Telegram work runs here. Crash recovery covers runtime shutdown.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = db.release_staged(&upload_id, &ids).await {
+                    tracing::error!(upload_id, %error, "could not queue released upload blocks");
+                }
+            });
         }
-    }
-
-    pub(crate) fn registry(&self) -> UploadCleanup {
-        self.cleanup.clone()
-    }
-
-    pub(crate) async fn cleanup(&mut self) {
-        self.cleanup.close();
-        let references = self.cleanup.snapshot();
-        cleanup_block_refs(&self.cleanup.db, &self.cleanup.telegram, references).await;
-        self.cleanup.clear();
-        self.armed = false;
-    }
-
-    pub(crate) fn disarm(mut self) {
-        self.armed = false;
-        self.cleanup.close_and_take();
-    }
-}
-
-impl Drop for UploadCleanupGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.armed = false;
-        let references = self.cleanup.close_and_take();
-        self.cleanup.spawn_cleanup(references);
-    }
-}
-
-pub(crate) async fn cleanup_block_refs(
-    db: &Db,
-    telegram: &SharedBlockStore,
-    references: Vec<BlockRef>,
-) {
-    for reference in references {
-        cleanup_untracked_block(db, telegram, reference).await;
-    }
-}
-
-async fn cleanup_untracked_block(db: &Db, telegram: &SharedBlockStore, reference: BlockRef) {
-    // Only the recorded, still-unattached block can be released here.
-    // Uploads with no recorded locator are handled by the send-intent journal.
-    match db.queue_released_block(reference.id).await {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
-            tracing::warn!(block_id = reference.id, error = %error, "failed to queue Telegram orphan; not deleting");
-            return;
-        }
-    }
-    if let Err(error) = telegram.delete_message(&reference).await {
-        tracing::warn!(block_id = reference.id, error = %error, "Telegram orphan remains queued for GC");
-        return;
-    }
-    if let Err(error) = db.gc_success(reference.id).await {
-        tracing::warn!(block_id = reference.id, error = %error, "failed to remove deleted Telegram orphan record");
     }
 }

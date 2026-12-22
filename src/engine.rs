@@ -1,6 +1,6 @@
 use crate::block_store::SharedBlockStore;
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{CatalogStats, Db};
 use crate::limits::TransferLimits;
 use crate::request_error::RequestError;
 use anyhow::Result;
@@ -26,9 +26,8 @@ pub const MAX_MULTIPART_PARTS: usize = 10_000;
 pub type WriteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + 'static>>;
 
 pub struct StorageInspection {
-    pub buckets: usize,
-    pub integrity: String,
-    pub unknown_upload_attempts: i64,
+    pub catalog: CatalogStats,
+    pub spool_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -65,9 +64,8 @@ impl Engine {
 
     pub async fn inspect(&self) -> Result<StorageInspection> {
         Ok(StorageInspection {
-            buckets: self.db.list_buckets().await?.len(),
-            integrity: self.db.integrity_check().await?,
-            unknown_upload_attempts: self.db.unknown_upload_attempts().await?,
+            catalog: self.db.stats().await?,
+            spool_bytes: self.limits.spool.reserved(),
         })
     }
 

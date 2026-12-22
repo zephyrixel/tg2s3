@@ -1,6 +1,6 @@
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow};
-use axum::http::{HeaderMap, Uri, header};
+use anyhow::{Result, anyhow, bail};
+use axum::http::{HeaderMap, Method, Uri, header};
 
 pub(super) struct Target {
     pub(super) bucket: Option<String>,
@@ -13,7 +13,7 @@ impl Target {
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        let path = uri.path().trim_start_matches('/');
+        let path = uri.path().strip_prefix('/').unwrap_or(uri.path());
         if let Some(public_host) = public_host {
             let public_host = public_host.trim_end_matches('/');
             if host != public_host {
@@ -40,7 +40,7 @@ impl Target {
             });
         }
         let (bucket, key) = match path.split_once('/') {
-            Some((bucket, key)) => (bucket, Some(key)),
+            Some((bucket, key)) => (bucket, (!key.is_empty()).then_some(key)),
             None => (path, None),
         };
         Ok(Self {
@@ -48,6 +48,75 @@ impl Target {
             key: key.map(decode_path).transpose()?,
         })
     }
+}
+
+/// Subresources never fall through to plain object or bucket writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Resource<'a> {
+    Base,
+    Cors,
+    Location,
+    Delete,
+    Uploads,
+    Upload(&'a str),
+}
+
+impl<'a> Resource<'a> {
+    pub(super) fn parse(method: &Method, query: &'a [(String, String)]) -> Result<Self> {
+        let mut resource = Self::Base;
+        let mut part = false;
+        for (name, value) in query {
+            let selector = match name.as_str() {
+                "cors" => Self::Cors,
+                "location" => Self::Location,
+                "delete" => Self::Delete,
+                "uploads" => Self::Uploads,
+                "uploadId" if !value.is_empty() => Self::Upload(value),
+                "uploadId" => bail!(RequestError::InvalidArgument),
+                "partNumber" if *method == Method::PUT && !part => {
+                    part = true;
+                    continue;
+                }
+                "x-id" => continue,
+                name if name
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-amz-")) =>
+                {
+                    continue;
+                }
+                name if *method == Method::GET && is_read_parameter(name) => continue,
+                _ => bail!(RequestError::NotImplemented),
+            };
+            if resource != Self::Base {
+                bail!(RequestError::InvalidRequest);
+            }
+            resource = selector;
+        }
+        if part && !matches!(resource, Self::Upload(_)) {
+            bail!(RequestError::InvalidRequest);
+        }
+        Ok(resource)
+    }
+}
+
+fn is_read_parameter(name: &str) -> bool {
+    matches!(
+        name,
+        "list-type"
+            | "prefix"
+            | "delimiter"
+            | "encoding-type"
+            | "marker"
+            | "max-keys"
+            | "start-after"
+            | "continuation-token"
+            | "fetch-owner"
+            | "key-marker"
+            | "upload-id-marker"
+            | "max-uploads"
+            | "part-number-marker"
+            | "max-parts"
+    ) || name.starts_with("response-")
 }
 
 pub(super) fn decode_path(path: &str) -> Result<String> {

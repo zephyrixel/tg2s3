@@ -59,29 +59,8 @@ impl Engine {
         self.require_upload(bucket, key, upload_id).await?;
         check_size(expected_length, self.config.max_object_size)?;
         let _permit = self.limits.admission.acquire().await?;
-        let (part, size) = self
-            .upload_stream(upload_id, part_number, body, expected_length)
-            .await?;
-        let released_blocks = match self
-            .db
-            .replace_part(upload_id, part_number, size, &part.etag, &part.blocks)
+        self.store_part(upload_id, part_number, body, expected_length)
             .await
-        {
-            Ok(released_blocks) => released_blocks,
-            Err(error) => {
-                crate::transfer::cleanup_block_refs(&self.db, &self.telegram, part.blocks.clone())
-                    .await;
-                return Err(error);
-            }
-        };
-        self.reclaim_blocks(released_blocks);
-        Ok(PartRecord {
-            upload_id: upload_id.to_string(),
-            part_number,
-            size,
-            etag: part.etag,
-            blocks: part.blocks,
-        })
     }
 
     pub async fn complete_multipart(
@@ -177,19 +156,18 @@ impl Engine {
             ordered.push(part);
         }
         let etag = format!("{:x}-{}", composite.finalize(), requested.len());
-        let (object, released_blocks) = self
+        let object = self
             .db
             .publish_upload(
                 upload_id,
                 total_size,
                 &etag,
-                &ordered,
+                ordered,
                 condition,
                 Some(fingerprint),
             )
             .await?
             .ok_or_else(|| anyhow!(RequestError::NoSuchUpload))?;
-        self.reclaim_blocks(released_blocks);
         Ok(MultipartCompletion {
             bucket: object.bucket,
             key: object.key,
@@ -328,12 +306,7 @@ impl Engine {
 
     pub async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> Result<bool> {
         self.require_upload(bucket, key, upload_id).await?;
-        let released_blocks = self.db.abort_upload_with_blocks(upload_id).await?;
-        let Some(released_blocks) = released_blocks else {
-            return Ok(false);
-        };
-        self.reclaim_blocks(released_blocks);
-        Ok(true)
+        self.db.abort_upload(upload_id).await
     }
 }
 

@@ -208,8 +208,8 @@ impl ConfigArgs {
             .db_path
             .clone()
             .unwrap_or_else(|| self.data_dir.join("tg2s3.sqlite3"));
-        if chunk_size == 0 || chunk_size > 2_000_000_000 {
-            bail!("chunk size must be between 1 and 2,000,000,000 bytes");
+        if chunk_size == 0 {
+            bail!("TG2S3_CHUNK_SIZE must be greater than zero");
         }
         let region = self.region.trim().to_string();
         if region.is_empty() {
@@ -516,6 +516,14 @@ mod tests {
         grammers.chunk_size = None;
         let grammers_config = grammers.into_config(false, false)?;
         assert_eq!(grammers_config.chunk_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
+        let mut large = args.clone();
+        large.chunk_size = Some(3 * 1024 * 1024 * 1024);
+        assert!(large.clone().into_config(false, false).is_err());
+        large.telegram_backend = "grammers".into();
+        assert_eq!(
+            large.into_config(false, false)?.chunk_size,
+            3 * 1024 * 1024 * 1024
+        );
         let mut invalid_region = args.clone();
         invalid_region.region = " ".to_string();
         assert!(invalid_region.into_config(false, false).is_err());

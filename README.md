@@ -10,18 +10,24 @@ can be selected for streaming Telegram downloads and larger document chunks.
 The transport is recorded for every stored block, so existing Bot API objects
 remain readable when new objects use grammers.
 
-Uploads with a known `Content-Length` now stream directly from the S3 request
-into Telegram through a fixed 1 MiB bounded pipe. Downloads stream Telegram
-response chunks directly into the S3 response, including Range requests; the
-service does not assemble a complete logical block or Range in memory. A
-request without `Content-Length` is written to
-`TG2S3_DATA_DIR/upload-spool` first because the Telegram upload APIs require an
-exact block size, then read back in bounded streams. The shared spool quota is
-`TG2S3_MAX_SPOOL_BYTES` (8 GiB by default; set `0` to disable nonempty disk
-spooling). Reaching it returns `503 SlowDown` rather than publishing a partial
-object; known-length streaming does not use this quota. Files retained after
-restart count toward the same quota. The quota is not a free-space guarantee. `TG2S3_CHUNK_SIZE` is the
-logical Telegram document size, not a memory allocation.
+Uploads with a known `Content-Length` stream into Telegram through bounded
+1 MiB pipes. Without a length, tg2s3 buffers one document at a time in an
+anonymous file under `TG2S3_DATA_DIR/upload-spool` to determine its exact size.
+Up to `TG2S3_UPLOAD_CONCURRENCY` documents per request can be in flight. The
+file and its quota reservation are released when its reader closes, including
+on cancellation. Startup removes old `.part` files left by previous releases.
+
+`TG2S3_MAX_SPOOL_BYTES` limits **concurrent disk use** across uploads (8 GiB
+by default). A file may be much larger than this quota. Allow room for at
+least one chunk per concurrent upload. An exhausted quota returns
+`503 SlowDown` without publishing a partial object. Setting the quota to
+`0` disables nonempty uploads that lack a length. Known-length uploads use
+no spool space. The quota does not guarantee free space on the volume.
+
+HEAD reads only object metadata. Range GET seeks to the first matching block
+and pins just the blocks needed for the response. GET waits for the first
+data frame before sending success headers. Later stream failures are logged
+with the request ID, block number and number of bytes produced.
 
 This is a single-process local service. All commands take an exclusive
 database ownership lock (`<database>.tg2s3.lock`); stop the server before
@@ -197,8 +203,14 @@ Cloudreve for SigV4 signing; do not mount tg2s3 under a URL path prefix.
 
 ### Transfer limits
 
-`TG2S3_MAX_OBJECT_SIZE` rejects oversized single-part requests and multipart
-objects with `413 EntityTooLarge`. `TG2S3_MAX_ACTIVE_TRANSFERS` is the global
+`TG2S3_MAX_OBJECT_SIZE` sets the maximum size of a complete object (50 GiB by
+default, configurable up to 5 TiB). Larger single PUTs and multipart objects
+return `413 EntityTooLarge`. Each object is split automatically into documents
+of up to `TG2S3_CHUNK_SIZE` bytes. Local Bot API and grammers configurations
+accept chunk sizes above 2 GB. Choose a size your backend accepts for a single
+document. Public Bot API mode requires chunks of at most 20 MiB for downloads.
+
+`TG2S3_MAX_ACTIVE_TRANSFERS` is the global
 in-flight transfer limit, shared by all clients. `TG2S3_LIMIT_WAIT_SECS`
 bounds admission waiting. When the global limit is reached, the service
 returns `503 SlowDown` with `Retry-After: 5`.
@@ -209,9 +221,8 @@ throttling can return `SlowDown` if the next bounded wait exceeds
 `TG2S3_LIMIT_WAIT_SECS`; download throttling applies backpressure while the
 response stream is being produced.
 
-The fixed tg2s3 transfer pipe is 1 MiB per active upload. It is independent of
-`C`; increasing `C` changes the number and size of Telegram documents but does
-not create a matching in-memory buffer. When the public endpoint is behind
+Increasing the chunk size changes the number and size of documents while
+the streaming pipe remains 1 MiB per in-flight document. When the public endpoint is behind
 Cloudflare, its request-body limit still applies before tg2s3 receives the
 request, so Cloudreve multipart parts must remain below that limit or use a
 direct/DNS-only S3 endpoint.
@@ -222,11 +233,14 @@ The implemented surface includes bucket/object CRUD, ListObjects and
 ListObjectsV2, metadata, conditional requests, Range GET, CopyObject,
 DeleteObjects, multipart upload, SigV4, presigned URLs, CORS, and path-style
 routing. `healthz` is a liveness endpoint and `readyz` verifies SQLite
-readiness.
+readiness. Both `/bucket` and `/bucket/` address the bucket. Additional
+slashes in object keys are preserved.
 
 Versioning, ACL, tags, lifecycle, Object Lock, notifications, replication,
 website hosting, and Select remain intentionally unimplemented and return
-standard S3 `NotImplemented` responses.
+standard S3 `NotImplemented` responses. Unsupported subresources and versioned
+deletes are rejected before any mutation, including an entire DeleteObjects
+batch if any entry has a `VersionId`.
 
 ## Telegram requirements
 
@@ -269,16 +283,27 @@ older tg2s3 versions are adopted by the baseline migration without deleting
 objects or Telegram references. The grammers authorization session is a
 separate SQLite file and is not part of SQLx migrations.
 
+The range-read migration replaces duplicate listing and ordinal indexes with
+an offset index and adds indexes for upload recovery. SQLite can reuse freed
+pages without shrinking the database file on disk.
+
 ## Telegram cleanup caveat
 
-S3 metadata is removed immediately on delete or overwrite. Released Telegram
-messages are deleted immediately on a best-effort basis, with the background
-`gc` queue retrying transient failures. Bot API message deletion is limited by
-Telegram's message age rules; old messages are marked orphaned instead of
-blocking S3 operations. Grammers messages are not subject to that Bot API
-48-hour restriction.
+Deleting or overwriting an object commits the metadata change and queues
+unreferenced blocks in one SQLite transaction. A single worker wakes on
+release, skips blocks held by downloads and retries failed deletions on a
+timer. Bot API messages that are past the 48-hour deletion window are marked
+as orphans. The worker leaves the separate local Bot API data volume alone.
+
+With the server stopped, `tg2s3 inspect` reports SQLite integrity, bucket
+count, uncertain sends, pending and orphaned blocks, the earliest scheduled
+GC attempt (if any) and retained upload spool bytes.
 
 ### Unknown writes and recovery
+
+Opening the catalog recovers interrupted ordinary PUTs, including their
+confirmed blocks. Resumable multipart uploads retain their seven-day lifetime.
+Unknown Telegram sends remain available for investigation.
 
 An identical multipart completion can repeat its original result for the
 same path, upload ID, ordered parts and conditions. The receipt records that

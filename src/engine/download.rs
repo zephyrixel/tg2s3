@@ -1,60 +1,48 @@
 use super::Engine;
 use crate::db::ObjectRead;
 use crate::limits::AdmissionPermit;
-use crate::model::ObjectRecord;
-use crate::request_error::RequestError;
-use anyhow::{Result, anyhow};
+use crate::model::ObjectHead;
+use anyhow::Result;
 use bytes::Bytes;
 use futures_util::Stream;
+use std::ops::Range;
 
 pub(crate) struct OpenRead {
-    snapshot: ObjectRead,
-    permit: Option<AdmissionPermit>,
-}
-
-impl OpenRead {
-    pub(crate) fn object(&self) -> &ObjectRecord {
-        &self.snapshot.object
-    }
+    pub snapshot: ObjectRead,
+    permit: AdmissionPermit,
 }
 
 impl Engine {
+    pub(crate) async fn head_object(&self, bucket: &str, key: &str) -> Result<ObjectHead> {
+        self.require_bucket(bucket).await?;
+        self.db.object_head(bucket, key).await
+    }
+
     pub(crate) async fn open_read(
         &self,
         bucket: &str,
         key: &str,
-        downloads_body: bool,
+        select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<OpenRead> {
         self.require_bucket(bucket).await?;
-        let permit = if downloads_body {
-            Some(self.limits.admission.acquire().await?)
-        } else {
-            None
-        };
-        let read = self
-            .db
-            .pin_object(bucket, key)
-            .await?
-            .ok_or_else(|| anyhow!(RequestError::NoSuchKey))?;
-        super::object::validate_object_layout(&read.object)?;
-        Ok(OpenRead {
-            snapshot: read,
-            permit,
-        })
+        let permit = self.limits.admission.acquire().await?;
+        let snapshot = self.db.pin_object(bucket, key, select).await?;
+        Ok(OpenRead { snapshot, permit })
     }
 
     pub(crate) fn range_stream(
         &self,
         read: OpenRead,
-        start: i64,
-        end: i64,
     ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+        let ObjectRead {
+            blocks, pin, range, ..
+        } = read.snapshot;
         crate::transfer::range_stream(
             self.telegram.clone(),
             self.download_slots.clone(),
-            read.snapshot.object.blocks,
-            read.snapshot.pin,
-            (start, end),
+            blocks,
+            pin,
+            range,
             read.permit,
             self.limits.clone(),
         )

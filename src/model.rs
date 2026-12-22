@@ -1,5 +1,8 @@
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TelegramBackend {
@@ -130,6 +133,15 @@ impl Default for CorsConfiguration {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ObjectHead {
+    pub id: i64,
+    pub size: i64,
+    pub etag: String,
+    pub metadata: ObjectMetadata,
+    pub modified_at: i64,
+}
+
+#[derive(Clone, Debug)]
 pub struct BlockRef {
     pub id: i64,
     pub ordinal: i64,
@@ -142,6 +154,35 @@ pub struct BlockRef {
     pub file_id: String,
     pub file_unique_id: String,
     pub message_date: i64,
+}
+
+/// Validate just the bytes in this snapshot. The ID set doubles as its lease.
+pub(crate) fn validate_coverage(
+    blocks: &[BlockRef],
+    range: &Range<i64>,
+    size: i64,
+) -> Result<HashSet<i64>> {
+    let mut ids = HashSet::with_capacity(blocks.len());
+    let mut offset = blocks.first().map_or(0, |b| b.offset);
+    ensure!(
+        offset >= 0 && offset <= range.start && range.start <= range.end && range.end <= size,
+        "object storage layout is invalid"
+    );
+    for block in blocks {
+        ensure!(
+            block.size > 0 && block.offset == offset && ids.insert(block.id),
+            "object storage layout is invalid"
+        );
+        offset = offset
+            .checked_add(block.size)
+            .ok_or_else(|| anyhow!("object storage layout is invalid"))?;
+        ensure!(
+            offset > range.start && offset <= size,
+            "object storage layout is invalid"
+        );
+    }
+    ensure!(offset >= range.end, "object storage layout is invalid");
+    Ok(ids)
 }
 
 #[allow(dead_code)]

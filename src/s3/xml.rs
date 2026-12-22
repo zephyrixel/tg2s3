@@ -26,6 +26,7 @@ pub(super) fn xml_response<T: Serialize>(value: T) -> Result<Response> {
 
 pub(super) fn with_namespace(xml: &str) -> String {
     if let Some(index) = xml.find('>') {
+        let index = index - usize::from(xml[..index].ends_with('/'));
         format!("{} xmlns=\"{}\"{}", &xml[..index], XMLNS, &xml[index..])
     } else {
         xml.to_string()
@@ -365,4 +366,6 @@ pub(super) struct DeleteRequest {
 pub(super) struct DeleteObject {
     #[serde(rename = "Key")]
     pub(super) key: String,
+    #[serde(rename = "VersionId")]
+    pub(super) version_id: Option<String>,
 }

@@ -8,6 +8,8 @@ mod gc;
 mod multipart;
 #[path = "db/object.rs"]
 mod object;
+#[path = "db/read.rs"]
+mod read;
 #[path = "db/support.rs"]
 mod support;
 #[cfg(test)]
@@ -17,21 +19,30 @@ mod tests;
 use anyhow::{Context, Result, bail};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
-use std::sync::{Arc, Weak};
-use tokio::sync::Mutex;
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 pub(crate) use attempts::BlockAttempt;
-pub(crate) use object::ObjectRead;
+pub(crate) use read::ObjectRead;
 use std::time::Duration;
+
+#[derive(sqlx::FromRow)]
+pub struct CatalogStats {
+    pub buckets: i64,
+    pub unknown_upload_attempts: i64,
+    pub gc_pending: i64,
+    pub gc_orphans: i64,
+    pub gc_next_attempt: Option<i64>,
+}
 
 #[derive(Clone)]
 pub struct Db {
     pub(super) pool: SqlitePool,
     _owner: Arc<File>,
-    read_pins: Arc<Mutex<Vec<Weak<HashSet<i64>>>>>,
+    reads: Arc<read::ReadLeases>,
+    gc_ready: Arc<Notify>,
 }
 
 impl Db {
@@ -62,11 +73,14 @@ impl Db {
         )
         .execute(&pool)
         .await?;
-        Ok(Self {
+        let db = Self {
             pool,
             _owner: Arc::new(owner),
-            read_pins: Arc::new(Mutex::new(Vec::new())),
-        })
+            reads: Arc::default(),
+            gc_ready: Arc::default(),
+        };
+        db.recover_interrupted_puts().await?;
+        Ok(db)
     }
 
     pub(crate) async fn bind_storage(
@@ -130,6 +144,16 @@ impl Db {
         Ok(sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
             .fetch_one(&self.pool)
             .await?)
+    }
+
+    pub(crate) async fn stats(&self) -> Result<CatalogStats> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT count(*) FROM buckets) AS buckets,
+                    (SELECT count(*) FROM telegram_upload_attempts WHERE state = 'unknown') AS unknown_upload_attempts,
+                    (SELECT count(*) FROM gc_queue WHERE state = 'pending') AS gc_pending,
+                    (SELECT count(*) FROM gc_queue WHERE state = 'orphan') AS gc_orphans,
+                    (SELECT min(next_attempt) FROM gc_queue WHERE state = 'pending') AS gc_next_attempt"
+        ).fetch_one(&self.pool).await?)
     }
 
     /// Cheap readiness probe; unlike `integrity_check` it does not scan the

@@ -2,7 +2,6 @@ use crate::config::Config;
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -151,36 +150,54 @@ pub fn check_size(length: Option<i64>, max_size: i64) -> Result<()> {
 
 pub(crate) struct SpoolBudget {
     max_bytes: u64,
-    reserved: AtomicU64,
+    usage: Mutex<SpoolUsage>,
+}
+
+struct SpoolUsage {
+    active: u64,
+    retained: u64,
 }
 
 impl SpoolBudget {
-    pub(crate) fn new(max_bytes: u64, retained_bytes: u64) -> Self {
+    pub(crate) fn new(max_bytes: u64, retained: u64) -> Self {
         Self {
             max_bytes,
-            reserved: AtomicU64::new(retained_bytes),
+            usage: Mutex::new(SpoolUsage {
+                active: 0,
+                retained,
+            }),
         }
     }
 
+    fn usage(&self) -> std::sync::MutexGuard<'_, SpoolUsage> {
+        self.usage.lock().expect("spool budget poisoned")
+    }
+
+    pub(crate) fn reserved(&self) -> u64 {
+        let usage = self.usage();
+        usage.active + usage.retained
+    }
+
+    pub(crate) fn has_retained_files(&self) -> bool {
+        self.usage().retained != 0
+    }
+
+    pub(crate) fn set_retained(&self, bytes: u64) {
+        self.usage().retained = bytes;
+    }
+
     pub(crate) fn reserve(&self, bytes: u64) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
+        let mut usage = self.usage();
+        if bytes > self.max_bytes.saturating_sub(usage.active + usage.retained) {
+            return Err(anyhow::anyhow!(RequestError::SlowDown)
+                .context("shared upload spool budget exhausted"));
         }
-        self.reserved
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current
-                    .checked_add(bytes)
-                    .filter(|total| *total <= self.max_bytes)
-            })
-            .map_err(|_| {
-                anyhow::anyhow!(RequestError::SlowDown)
-                    .context("shared upload spool budget exhausted")
-            })?;
+        usage.active += bytes;
         Ok(())
     }
 
     pub(crate) fn release(&self, bytes: u64) {
-        self.reserved.fetch_sub(bytes, Ordering::Relaxed);
+        self.usage().active -= bytes;
     }
 }
 

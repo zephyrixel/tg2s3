@@ -191,6 +191,10 @@ pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> R
     if objects.is_empty() || objects.len() > 1000 {
         bail!(RequestError::InvalidRequest);
     }
+    // Reject the whole batch before deleting its first unversioned key.
+    if objects.iter().any(|object| object.version_id.is_some()) {
+        bail!(RequestError::NotImplemented);
+    }
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     let condition = ObjectCondition::default();

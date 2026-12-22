@@ -1,29 +1,27 @@
-use super::xml::CompleteMultipartResult;
+use super::target::Target;
+use super::xml::{BucketLocation, CompleteMultipartResult, InitiateMultipartUpload};
 use super::*;
 
 #[test]
 fn parses_full_suffix_and_open_ranges() -> Result<()> {
-    assert_eq!(parse_range(None, 10)?, (0, 9, false));
-    assert_eq!(parse_range(Some("bytes=2-5"), 10)?, (2, 5, true));
-    assert_eq!(parse_range(Some("bytes=7-"), 10)?, (7, 9, true));
-    assert_eq!(parse_range(Some("bytes=-3"), 10)?, (7, 9, true));
+    assert_eq!(parse_range(None, 10)?, 0..10);
+    assert_eq!(parse_range(Some("bytes=2-5"), 10)?, 2..6);
+    assert_eq!(parse_range(Some("bytes=7-"), 10)?, 7..10);
+    assert_eq!(parse_range(Some("bytes=-3"), 10)?, 7..10);
+    assert_eq!(parse_range(Some("bytes=-16"), 10)?, 0..10);
+    assert!(parse_range(Some("bytes=-1"), 0).is_err());
     assert!(parse_range(Some("bytes=10-"), 10).is_err());
     Ok(())
 }
 
 #[test]
 fn etag_conditions_take_precedence_over_date_conditions() -> Result<()> {
-    let object = ObjectRecord {
+    let object = ObjectHead {
         id: 1,
-        generation: "fixture".to_string(),
-        bucket: "bucket".to_string(),
-        key: "key".to_string(),
         size: 0,
         etag: "current".to_string(),
         metadata: ObjectMetadata::default(),
-        created_at: 100,
         modified_at: 100,
-        blocks: Vec::new(),
     };
     let mut headers = HeaderMap::new();
     headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"old\""));
@@ -53,6 +51,11 @@ fn parses_path_style_and_validates_bucket_names() -> Result<()> {
     let target = Target::parse(&uri, &HeaderMap::new(), None)?;
     assert_eq!(target.bucket.as_deref(), Some("my-bucket"));
     assert_eq!(target.key.as_deref(), Some("folder/file.txt"));
+    let key = |path: &str| -> Result<_> {
+        Ok(Target::parse(&path.parse()?, &HeaderMap::new(), None)?.key)
+    };
+    assert_eq!(key("/bucket/")?, None);
+    assert_eq!(key("/bucket//folder/")?.as_deref(), Some("/folder/"));
     assert!(validate_bucket("my-bucket").is_ok());
     assert!(validate_bucket("bad_bucket").is_err());
     Ok(())

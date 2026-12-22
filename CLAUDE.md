@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-tg2s3 is a single-process, S3-compatible object storage service that stores object bytes as Telegram documents. SQLite (under `TG2S3_DATA_DIR`, default `./data`) holds all metadata: buckets, objects, block→Telegram message references, multipart state, CORS overrides, and GC state. Rust edition 2024, minimum Rust 1.85.
+tg2s3 is a single-process, S3-compatible object storage service that stores object bytes as Telegram documents. SQLite (under `TG2S3_DATA_DIR`, default `./data`) holds all metadata: buckets, objects, block→Telegram message references, multipart state, CORS overrides, and GC state. Rust edition 2024, minimum Rust 1.89.
 
 ## Commands
 
@@ -35,18 +35,18 @@ Layering (each layer only calls downward):
 main.rs (CLI) → bootstrap::prepare() → s3/ (HTTP) → engine/ → { db/, telegram/, transfer/, limits }
 ```
 
-- **`src/s3.rs` + `src/s3/`** — axum HTTP layer. A single `fallback` handler dispatches on path + query params (path-style routing only; no vhost buckets). SigV4 + presigned-URL verification lives in `src/auth.rs`. XML (de)serialization in `s3/xml.rs`. Unsupported S3 features deliberately return `NotImplemented`.
-- **`src/engine.rs` + `src/engine/`** — business logic. `Engine` is the cloneable app core holding `Db`, `TelegramClient`, `Arc<Config>`, `TransferLimits`, per-direction concurrency semaphores, and a GC mutex. A plain PUT is internally modeled as a single-part upload with `upload_id = "put-{uuid}"` and part number 0; multipart uses the same upload/part machinery.
-- **`src/transfer/`** — streaming plumbing. Objects are split into fixed-size blocks (`TG2S3_CHUNK_SIZE`), each sent as one Telegram document. Uploads with known `Content-Length` stream through a fixed 1 MiB bounded pipe (`STREAM_BUFFER_SIZE`); unknown-length bodies are spooled to `TG2S3_DATA_DIR/upload-spool` first (Telegram uploads need an exact size). Downloads (`range_stream`) stream Telegram chunks straight into the response — never assemble a whole block or range in memory. Preserving this bounded-memory property is a core design constraint.
+- **`src/s3.rs` + `src/s3/`** — axum HTTP layer. `target.rs` parses the key and subresource. `route.rs` dispatches each supported method and resource pair. SigV4 verification lives in `src/auth.rs`, CORS in `s3/cors.rs` and XML in `s3/xml.rs`.
+- **`src/engine.rs` + `src/engine/`** — object operations and transfer admission. A plain PUT uses an internal upload with part number 0. The next catalog owner aborts incomplete plain PUTs and preserves resumable multipart uploads.
+- **`src/transfer/`** — bounded streaming. `upload/body.rs` validates, throttles and hashes request frames. Known-length uploads use 1 MiB pipes. Unknown-length uploads use anonymous, quota-reserved files per in-flight document. `db/read.rs` selects and pins only the required blocks. The S3 handler obtains the first nonempty chunk before emitting success headers.
 - **`src/telegram/`** — `TelegramClient` wraps two backends: `BotApiClient` (default, `bot_api.rs`) and grammers MTProto (`grammers.rs` + `session.rs`). The backend is recorded per stored block (`TelegramBackend` in `model.rs`), so switching backends must not break reads of existing blocks. `bootstrap` enables grammers when it is the configured backend *or* when the database already contains grammers blocks.
 - **`src/db.rs` + `src/db/`** — sqlx/SQLite (WAL mode). Migrations live in `migrations/` and are embedded via `sqlx::migrate!`; they are forward-only, and the baseline migration must adopt databases from older versions without data loss.
 - **`src/limits.rs`** — global transfer admission (`TG2S3_MAX_ACTIVE_TRANSFERS` → `503 SlowDown` + `Retry-After`), max object size (`413 EntityTooLarge`), and global upload/download byte-rate throttling.
 
-Error convention: engine/db functions `bail!` with S3 error-code strings (`"NoSuchBucket"`, `"NoSuchUpload"`, …) which the s3 layer maps to proper XML error responses.
+Use `RequestError` for S3 failures. The HTTP layer maps typed errors to status codes and XML.
 
 ### Cleanup / GC flow
 
-S3 metadata deletion is immediate; released Telegram messages are deleted best-effort right away by a background task (`Engine::reclaim_blocks` spawns the deletion so requests don't wait on Telegram; `transfer::cleanup_block_refs` covers failed uploads), with failures queued in a GC table. Deletion is batched per backend (Bot API `deleteMessages`, ≤100/call) with per-message fallback. `serve` runs a background GC loop (`TG2S3_GC_INTERVAL`/`TG2S3_GC_LIMIT`) that retries; Bot API messages older than Telegram's deletion age limit get marked orphaned instead of blocking. When a DB write fails after blocks were uploaded, the caller must clean up the just-uploaded blocks (see `engine/object.rs` for the pattern).
+Catalog transactions decrement references and insert pending deletions into `gc_queue` atomically. A coalescing notification wakes one worker in `serve`. The worker skips live read leases, batches deletes per backend, retries failures and marks expired Bot API blocks as orphans. Periodic maintenance bounds cleanup by `TG2S3_GC_LIMIT`. A transfer retains its staged block guard until the catalog adopts the part. Unconfirmed sends remain in `telegram_upload_attempts`.
 
 ## Tests
 
