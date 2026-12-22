@@ -11,6 +11,14 @@ use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 /// Only legacy uploads have named .part files. Active uploads use anonymous
 /// files, so a retry cannot remove a live spool or double-count its size.
 pub(crate) async fn cleanup_stale_spools(data_dir: &Path) -> Result<(usize, u64)> {
+    scan_spools(data_dir, true).await
+}
+
+pub(crate) async fn spool_bytes(data_dir: &Path) -> Result<u64> {
+    Ok(scan_spools(data_dir, false).await?.1)
+}
+
+async fn scan_spools(data_dir: &Path, cleanup: bool) -> Result<(usize, u64)> {
     let directory = data_dir.join("upload-spool");
     let mut entries = match fs::read_dir(&directory).await {
         Ok(entries) => entries,
@@ -24,7 +32,7 @@ pub(crate) async fn cleanup_stale_spools(data_dir: &Path) -> Result<(usize, u64)
         if !metadata.is_file() {
             continue;
         }
-        if entry.path().extension().is_some_and(|ext| ext == "part") {
+        if cleanup && entry.path().extension().is_some_and(|ext| ext == "part") {
             match fs::remove_file(entry.path()).await {
                 Ok(()) => {
                     removed += 1;
@@ -132,6 +140,7 @@ mod tests {
         fs::create_dir(&spool).await?;
         fs::write(spool.join("interrupted.part"), b"abandoned").await?;
         fs::write(spool.join("keep"), b"other").await?;
+        assert_eq!(spool_bytes(dir.path()).await?, 14);
         assert_eq!(cleanup_stale_spools(dir.path()).await?, (1, 5));
         assert!(spool.join("keep").exists());
         Ok(())

@@ -57,6 +57,8 @@ pub(super) struct BucketXml {
 pub(super) struct ListBucketResult {
     #[serde(rename = "Name")]
     pub(super) name: String,
+    #[serde(rename = "EncodingType", skip_serializing_if = "Option::is_none")]
+    pub(super) encoding_type: Option<&'static str>,
     #[serde(rename = "Prefix")]
     pub(super) prefix: String,
     #[serde(rename = "Delimiter", skip_serializing_if = "Option::is_none")]
@@ -366,6 +368,8 @@ pub(super) struct DeleteRequest {
 pub(super) struct DeleteObject {
     #[serde(rename = "Key")]
     pub(super) key: String,
+    #[serde(rename = "ETag")]
+    pub(super) etag: Option<String>,
     #[serde(rename = "VersionId")]
     pub(super) version_id: Option<String>,
 }

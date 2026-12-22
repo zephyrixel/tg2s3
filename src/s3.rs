@@ -472,6 +472,7 @@ fn status_for(error: &anyhow::Error) -> StatusCode {
     match classify(error) {
         Some(NoSuchKey | NoSuchBucket | NoSuchUpload) => StatusCode::NOT_FOUND,
         Some(EntityTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        Some(RequestTimeout) => StatusCode::REQUEST_TIMEOUT,
         Some(SlowDown) => StatusCode::SERVICE_UNAVAILABLE,
         Some(PreconditionFailed) => StatusCode::PRECONDITION_FAILED,
         Some(NotModified) => StatusCode::NOT_MODIFIED,
@@ -483,6 +484,8 @@ fn status_for(error: &anyhow::Error) -> StatusCode {
         Some(
             EntityTooSmall
             | IncompleteBody
+            | BadDigest
+            | InvalidDigest
             | XAmzContentSHA256Mismatch
             | InvalidPartOrder
             | InvalidPart

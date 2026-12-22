@@ -5,7 +5,7 @@ use std::{net::SocketAddr, path::PathBuf};
 use url::Url;
 
 const MAX_TELEGRAM_CONCURRENCY: usize = 1024;
-const MAX_TELEGRAM_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 const MAX_GC_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
 const MAX_OBJECT_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 const MAX_ACTIVE_TRANSFERS: usize = 1024;
@@ -69,6 +69,9 @@ pub struct ConfigArgs {
 
     #[arg(long, env = "TG2S3_TELEGRAM_TIMEOUT_SECS", default_value_t = 300)]
     pub telegram_timeout_secs: u64,
+
+    #[arg(long, env = "TG2S3_UPLOAD_IDLE_TIMEOUT_SECS", default_value_t = 300)]
+    pub upload_idle_timeout_secs: u64,
 
     #[arg(long, env = "TG2S3_TELEGRAM_API_ID")]
     pub grammers_api_id: Option<i32>,
@@ -171,6 +174,7 @@ pub struct Config {
     pub upload_concurrency: usize,
     pub download_concurrency: usize,
     pub telegram_timeout_secs: u64,
+    pub upload_idle_timeout_secs: u64,
     pub grammers_api_id: Option<i32>,
     pub grammers_api_hash: Option<String>,
     pub grammers_session_path: PathBuf,
@@ -232,11 +236,13 @@ impl ConfigArgs {
                 "upload and download concurrency must be between 1 and {MAX_TELEGRAM_CONCURRENCY}"
             );
         }
-        if self.telegram_timeout_secs == 0 || self.telegram_timeout_secs > MAX_TELEGRAM_TIMEOUT_SECS
-        {
-            bail!("TG2S3_TELEGRAM_TIMEOUT_SECS must be between 1 and {MAX_TELEGRAM_TIMEOUT_SECS}");
+        if !(1..=MAX_TIMEOUT_SECS).contains(&self.telegram_timeout_secs) {
+            bail!("TG2S3_TELEGRAM_TIMEOUT_SECS must be between 1 and {MAX_TIMEOUT_SECS}");
         }
-        if self.grammers_max_flood_wait_secs > MAX_TELEGRAM_TIMEOUT_SECS {
+        if !(1..=MAX_TIMEOUT_SECS).contains(&self.upload_idle_timeout_secs) {
+            bail!("TG2S3_UPLOAD_IDLE_TIMEOUT_SECS must be between 1 and {MAX_TIMEOUT_SECS}");
+        }
+        if self.grammers_max_flood_wait_secs > MAX_TIMEOUT_SECS {
             bail!("TG2S3_GRAMMERS_MAX_FLOOD_WAIT_SECS is too large");
         }
         if self.gc_interval == 0
@@ -327,22 +333,11 @@ impl ConfigArgs {
             max_age_seconds: self.cors_max_age,
         };
         validate_cors(&cors)?;
-        std::fs::create_dir_all(&self.data_dir)
-            .with_context(|| format!("create data directory {}", self.data_dir.display()))?;
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create database directory {}", parent.display()))?;
-        }
         let telegram_api_url = normalize_telegram_api_url(&self.telegram_api_url)?;
         let public_host = normalize_public_host(self.public_host)?;
         let grammers_session_path = self
             .grammers_session_path
             .unwrap_or_else(|| self.data_dir.join("grammers.session.sqlite3"));
-        if let Some(parent) = grammers_session_path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("create grammers session directory {}", parent.display())
-            })?;
-        }
         Ok(Config {
             data_dir: self.data_dir,
             db_path,
@@ -358,6 +353,7 @@ impl ConfigArgs {
             upload_concurrency: self.upload_concurrency,
             download_concurrency: self.download_concurrency,
             telegram_timeout_secs: self.telegram_timeout_secs,
+            upload_idle_timeout_secs: self.upload_idle_timeout_secs,
             grammers_api_id: self.grammers_api_id,
             grammers_api_hash,
             grammers_session_path,
@@ -481,6 +477,7 @@ mod tests {
             upload_concurrency: 1,
             download_concurrency: 1,
             telegram_timeout_secs: 300,
+            upload_idle_timeout_secs: 300,
             grammers_api_id: None,
             grammers_api_hash: None,
             grammers_session_path: None,

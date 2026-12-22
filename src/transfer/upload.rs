@@ -7,7 +7,7 @@ mod tests;
 use crate::block_store::SharedBlockStore;
 use crate::config::Config;
 use crate::db::Db;
-use crate::engine::WriteStream;
+use crate::engine::UploadInput;
 use crate::limits::TransferLimits;
 use crate::model::{BlockRef, PartRecord};
 use anyhow::{Result, anyhow};
@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 
 use super::cleanup::StagedBlocks;
 
-pub(crate) use spool::cleanup_stale_spools;
+pub(crate) use spool::{cleanup_stale_spools, spool_bytes};
 
 #[derive(Clone)]
 pub(crate) struct UploadContext {
@@ -68,11 +68,11 @@ pub(crate) async fn upload(
     context: &UploadContext,
     upload_id: &str,
     part_number: i32,
-    body: WriteStream,
-    expected_length: Option<i64>,
+    body: UploadInput,
 ) -> Result<PartRecord> {
     let config = &context.config;
-    let mut input = UploadBody::new(body, expected_length, &context.limits);
+    let expected_length = body.length;
+    let mut input = UploadBody::new(body, &context.limits);
     let mut uploads = InFlight::default();
     let mut ordinal = 0;
     // A small quota can still stream arbitrarily many blocks. Reap a
@@ -141,7 +141,7 @@ pub(crate) async fn upload(
         upload_id: upload_id.to_owned(),
         part_number,
         size: input.position,
-        etag: input.etag(),
+        etag: input.etag()?,
         blocks,
     })
 }

@@ -1,3 +1,4 @@
+use super::list::ListEncoding;
 use super::xml::{
     CommonPrefix, CompleteMultipartRequest, CompleteMultipartResult, DeleteErrorXml, DeleteRequest,
     DeleteResult, DeletedXml, ListMultipartUploadsResult, ListPartsResult, PartXml, UploadXml,
@@ -99,15 +100,7 @@ pub(super) async fn list_multipart_uploads(
     let upload_id_marker = query_value(query, "upload-id-marker")
         .filter(|id| !key_marker.is_empty() && !id.is_empty());
     let max_uploads = page_limit(query, "max-uploads")?;
-    let encoding_type = match query_value(query, "encoding-type").as_deref() {
-        None => None,
-        Some("url") => Some("url"),
-        Some(_) => {
-            return Err(
-                anyhow::anyhow!(RequestError::InvalidArgument).context("invalid encoding-type")
-            );
-        }
-    };
+    let encoding = ListEncoding::parse(query)?;
     let page = engine
         .list_uploads(
             bucket,
@@ -120,29 +113,17 @@ pub(super) async fn list_multipart_uploads(
             },
         )
         .await?;
-    let encode = |value: String| {
-        if encoding_type.is_some() {
-            const KEY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-                .remove(b'-')
-                .remove(b'_')
-                .remove(b'.')
-                .remove(b'~');
-            percent_encoding::utf8_percent_encode(&value, KEY_ENCODE_SET).to_string()
-        } else {
-            value
-        }
-    };
     let is_truncated = page.next.is_some();
     let (next_key_marker, next_upload_id_marker) = match page.next {
-        Some((key, id)) => (Some(encode(key)), id),
+        Some((key, id)) => (Some(encoding.encode(key)), id),
         None => (None, None),
     };
     xml_response(ListMultipartUploadsResult {
         bucket: bucket.to_string(),
-        prefix: encode(prefix),
-        delimiter: (!delimiter.is_empty()).then(|| encode(delimiter)),
-        encoding_type,
-        key_marker: encode(key_marker),
+        prefix: encoding.encode(prefix),
+        delimiter: (!delimiter.is_empty()).then(|| encoding.encode(delimiter)),
+        encoding_type: encoding.name(),
+        key_marker: encoding.encode(key_marker),
         upload_id_marker: upload_id_marker.unwrap_or_default(),
         next_key_marker,
         next_upload_id_marker,
@@ -152,14 +133,14 @@ pub(super) async fn list_multipart_uploads(
             .common_prefixes
             .into_iter()
             .map(|prefix| CommonPrefix {
-                prefix: encode(prefix),
+                prefix: encoding.encode(prefix),
             })
             .collect(),
         uploads: page
             .uploads
             .into_iter()
             .map(|upload| UploadXml {
-                key: encode(upload.key),
+                key: encoding.encode(upload.key),
                 upload_id: upload.upload_id,
                 initiated: format_time(upload.created_at),
             })
@@ -197,9 +178,12 @@ pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> R
     }
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
-    let condition = ObjectCondition::default();
     for object in objects {
         let key = object.key;
+        let condition = ObjectCondition {
+            if_match: object.etag,
+            ..Default::default()
+        };
         match engine.delete_object(bucket, &key, &condition).await {
             Ok(_) => deleted.push(DeletedXml { key }),
             Err(error) => {

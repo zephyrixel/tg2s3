@@ -1,18 +1,17 @@
 use crate::model::{
-    BlockRef, MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord,
-    UploadListing, UploadRecord, key_successor,
+    MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord, UploadListing,
+    UploadRecord, key_successor,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
-use futures_util::TryStreamExt;
-use sqlx::{QueryBuilder, Row};
-use std::collections::{HashMap, HashSet};
+use sqlx::Row;
 use uuid::Uuid;
 
 use super::Db;
+use super::parts::{release_unused_blocks, verify_parts_tx};
 use super::support::{
-    block_from_row, ensure_blocks_not_queued, insert_object_blocks, now, release_blocks,
-    remove_existing_object, upload_from_row, validate_parts_layout, verify_parts_tx,
+    ensure_blocks_not_queued, insert_object_blocks, now, release_blocks, remove_existing_object,
+    upload_from_row, validate_parts_layout,
 };
 
 impl Db {
@@ -123,137 +122,6 @@ impl Db {
             .collect())
     }
 
-    pub async fn replace_part(
-        &self,
-        upload_id: &str,
-        part_number: i32,
-        size: i64,
-        etag: &str,
-        block_ids: &[BlockRef],
-    ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = ?1)",
-        )
-        .bind(upload_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !exists {
-            bail!(RequestError::NoSuchUpload);
-        }
-        let queued_ids = block_ids.iter().map(|block| block.id).collect::<Vec<_>>();
-        ensure_blocks_not_queued(&mut tx, &queued_ids).await?;
-        let mut new_block_ids = HashSet::with_capacity(block_ids.len());
-        if block_ids
-            .iter()
-            .any(|block| !new_block_ids.insert(block.id))
-        {
-            bail!(RequestError::InvalidPart);
-        }
-        let mut removed = sqlx::query_scalar::<_, i64>(
-            "SELECT block_id FROM multipart_part_blocks WHERE upload_id = ?1 AND part_number = ?2",
-        )
-        .bind(upload_id)
-        .bind(part_number)
-        .fetch_all(&mut *tx)
-        .await?;
-        removed.retain(|id| !new_block_ids.contains(id));
-        sqlx::query("DELETE FROM multipart_parts WHERE upload_id = ?1 AND part_number = ?2")
-            .bind(upload_id)
-            .bind(part_number)
-            .execute(&mut *tx)
-            .await?;
-        release_blocks(&mut tx, &removed).await?;
-        sqlx::query(
-            "INSERT INTO multipart_parts(upload_id, part_number, size, etag, modified_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(upload_id)
-        .bind(part_number)
-        .bind(size)
-        .bind(etag)
-        .bind(now())
-        .execute(&mut *tx)
-        .await?;
-        let mut ordinal = 0_i64;
-        for batch in block_ids.chunks(150) {
-            let mut query = QueryBuilder::new(
-                "INSERT INTO multipart_part_blocks(upload_id, part_number, ordinal, block_id, byte_offset, size) ",
-            );
-            query.push_values(batch, |mut row, block| {
-                row.push_bind(upload_id)
-                    .push_bind(part_number)
-                    .push_bind(ordinal)
-                    .push_bind(block.id)
-                    .push_bind(block.offset)
-                    .push_bind(block.size);
-                ordinal += 1;
-            });
-            query.build().execute(&mut *tx).await?;
-        }
-        sqlx::query(
-            "UPDATE telegram_blocks SET staging_upload_id = NULL
-                     WHERE id IN (SELECT block_id FROM multipart_part_blocks
-                                  WHERE upload_id = ?1 AND part_number = ?2)",
-        )
-        .bind(upload_id)
-        .bind(part_number)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        self.released(removed.len());
-        Ok(())
-    }
-
-    pub async fn get_parts(
-        &self,
-        upload_id: &str,
-        include_internal: bool,
-    ) -> Result<Vec<PartRecord>> {
-        let query = if include_internal {
-            "SELECT upload_id, part_number, size, etag FROM multipart_parts
-             WHERE upload_id = ?1 ORDER BY part_number"
-        } else {
-            "SELECT upload_id, part_number, size, etag FROM multipart_parts
-             WHERE upload_id = ?1 AND part_number > 0 ORDER BY part_number"
-        };
-        let rows = sqlx::query(query)
-            .bind(upload_id)
-            .fetch_all(&self.pool)
-            .await?;
-        let mut block_rows = sqlx::query(
-            "SELECT b.id, pb.ordinal, pb.byte_offset, pb.size, b.chat_id, b.message_id,
-                    b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
-                    pb.part_number
-             FROM multipart_part_blocks pb JOIN telegram_blocks b ON b.id = pb.block_id
-             WHERE pb.upload_id = ?1 AND (?2 OR pb.part_number > 0)
-             ORDER BY pb.part_number, pb.ordinal",
-        )
-        .bind(upload_id)
-        .bind(include_internal)
-        .fetch(&self.pool);
-        let mut blocks_by_part: HashMap<i32, Vec<BlockRef>> = HashMap::new();
-        while let Some(row) = block_rows.try_next().await? {
-            let part_number: i32 = row.get("part_number");
-            blocks_by_part
-                .entry(part_number)
-                .or_default()
-                .push(block_from_row(row)?);
-        }
-        let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            let part_number: i32 = row.get("part_number");
-            result.push(PartRecord {
-                blocks: blocks_by_part.remove(&part_number).unwrap_or_default(),
-                upload_id: row.get("upload_id"),
-                part_number,
-                size: row.get("size"),
-                etag: row.get("etag"),
-            });
-        }
-        Ok(result)
-    }
-
     pub async fn commit_upload(
         &self,
         upload_id: &str,
@@ -290,7 +158,7 @@ impl Db {
             tx.rollback().await?;
             return Ok(None);
         };
-        verify_parts_tx(&mut tx, upload_id, &parts).await?;
+        let has_unused = verify_parts_tx(&mut tx, upload_id, &parts).await?;
         let block_ids = parts
             .iter()
             .flat_map(|part| part.blocks.iter().map(|block| block.id))
@@ -341,17 +209,11 @@ impl Db {
         .await?;
 
         // Completing a subset of the uploaded parts releases the rest.
-        let unused = sqlx::query_scalar::<_, i64>(
-            "SELECT pb.block_id FROM multipart_part_blocks pb
-             WHERE pb.upload_id = ?1 AND pb.block_id NOT IN (
-                 SELECT block_id FROM object_blocks WHERE object_id = ?2
-             )",
-        )
-        .bind(upload_id)
-        .bind(object_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        release_blocks(&mut tx, &unused).await?;
+        let unused = if has_unused {
+            release_unused_blocks(&mut tx, upload_id, object_id).await?
+        } else {
+            0
+        };
         if let Some(fingerprint) = completion_fingerprint {
             sqlx::query(
                 "INSERT INTO multipart_receipts
@@ -384,7 +246,7 @@ impl Db {
             modified_at,
             blocks,
         };
-        self.released(released + unused.len());
+        self.released(released + unused);
         Ok(Some(object))
     }
 

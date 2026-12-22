@@ -116,7 +116,19 @@ fn is_read_parameter(name: &str) -> bool {
             | "max-uploads"
             | "part-number-marker"
             | "max-parts"
-    ) || name.starts_with("response-")
+    ) || response_header(name).is_some()
+}
+
+pub(super) fn response_header(name: &str) -> Option<header::HeaderName> {
+    match name {
+        "response-content-type" => Some(header::CONTENT_TYPE),
+        "response-content-disposition" => Some(header::CONTENT_DISPOSITION),
+        "response-content-encoding" => Some(header::CONTENT_ENCODING),
+        "response-content-language" => Some(header::CONTENT_LANGUAGE),
+        "response-cache-control" => Some(header::CACHE_CONTROL),
+        "response-expires" => Some(header::EXPIRES),
+        _ => None,
+    }
 }
 
 pub(super) fn decode_path(path: &str) -> Result<String> {

@@ -1,6 +1,6 @@
 use super::{Engine, now};
 use crate::db::Db;
-use crate::engine::WriteStream;
+use crate::engine::UploadInput;
 use crate::limits::check_size;
 use crate::model::{ObjectCondition, ObjectMetadata, ObjectRecord, UploadRecord};
 use crate::request_error::RequestError;
@@ -34,13 +34,12 @@ impl Engine {
         &self,
         bucket: &str,
         key: &str,
-        body: WriteStream,
+        body: UploadInput,
         metadata: ObjectMetadata,
-        expected_length: Option<i64>,
         condition: ObjectCondition,
     ) -> Result<ObjectRecord> {
         self.require_bucket(bucket).await?;
-        check_size(expected_length, self.config.max_object_size)?;
+        check_size(body.length, self.config.max_object_size)?;
         if !condition.allows(self.db.etag(bucket, key).await?.as_deref()) {
             bail!(RequestError::PreconditionFailed);
         }
@@ -61,9 +60,7 @@ impl Engine {
             })
             .await?;
         let result = async {
-            let part = self
-                .store_part(&upload_id, 0, body, expected_length)
-                .await?;
+            let part = self.store_part(&upload_id, 0, body).await?;
             let etag = part.etag.clone();
             self.db
                 .commit_upload(&upload_id, part.size, &etag, vec![part], &condition)
@@ -97,7 +94,6 @@ impl Engine {
         key: &str,
         condition: &ObjectCondition,
     ) -> Result<bool> {
-        self.require_bucket(bucket).await?;
         Ok(self
             .db
             .delete_object(bucket, key, condition)
@@ -113,7 +109,6 @@ impl Engine {
         metadata: &ObjectMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectRecord> {
-        self.require_bucket(bucket).await?;
         self.db
             .copy_object(source, bucket, key, metadata, condition)
             .await

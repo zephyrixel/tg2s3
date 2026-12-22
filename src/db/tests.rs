@@ -263,6 +263,21 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     );
     assert!(db.get_object("bucket", "one").await?.is_some());
 
+    let missing = db
+        .copy_object(
+            &source,
+            "missing",
+            "two",
+            &ObjectMetadata::default(),
+            &ObjectCondition::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing.downcast_ref(),
+        Some(&crate::request_error::RequestError::NoSuchBucket)
+    );
+
     db.copy_object(
         &source,
         "bucket",
@@ -306,7 +321,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     assert_eq!(garbage.len(), 1);
     db.gc_success(garbage[0].block_id).await?;
     assert!(db.gc_candidates(now(), 10).await?.is_empty());
-    assert_eq!(db.integrity_check().await?, "ok");
+    db.verify_integrity().await?;
     Ok(())
 }
 
@@ -376,9 +391,12 @@ async fn bucket_delete_rejects_active_uploads() -> Result<()> {
     })
     .await?;
 
-    assert_eq!(db.delete_bucket("bucket").await?, Some(false));
+    assert_eq!(
+        db.delete_bucket("bucket").await.unwrap_err().downcast_ref(),
+        Some(&crate::request_error::RequestError::BucketNotEmpty)
+    );
     assert!(db.abort_upload("multipart-1").await?);
-    assert_eq!(db.delete_bucket("bucket").await?, Some(true));
+    db.delete_bucket("bucket").await?;
     Ok(())
 }
 
@@ -640,6 +658,11 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     let id = db.confirm_block_attempt(&confirmed, &message).await?;
     assert_eq!(db.unknown_upload_attempts().await?, 1);
     assert_eq!(db.queue_stale_blocks(now() + 7200, 10).await?, 0);
+    // A completed part of the same multipart upload must still be resumable.
+    let mut retained = block(503, 4);
+    retained.id = db.add_staged_block(&retained).await?;
+    db.replace_part(&upload.upload_id, 2, 4, "saved", &[retained])
+        .await?;
     // The same crash also interrupts an ordinary PUT after part adoption.
     let put = UploadRecord {
         kind: "put".into(),
@@ -659,18 +682,18 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     .await?;
     drop(db);
 
+    // Inspection must see the pre-recovery state without aborting the PUT.
+    let stats = Db::inspect(&path).await?;
+    assert_eq!(stats.gc_pending, 0);
     let db = Db::open(&path).await?;
     assert!(db.get_upload(&put.upload_id).await?.is_none());
     let queued = db.gc_candidates(now(), 10).await?;
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].block_id, attached.id);
+    assert_eq!(queued.len(), 2);
+    assert!(queued.iter().any(|b| b.block_id == attached.id));
+    assert!(queued.iter().any(|b| b.block_id == id));
+    let saved = db.get_parts(&upload.upload_id, false).await?;
+    assert_eq!(saved[0].blocks[0].message_id, 503);
     assert!(db.abort_upload(&upload.upload_id).await?);
-    assert!(
-        db.gc_candidates(now(), 10)
-            .await?
-            .iter()
-            .any(|b| b.block_id == id)
-    );
     assert!(db.begin_block_attempt(attempt(2)).await.is_err());
     assert_eq!(db.unknown_upload_attempts().await?, 1);
     Ok(())

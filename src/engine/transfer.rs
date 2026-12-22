@@ -1,5 +1,5 @@
 use super::Engine;
-use crate::engine::WriteStream;
+use crate::engine::UploadInput;
 use crate::model::PartRecord;
 use anyhow::Result;
 
@@ -8,8 +8,7 @@ impl Engine {
         &self,
         upload_id: &str,
         part_number: i32,
-        body: WriteStream,
-        expected_length: Option<i64>,
+        body: UploadInput,
     ) -> Result<PartRecord> {
         let context = crate::transfer::UploadContext::new(
             &self.db,
@@ -19,8 +18,7 @@ impl Engine {
             self.limits.clone(),
             self.upload_slots.clone(),
         );
-        let part = crate::transfer::upload(&context, upload_id, part_number, body, expected_length)
-            .await?;
+        let part = crate::transfer::upload(&context, upload_id, part_number, body).await?;
         self.db
             .replace_part(upload_id, part_number, part.size, &part.etag, &part.blocks)
             .await?;

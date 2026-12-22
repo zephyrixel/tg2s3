@@ -1,7 +1,6 @@
 use super::Engine;
 use crate::model::{BucketRecord, CorsConfiguration, ListingRecord};
-use crate::request_error::RequestError;
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 impl Engine {
     pub(crate) fn bucket_location(&self) -> &str {
@@ -22,11 +21,7 @@ impl Engine {
     }
 
     pub(crate) async fn delete_bucket(&self, bucket: &str) -> Result<()> {
-        match self.db.delete_bucket(bucket).await? {
-            None => bail!(RequestError::NoSuchBucket),
-            Some(false) => bail!(RequestError::BucketNotEmpty),
-            Some(true) => Ok(()),
-        }
+        self.db.delete_bucket(bucket).await
     }
 
     pub(crate) async fn cors_override(&self, bucket: &str) -> Result<Option<CorsConfiguration>> {
@@ -38,12 +33,7 @@ impl Engine {
         bucket: &str,
         cors: Option<&CorsConfiguration>,
     ) -> Result<()> {
-        self.require_bucket(bucket).await?;
-        match cors {
-            Some(cors) => self.db.set_bucket_cors(bucket, cors).await?,
-            None => self.db.delete_bucket_cors(bucket).await?,
-        };
-        Ok(())
+        self.db.set_bucket_cors(bucket, cors).await
     }
 
     pub(crate) async fn scan_objects(

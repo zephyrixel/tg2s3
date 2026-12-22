@@ -45,15 +45,17 @@ async fn main() -> Result<()> {
         Command::Serve => serve(config).await,
         Command::Init | Command::Doctor | Command::Inspect => {
             let path = config.db_path.clone();
-            let engine = bootstrap::prepare(config, requires_telegram).await?;
-            let inspection = engine.inspect().await?;
+            let inspection = if matches!(cli.command, Command::Inspect) {
+                bootstrap::inspect(&config).await?
+            } else {
+                bootstrap::prepare(config).await?.inspect().await?
+            };
             let stats = inspection.catalog;
             if matches!(cli.command, Command::Init) {
                 println!("initialized database: {}", path.display());
             } else if matches!(cli.command, Command::Inspect) {
                 println!("database ready");
             }
-            // prepare returns only after the catalog passes integrity_check.
             println!("SQLite integrity: ok");
             println!("buckets: {}", stats.buckets);
             println!(
@@ -74,7 +76,7 @@ async fn main() -> Result<()> {
 
 async fn serve(config: Config) -> Result<()> {
     let listen = config.listen;
-    let engine = bootstrap::prepare(config.clone(), true).await?;
+    let engine = bootstrap::prepare(config.clone()).await?;
     let auth = SigV4 {
         access_key: config.access_key,
         secret_key: config.secret_key,
@@ -98,7 +100,7 @@ async fn serve(config: Config) -> Result<()> {
 
 async fn gc(config: Config, limit: Option<usize>) -> Result<()> {
     let limit = limit.unwrap_or(config.gc_limit);
-    let engine = bootstrap::prepare(config, true).await?;
+    let engine = bootstrap::prepare(config).await?;
     let processed = engine.run_gc(limit).await?;
     println!("processed {processed} garbage records");
     Ok(())

@@ -25,6 +25,22 @@ pub const MAX_MULTIPART_PARTS: usize = 10_000;
 
 pub type WriteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + 'static>>;
 
+pub struct UploadInput {
+    pub(crate) stream: WriteStream,
+    pub(crate) length: Option<i64>,
+    pub(crate) checksums: crate::checksum::Checksums,
+}
+
+impl UploadInput {
+    pub fn new(stream: WriteStream, length: Option<i64>) -> Self {
+        Self {
+            stream,
+            length,
+            checksums: Default::default(),
+        }
+    }
+}
+
 pub struct StorageInspection {
     pub catalog: CatalogStats,
     pub spool_bytes: u64,

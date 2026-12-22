@@ -106,9 +106,7 @@ impl Db {
         key: &str,
         condition: &ObjectCondition,
     ) -> Result<Option<usize>> {
-        // WAL cannot upgrade a stale read snapshot to a writer. Take the
-        // write transaction before the existence/condition lookup.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_bucket_write(bucket).await?;
         let Some(released) = remove_existing_object(&mut tx, bucket, key, condition).await? else {
             tx.rollback().await?;
             return Ok(None);
@@ -126,18 +124,18 @@ impl Db {
         metadata: &ObjectMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectRecord> {
-        let mut tx = self.pool.begin().await?;
-        let source_lock = sqlx::query(
-            "UPDATE objects SET modified_at = modified_at
-             WHERE id = ?1 AND bucket = ?2 AND object_key = ?3 AND generation = ?4",
+        let mut tx = self.begin_bucket_write(bucket).await?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM objects
+             WHERE id = ?1 AND bucket = ?2 AND object_key = ?3 AND generation = ?4)",
         )
         .bind(source.id)
         .bind(&source.bucket)
         .bind(&source.key)
         .bind(&source.generation)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        if source_lock.rows_affected() != 1 {
+        if !current {
             return Err(anyhow::anyhow!(RequestError::PreconditionFailed)
                 .context("copy source version changed"));
         }

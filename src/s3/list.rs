@@ -10,6 +10,37 @@ use axum::response::Response;
 use base64::Engine as _;
 use std::collections::HashSet;
 
+/// Apply encoding at the XML boundary only. Database bounds and opaque
+/// continuation tokens always use the original keys.
+pub(super) struct ListEncoding(Option<&'static str>);
+
+impl ListEncoding {
+    pub(super) fn parse(query: &[(String, String)]) -> Result<Self> {
+        match query_value(query, "encoding-type").as_deref() {
+            None => Ok(Self(None)),
+            Some("url") => Ok(Self(Some("url"))),
+            _ => Err(anyhow!(RequestError::InvalidArgument).context("invalid encoding-type")),
+        }
+    }
+
+    pub(super) fn name(&self) -> Option<&'static str> {
+        self.0
+    }
+
+    pub(super) fn encode(&self, value: String) -> String {
+        const KEY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'_')
+            .remove(b'.')
+            .remove(b'~');
+        if self.0.is_some() {
+            percent_encoding::utf8_percent_encode(&value, KEY_ENCODE_SET).to_string()
+        } else {
+            value
+        }
+    }
+}
+
 pub(super) async fn list_buckets(engine: &Engine) -> Result<Response> {
     let buckets = engine.list_buckets().await?;
     let response = ListAllMyBuckets {
@@ -32,6 +63,7 @@ pub(super) async fn list_objects(
     query: &[(String, String)],
 ) -> Result<Response> {
     engine.require_bucket(bucket).await?;
+    let encoding = ListEncoding::parse(query)?;
     let prefix = query_value(query, "prefix").unwrap_or_default();
     let delimiter = query_value(query, "delimiter").unwrap_or_default();
     let max_keys = match query_value(query, "max-keys") {
@@ -96,7 +128,7 @@ pub(super) async fn list_objects(
                     let emitted = common > floor && seen.insert(common.clone());
                     if emitted {
                         common_prefixes.push(CommonPrefix {
-                            prefix: common.clone(),
+                            prefix: encoding.encode(common.clone()),
                         });
                     }
                     // Seek past every key in this group instead of scanning
@@ -125,7 +157,7 @@ pub(super) async fn list_objects(
                     lower = entry.key.clone();
                     lower_inclusive = false;
                     contents.push(ObjectXml {
-                        key: entry.key,
+                        key: encoding.encode(entry.key),
                         last_modified: format_time(entry.modified_at),
                         etag: quoted(&entry.etag),
                         size: entry.size,
@@ -153,24 +185,21 @@ pub(super) async fn list_objects(
         .map(|cursor| base64::engine::general_purpose::STANDARD.encode(cursor.as_bytes()));
     xml_response(ListBucketResult {
         name: bucket.to_string(),
-        prefix,
-        delimiter: if delimiter.is_empty() {
-            None
-        } else {
-            Some(delimiter)
-        },
+        encoding_type: encoding.name(),
+        prefix: encoding.encode(prefix),
+        delimiter: (!delimiter.is_empty()).then(|| encoding.encode(delimiter)),
         max_keys: max_keys as i32,
         key_count: (contents.len() + common_prefixes.len()) as i32,
         is_truncated: truncated,
         marker: if is_v2 {
             None
         } else {
-            query_value(query, "marker")
+            query_value(query, "marker").map(|key| encoding.encode(key))
         },
-        start_after,
+        start_after: start_after.map(|key| encoding.encode(key)),
         continuation_token: query_value(query, "continuation-token"),
         next_marker: if truncated && !is_v2 {
-            next_cursor
+            next_cursor.map(|key| encoding.encode(key))
         } else {
             None
         },

@@ -1,5 +1,5 @@
 use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART};
-use crate::engine::WriteStream;
+use crate::engine::UploadInput;
 use crate::limits::check_size;
 use crate::model::{
     MultipartCompletion, MultipartPage, MultipartSearch, ObjectCondition, ObjectMetadata,
@@ -9,7 +9,6 @@ use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use md5::{Digest, Md5};
 use sha2::Sha256;
-use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -49,18 +48,16 @@ impl Engine {
         key: &str,
         upload_id: &str,
         part_number: i32,
-        body: WriteStream,
-        expected_length: Option<i64>,
+        body: UploadInput,
     ) -> Result<PartRecord> {
         if !(1..=10_000).contains(&part_number) {
             return Err(anyhow::anyhow!(RequestError::InvalidArgument)
                 .context("part number must be between 1 and 10,000"));
         }
         self.require_upload(bucket, key, upload_id).await?;
-        check_size(expected_length, self.config.max_object_size)?;
+        check_size(body.length, self.config.max_object_size)?;
         let _permit = self.limits.admission.acquire().await?;
-        self.store_part(upload_id, part_number, body, expected_length)
-            .await
+        self.store_part(upload_id, part_number, body).await
     }
 
     pub async fn complete_multipart(
@@ -121,31 +118,26 @@ impl Engine {
         fingerprint: &str,
     ) -> Result<MultipartCompletion> {
         self.require_upload(bucket, key, upload_id).await?;
-        let stored = self.db.get_parts(upload_id, false).await?;
-        // S3 allows completing with a subset of the uploaded parts; unused
-        // parts are released by the commit transaction.
-        let mut stored_by_number: HashMap<i32, PartRecord> = stored
-            .into_iter()
-            .map(|part| (part.part_number, part))
-            .collect();
+        // Both lists are in ascending part-number order. A single pass
+        // selects the requested subset before any blocks are loaded.
+        let mut stored = self.db.part_metadata(upload_id, false).await?.into_iter();
         let mut ordered = Vec::with_capacity(requested.len());
         let mut total_size = 0_i64;
         let mut composite = Md5::new();
         for (index, (part_number, requested_etag)) in requested.iter().enumerate() {
-            let part = stored_by_number
-                .remove(part_number)
+            let part = stored
+                .find(|part| part.part_number == *part_number)
                 .ok_or_else(|| anyhow!(RequestError::InvalidPart))?;
-            if normalize_etag(&part.etag) != normalize_etag(requested_etag) {
+            let etag = normalize_etag(&part.etag);
+            if etag != normalize_etag(requested_etag) {
                 bail!(RequestError::InvalidPart);
             }
             if index + 1 != requested.len() && part.size < MIN_MULTIPART_PART {
                 bail!(RequestError::EntityTooSmall);
             }
-            let digest = hex::decode(normalize_etag(&part.etag))
+            let mut digest = [0; 16];
+            hex::decode_to_slice(etag, &mut digest)
                 .map_err(|_| anyhow!(RequestError::InvalidPart))?;
-            if digest.len() != 16 {
-                bail!(RequestError::InvalidPart);
-            }
             composite.update(digest);
             total_size = total_size
                 .checked_add(part.size)
@@ -156,6 +148,7 @@ impl Engine {
             ordered.push(part);
         }
         let etag = format!("{:x}-{}", composite.finalize(), requested.len());
+        self.db.load_part_blocks(upload_id, &mut ordered).await?;
         let object = self
             .db
             .publish_upload(

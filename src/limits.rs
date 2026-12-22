@@ -206,6 +206,7 @@ pub struct TransferLimits {
     pub admission: AdmissionController,
     pub bandwidth: BandwidthLimiter,
     pub max_object_size: i64,
+    pub(crate) upload_idle: Duration,
     pub(crate) spool: Arc<SpoolBudget>,
 }
 
@@ -215,6 +216,7 @@ impl TransferLimits {
             admission: AdmissionController::new(config),
             bandwidth: BandwidthLimiter::new(config),
             max_object_size: config.max_object_size,
+            upload_idle: Duration::from_secs(config.upload_idle_timeout_secs),
             spool: Arc::new(SpoolBudget::new(
                 config.max_spool_bytes,
                 retained_spool_bytes,

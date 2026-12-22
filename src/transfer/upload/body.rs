@@ -1,4 +1,5 @@
-use crate::engine::WriteStream;
+use crate::checksum::Checksums;
+use crate::engine::{UploadInput, WriteStream};
 use crate::limits::{TransferDirection, TransferLimits};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
@@ -14,18 +15,16 @@ pub(super) struct UploadBody<'a> {
     expected: Option<i64>,
     limits: &'a TransferLimits,
     digest: Md5,
+    checksums: Checksums,
     pub(super) position: i64,
 }
 
 impl<'a> UploadBody<'a> {
-    pub(super) fn new(
-        source: WriteStream,
-        expected: Option<i64>,
-        limits: &'a TransferLimits,
-    ) -> Self {
+    pub(super) fn new(input: UploadInput, limits: &'a TransferLimits) -> Self {
         Self {
-            source: source.fuse(),
-            expected,
+            source: input.stream.fuse(),
+            expected: input.length,
+            checksums: input.checksums,
             limits,
             pending: Bytes::new(),
             digest: Md5::new(),
@@ -34,8 +33,15 @@ impl<'a> UploadBody<'a> {
     }
 
     pub(super) async fn has_data(&mut self) -> Result<bool> {
-        while self.pending.is_empty() {
-            let Some(frame) = self.source.try_next().await? else {
+        if self.pending.is_empty() {
+            let mut frames = self
+                .source
+                .by_ref()
+                .try_filter(|frame| std::future::ready(!frame.is_empty()));
+            let Some(frame) = tokio::time::timeout(self.limits.upload_idle, frames.try_next())
+                .await
+                .map_err(|_| anyhow!(RequestError::RequestTimeout))??
+            else {
                 if self.expected.is_some_and(|length| self.position != length) {
                     bail!(RequestError::IncompleteBody);
                 }
@@ -56,6 +62,7 @@ impl<'a> UploadBody<'a> {
                 .throttle(TransferDirection::Upload, frame.len(), true)
                 .await?;
             self.digest.update(&frame);
+            self.checksums.update(&frame);
             self.pending = frame;
         }
         Ok(true)
@@ -70,7 +77,9 @@ impl<'a> UploadBody<'a> {
         Ok(Some(self.pending.split_to(len as usize)))
     }
 
-    pub(super) fn etag(self) -> String {
-        format!("{:x}", self.digest.finalize())
+    pub(super) fn etag(self) -> Result<String> {
+        let digest = self.digest.finalize();
+        self.checksums.verify(&digest)?;
+        Ok(format!("{digest:x}"))
     }
 }

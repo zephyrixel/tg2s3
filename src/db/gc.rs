@@ -150,6 +150,31 @@ impl Db {
         Ok(())
     }
 
+    /// Only called under the exclusive startup lock. The upload may resume,
+    /// but no sender can still adopt its unattached, confirmed blocks.
+    pub(super) async fn recover_interrupted_parts(&self) -> Result<()> {
+        loop {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let ids = sqlx::query_scalar::<_, i64>(
+                "UPDATE telegram_blocks SET staging_upload_id = NULL WHERE id IN (
+                     SELECT b.id FROM telegram_blocks b
+                     WHERE b.staging_upload_id IS NOT NULL AND b.state = 'staged'
+                       AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id)
+                       AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = b.id)
+                     LIMIT ?1
+                 ) RETURNING id",
+            )
+            .bind(ID_BATCH as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+            release_blocks(&mut tx, &ids).await?;
+            tx.commit().await?;
+            if ids.len() < ID_BATCH {
+                return Ok(());
+            }
+        }
+    }
+
     /// Discover and release stale IDs in a single transaction. A live upload
     /// or a published reference excludes a block even when it is very old.
     pub(crate) async fn queue_stale_blocks(&self, before: i64, limit: usize) -> Result<usize> {

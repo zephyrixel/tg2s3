@@ -1,13 +1,12 @@
 use crate::model::{
     BlockRef, ObjectCondition, ObjectMetadata, PartRecord, TelegramBackend, UploadRecord,
-    normalize_etag,
 };
 use crate::request_error::RequestError;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::TryStreamExt;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn now() -> i64 {
@@ -203,70 +202,6 @@ pub(super) async fn ensure_blocks_not_queued(
             return Err(anyhow!(RequestError::SlowDown)
                 .context("upload block is pending garbage collection"));
         }
-    }
-    Ok(())
-}
-
-/// Verifies that every part in `parts` still matches the persisted upload
-/// state. Persisted parts absent from `parts` are allowed: S3 permits
-/// completing a multipart upload with a subset of the uploaded parts.
-pub(super) async fn verify_parts_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    upload_id: &str,
-    parts: &[PartRecord],
-) -> Result<()> {
-    let mut expected = HashMap::with_capacity(parts.len());
-    for part in parts {
-        if expected.insert(part.part_number, part).is_some() {
-            bail!(RequestError::InvalidPart);
-        }
-    }
-    let mut blocks = HashMap::with_capacity(parts.len());
-    {
-        let mut rows =
-            sqlx::query("SELECT part_number, size, etag FROM multipart_parts WHERE upload_id = ?1")
-                .bind(upload_id)
-                .fetch(&mut **tx);
-        while let Some(row) = rows.try_next().await? {
-            let number = row.get::<i32, _>("part_number");
-            let Some(part) = expected.remove(&number) else {
-                continue;
-            };
-            if row.get::<i64, _>("size") != part.size
-                || normalize_etag(row.get("etag")) != normalize_etag(&part.etag)
-            {
-                bail!(RequestError::InvalidPart);
-            }
-            blocks.insert(number, part.blocks.iter());
-        }
-    }
-    if !expected.is_empty() {
-        bail!(RequestError::InvalidPart);
-    }
-
-    // Compare in ordinal order without constructing a second block manifest.
-    let mut rows = sqlx::query(
-        "SELECT part_number, block_id, byte_offset, size FROM multipart_part_blocks
-         WHERE upload_id = ?1 ORDER BY part_number, ordinal",
-    )
-    .bind(upload_id)
-    .fetch(&mut **tx);
-    while let Some(row) = rows.try_next().await? {
-        let Some(part) = blocks.get_mut(&row.get::<i32, _>("part_number")) else {
-            continue;
-        };
-        let Some(block) = part.next() else {
-            bail!(RequestError::InvalidPart);
-        };
-        if row.get::<i64, _>("block_id") != block.id
-            || row.get::<i64, _>("byte_offset") != block.offset
-            || row.get::<i64, _>("size") != block.size
-        {
-            bail!(RequestError::InvalidPart);
-        }
-    }
-    if blocks.values().any(|part| part.len() != 0) {
-        bail!(RequestError::InvalidPart);
     }
     Ok(())
 }

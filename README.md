@@ -218,6 +218,11 @@ in-flight transfer limit, shared by all clients. `TG2S3_LIMIT_WAIT_SECS`
 bounds admission waiting. When the global limit is reached, the service
 returns `503 SlowDown` with `Retry-After: 5`.
 
+`TG2S3_UPLOAD_IDLE_TIMEOUT_SECS` (300 by default) limits how long PUT and
+UploadPart wait for the next bytes from the S3 client. An idle request
+returns `408 RequestTimeout` and releases its transfer slot. Rate limiting,
+spooling, and backend writes do not count toward this wait.
+
 `TG2S3_TELEGRAM_TIMEOUT_SECS` (300 by default) bounds inactivity during
 Bot API file transfers. Each upload frame consumed by the HTTP client resets
 the wait for progress. Downloads time out while waiting for headers or the
@@ -244,6 +249,16 @@ DeleteObjects, multipart upload, SigV4, presigned URLs, CORS, and path-style
 routing. `healthz` is a liveness endpoint and `readyz` verifies SQLite
 readiness. Both `/bucket` and `/bucket/` address the bucket. Additional
 slashes in object keys are preserved.
+
+Object and multipart listings support `encoding-type=url`. GET accepts the
+six standard `response-*` header overrides. DeleteObjects checks each
+supplied ETag independently and reports mismatches in the response XML.
+
+PUT and UploadPart validate `Content-MD5`, signed SHA-256 payloads, and
+the CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256 `x-amz-checksum-*` headers
+as data arrives. A mismatch prevents publication. Multipart verification
+is per part. Whole-object multipart checksums and aws-chunked trailers
+are unsupported.
 
 Versioning, ACL, tags, lifecycle, Object Lock, notifications, replication,
 website hosting, and Select remain intentionally unimplemented and return
@@ -306,12 +321,16 @@ as orphans. The worker leaves the separate local Bot API data volume alone.
 
 With the server stopped, `tg2s3 inspect` reports SQLite integrity, bucket
 count, uncertain sends, pending and orphaned blocks, the earliest scheduled
-GC attempt (if any) and retained upload spool bytes.
+GC attempt (if any) and retained upload spool bytes. Inspection requires an
+existing catalog and leaves the data directory unchanged. If SQLite has a
+nonempty write-ahead log, inspection uses temporary disk space for a copy
+of the catalog and log so SQLite can read the latest committed state.
 
 ### Unknown writes and recovery
 
-Opening the catalog recovers interrupted ordinary PUTs, including their
-confirmed blocks. Resumable multipart uploads retain their seven-day lifetime.
+Startup recovers interrupted ordinary PUTs and queues confirmed blocks left
+unattached by interrupted part uploads. Completed parts of resumable
+multipart uploads retain their seven-day lifetime.
 Unknown Telegram sends remain available for investigation.
 
 An identical multipart completion can repeat its original result for the

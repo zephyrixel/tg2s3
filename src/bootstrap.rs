@@ -1,11 +1,18 @@
 use crate::config::Config;
 use crate::db::Db;
-use crate::engine::Engine;
+use crate::engine::{Engine, StorageInspection};
 use crate::model::TelegramBackend;
 use crate::telegram::TelegramClient;
-use anyhow::{Result, bail};
+use anyhow::Result;
 
-pub async fn prepare(config: Config, verify_telegram: bool) -> Result<Engine> {
+pub async fn inspect(config: &Config) -> Result<StorageInspection> {
+    Ok(StorageInspection {
+        catalog: Db::inspect(&config.db_path).await?,
+        spool_bytes: crate::transfer::spool_bytes(&config.data_dir).await?,
+    })
+}
+
+pub async fn prepare(config: Config) -> Result<Engine> {
     tracing::info!(
         data_dir = %config.data_dir.display(),
         database = %config.db_path.display(),
@@ -29,24 +36,14 @@ pub async fn prepare(config: Config, verify_telegram: bool) -> Result<Engine> {
             "checked upload spool volume"
         );
     }
-    let enable_grammers = verify_telegram
-        && (config.telegram_backend == TelegramBackend::Grammers
-            || db.has_backend(TelegramBackend::Grammers).await?);
-    let telegram = if verify_telegram {
-        TelegramClient::connect(&config, enable_grammers).await?
-    } else {
-        TelegramClient::new(&config)?
-    };
-    let integrity = db.integrity_check().await?;
-    if integrity != "ok" {
-        bail!("SQLite integrity check failed: {integrity}");
-    }
-    if verify_telegram {
-        let check = telegram.verify().await?;
-        db.bind_storage(check.bot_id, config.chat_id, config.adopt_legacy_storage)
-            .await?;
-        tracing::info!(chat = %check.title, kind = %check.kind, "Telegram storage chat verified");
-    }
+    db.verify_integrity().await?;
+    let enable_grammers = config.telegram_backend == TelegramBackend::Grammers
+        || db.has_backend(TelegramBackend::Grammers).await?;
+    let telegram = TelegramClient::connect(&config, enable_grammers).await?;
+    let check = telegram.verify().await?;
+    db.bind_storage(check.bot_id, config.chat_id, config.adopt_legacy_storage)
+        .await?;
+    tracing::info!(chat = %check.title, kind = %check.kind, "Telegram storage chat verified");
     for bucket in &config.init_buckets {
         db.create_bucket(bucket).await?;
     }

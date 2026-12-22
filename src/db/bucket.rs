@@ -1,6 +1,7 @@
 use crate::model::{BucketRecord, CorsConfiguration, TelegramBackend};
-use anyhow::{Context, Result};
-use sqlx::Row;
+use crate::request_error::RequestError;
+use anyhow::{Context, Result, bail};
+use sqlx::{Row, Sqlite, Transaction};
 
 use super::Db;
 use super::support::now;
@@ -22,6 +23,21 @@ impl Db {
                 .fetch_one(&self.pool)
                 .await?;
         Ok(exists != 0)
+    }
+
+    /// Check membership after taking the writer lock so a concurrent bucket
+    /// deletion cannot leave an object or configuration behind.
+    pub(super) async fn begin_bucket_write(&self, bucket: &str) -> Result<Transaction<'_, Sqlite>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)")
+                .bind(bucket)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            bail!(RequestError::NoSuchBucket);
+        }
+        Ok(tx)
     }
 
     pub async fn has_backend(&self, backend: TelegramBackend) -> Result<bool> {
@@ -47,19 +63,8 @@ impl Db {
             .collect())
     }
 
-    pub async fn delete_bucket(&self, name: &str) -> Result<Option<bool>> {
-        // WAL cannot upgrade a stale read snapshot to a writer. Take the
-        // write transaction before the existence/condition lookup.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let exists =
-            sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)")
-                .bind(name)
-                .fetch_one(&mut *tx)
-                .await?;
-        if exists == 0 {
-            tx.rollback().await?;
-            return Ok(None);
-        }
+    pub async fn delete_bucket(&self, name: &str) -> Result<()> {
+        let mut tx = self.begin_bucket_write(name).await?;
         let occupied = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM objects WHERE bucket = ?1)
              OR EXISTS(SELECT 1 FROM multipart_uploads WHERE bucket = ?1)",
@@ -68,8 +73,7 @@ impl Db {
         .fetch_one(&mut *tx)
         .await?;
         if occupied != 0 {
-            tx.rollback().await?;
-            return Ok(Some(false));
+            bail!(RequestError::BucketNotEmpty);
         }
         sqlx::query("DELETE FROM bucket_cors WHERE bucket = ?1")
             .bind(name)
@@ -80,7 +84,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Some(true))
+        Ok(())
     }
 
     pub async fn get_bucket_cors(&self, bucket: &str) -> Result<Option<CorsConfiguration>> {
@@ -98,29 +102,29 @@ impl Db {
     pub async fn set_bucket_cors(
         &self,
         bucket: &str,
-        configuration: &CorsConfiguration,
+        configuration: Option<&CorsConfiguration>,
     ) -> Result<()> {
-        let timestamp = now();
-        sqlx::query(
-            "INSERT INTO bucket_cors(bucket, configuration_json, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?3)
-             ON CONFLICT(bucket) DO UPDATE SET
-               configuration_json = excluded.configuration_json,
-               updated_at = excluded.updated_at",
-        )
-        .bind(bucket)
-        .bind(serde_json::to_string(configuration)?)
-        .bind(timestamp)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn delete_bucket_cors(&self, bucket: &str) -> Result<()> {
-        sqlx::query("DELETE FROM bucket_cors WHERE bucket = ?1")
+        let mut tx = self.begin_bucket_write(bucket).await?;
+        if let Some(cors) = configuration {
+            sqlx::query(
+                "INSERT INTO bucket_cors(bucket, configuration_json, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?3)
+                 ON CONFLICT(bucket) DO UPDATE SET
+                   configuration_json = excluded.configuration_json,
+                   updated_at = excluded.updated_at",
+            )
             .bind(bucket)
-            .execute(&self.pool)
+            .bind(serde_json::to_string(cors)?)
+            .bind(now())
+            .execute(&mut *tx)
             .await?;
+        } else {
+            sqlx::query("DELETE FROM bucket_cors WHERE bucket = ?1")
+                .bind(bucket)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }

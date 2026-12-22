@@ -4,10 +4,14 @@ mod attempts;
 mod bucket;
 #[path = "db/gc.rs"]
 mod gc;
+#[path = "db/inspection.rs"]
+mod inspection;
 #[path = "db/multipart.rs"]
 mod multipart;
 #[path = "db/object.rs"]
 mod object;
+#[path = "db/parts.rs"]
+mod parts;
 #[path = "db/read.rs"]
 mod read;
 #[path = "db/support.rs"]
@@ -80,6 +84,7 @@ impl Db {
             gc_ready: Arc::default(),
         };
         db.recover_interrupted_puts().await?;
+        db.recover_interrupted_parts().await?;
         Ok(db)
     }
 
@@ -140,22 +145,6 @@ impl Db {
         &self.pool
     }
 
-    pub async fn integrity_check(&self) -> Result<String> {
-        Ok(sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
-            .fetch_one(&self.pool)
-            .await?)
-    }
-
-    pub(crate) async fn stats(&self) -> Result<CatalogStats> {
-        Ok(sqlx::query_as(
-            "SELECT (SELECT count(*) FROM buckets) AS buckets,
-                    (SELECT count(*) FROM telegram_upload_attempts WHERE state = 'unknown') AS unknown_upload_attempts,
-                    (SELECT count(*) FROM gc_queue WHERE state = 'pending') AS gc_pending,
-                    (SELECT count(*) FROM gc_queue WHERE state = 'orphan') AS gc_orphans,
-                    (SELECT min(next_attempt) FROM gc_queue WHERE state = 'pending') AS gc_next_attempt"
-        ).fetch_one(&self.pool).await?)
-    }
-
     /// Cheap readiness probe; unlike `integrity_check` it does not scan the
     /// whole database and is safe to call at probe frequency.
     pub async fn ping(&self) -> Result<()> {
@@ -181,8 +170,7 @@ fn lock_database(path: &Path) -> Result<File> {
         }
         Err(error) => return Err(error.into()),
     };
-    let mut marker = path.into_os_string();
-    marker.push(".tg2s3.lock");
+    let marker = sidecar(&path, ".tg2s3.lock");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -192,4 +180,10 @@ fn lock_database(path: &Path) -> Result<File> {
     file.try_lock()
         .context("another tg2s3 process owns this database or its lock is unavailable")?;
     Ok(file)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }

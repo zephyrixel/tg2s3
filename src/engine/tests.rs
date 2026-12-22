@@ -277,6 +277,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         upload_concurrency: 2,
         download_concurrency: 2,
         telegram_timeout_secs: 300,
+        upload_idle_timeout_secs: 300,
         grammers_api_id: None,
         grammers_api_hash: None,
         grammers_session_path: directory.path().join("grammers.session.sqlite3"),
@@ -334,9 +335,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
                 .put_object(
                     "bucket",
                     "streamed",
-                    Box::pin(body_stream.map_err(anyhow::Error::from)),
+                    UploadInput::new(Box::pin(body_stream.map_err(anyhow::Error::from)), Some(8)),
                     ObjectMetadata::default(),
-                    Some(8),
                     ObjectCondition::default(),
                 )
                 .await
@@ -353,9 +353,11 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .put_object(
             "bucket",
             "spooled",
-            write_bytes(Bytes::from_static(b"unknown length body")),
+            UploadInput::new(
+                write_bytes(Bytes::from_static(b"unknown length body")),
+                None,
+            ),
             ObjectMetadata::default(),
-            None,
             ObjectCondition::default(),
         )
         .await?;
@@ -368,9 +370,11 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .put_object(
             "bucket",
             "file",
-            write_bytes(Bytes::copy_from_slice(data)),
+            UploadInput::new(
+                write_bytes(Bytes::copy_from_slice(data)),
+                Some(data.len() as i64),
+            ),
             ObjectMetadata::default(),
-            Some(data.len() as i64),
             ObjectCondition::default(),
         )
         .await?;
@@ -476,7 +480,20 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     ] {
         assert_eq!(request.send().await?.status(), StatusCode::NOT_IMPLEMENTED);
     }
-    assert_eq!(client.get(&endpoint).send().await?.bytes().await?, "abcdef");
+    let batch = client
+        .post(format!("http://{s3_address}/bucket?delete"))
+        .body("<Delete><Object><Key>http-key</Key><ETag>stale</ETag></Object></Delete>")
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(batch.contains("<Code>PreconditionFailed</Code>"));
+    let kept = client
+        .get(format!("{endpoint}?response-content-type=text%2Fplain"))
+        .send()
+        .await?;
+    assert_eq!(kept.headers()["content-type"], "text/plain");
+    assert_eq!(kept.bytes().await?, "abcdef");
 
     // aws-chunked streaming payloads carry chunk framing and must be rejected
     // instead of stored verbatim.
@@ -515,9 +532,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
                 .put_object(
                     "bucket",
                     "raced-create",
-                    Box::pin(source),
+                    UploadInput::new(Box::pin(source), Some(5)),
                     ObjectMetadata::default(),
-                    Some(5),
                     ObjectCondition {
                         if_none_match: Some("*".to_string()),
                         ..ObjectCondition::default()
@@ -640,14 +656,15 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     }
     let grouped_page = client
         .get(format!(
-            "http://{s3_address}/bucket?list-type=2&prefix=lst%2F&delimiter=%2F&max-keys=2"
+            "http://{s3_address}/bucket?list-type=2&prefix=lst%2F&delimiter=%2F&max-keys=2&encoding-type=url"
         ))
         .send()
         .await?
         .text()
         .await?;
-    assert!(grouped_page.contains("<Prefix>lst/a/</Prefix>"));
-    assert!(grouped_page.contains("<Prefix>lst/b/</Prefix>"));
+    assert!(grouped_page.contains("<EncodingType>url</EncodingType>"));
+    assert!(grouped_page.contains("<Prefix>lst%2Fa%2F</Prefix>"));
+    assert!(grouped_page.contains("<Prefix>lst%2Fb%2F</Prefix>"));
     assert!(grouped_page.contains("<IsTruncated>true</IsTruncated>"));
     let grouped_token = grouped_page
         .split("<NextContinuationToken>")
@@ -1025,6 +1042,19 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let mismatch = put("not-same").await?;
     assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
     assert!(mismatch.text().await?.contains("XAmzContentSHA256Mismatch"));
+    for (name, value) in [
+        ("content-md5", "AAAAAAAAAAAAAAAAAAAAAA=="),
+        ("x-amz-checksum-crc32", "AAAAAA=="),
+    ] {
+        let mismatch = client
+            .put(&signed_endpoint)
+            .header(name, value)
+            .body("changed")
+            .send()
+            .await?;
+        assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+        assert!(mismatch.text().await?.contains("<Code>BadDigest</Code>"));
+    }
     assert_eq!(
         client
             .delete(&signed_endpoint)
@@ -1039,6 +1069,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         "expected"
     );
 
+    // Digest failure can leave confirmed blocks queued for collection.
+    engine.run_gc(100).await?;
     let pinned = engine
         .open_read("bucket", "content-check", |head| Ok(0..head.size))
         .await?;
