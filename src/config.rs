@@ -1,4 +1,4 @@
-use crate::model::{CorsConfiguration, TelegramBackend};
+use crate::model::{CorsConfiguration, CorsRule, TelegramBackend};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use std::{net::SocketAddr, path::PathBuf};
@@ -322,7 +322,8 @@ impl ConfigArgs {
         for bucket in &init_buckets {
             validate_bucket_name(bucket)?;
         }
-        let cors = CorsConfiguration {
+        let rule = CorsRule {
+            id: None,
             allowed_origins: split_list(&self.cors_allowed_origins),
             allowed_methods: split_list(&self.cors_allowed_methods)
                 .into_iter()
@@ -330,9 +331,10 @@ impl ConfigArgs {
                 .collect(),
             allowed_headers: split_list(&self.cors_allowed_headers),
             expose_headers: split_list(&self.cors_expose_headers),
-            max_age_seconds: self.cors_max_age,
+            max_age_seconds: Some(self.cors_max_age),
         };
-        validate_cors(&cors)?;
+        validate_cors(&rule)?;
+        let cors = CorsConfiguration { rules: vec![rule] };
         let telegram_api_url = normalize_telegram_api_url(&self.telegram_api_url)?;
         let public_host = normalize_public_host(self.public_host)?;
         let grammers_session_path = self
@@ -439,7 +441,7 @@ pub fn validate_bucket_name(bucket: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_cors(cors: &CorsConfiguration) -> Result<()> {
+fn validate_cors(cors: &CorsRule) -> Result<()> {
     if cors.allowed_origins.is_empty()
         || cors.allowed_methods.is_empty()
         || cors.allowed_headers.is_empty()
@@ -506,7 +508,7 @@ mod tests {
         };
         let config = args.clone().into_config(false, false)?;
         assert_eq!(config.init_buckets, ["A", "cloudreve"]);
-        assert_eq!(config.cors.allowed_origins, ["*"]);
+        assert_eq!(config.cors.rules[0].allowed_origins, ["*"]);
         assert_eq!(config.region, "us-east-1");
         let mut grammers = args.clone();
         grammers.telegram_backend = "grammers".to_string();

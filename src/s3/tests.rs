@@ -17,6 +17,8 @@ fn parses_full_suffix_and_open_ranges() -> Result<()> {
 #[test]
 fn etag_conditions_take_precedence_over_date_conditions() -> Result<()> {
     let object = ObjectHead {
+        generation: String::new(),
+        part: None,
         id: 1,
         size: 0,
         etag: "current".to_string(),
@@ -73,8 +75,7 @@ async fn serializes_standard_s3_error_root() -> Result<()> {
     );
     let body = to_bytes(response.into_body(), 1024 * 1024).await?;
     let body = std::str::from_utf8(&body)?;
-    assert!(body.contains("<Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"));
-    assert!(!body.contains("<ErrorXml"));
+    assert!(body.contains("<Error><Code>SignatureDoesNotMatch</Code>"));
     Ok(())
 }
 
@@ -88,6 +89,8 @@ fn serializes_s3_multipart_and_location_roots() -> Result<()> {
     assert!(initiate.starts_with("<InitiateMultipartUploadResult>"));
 
     let complete = to_string(&CompleteMultipartResult {
+        checksum: None,
+        checksum_type: None,
         location: "/bucket/key".to_string(),
         bucket: "bucket".to_string(),
         key: "key".to_string(),
@@ -147,25 +150,43 @@ async fn not_modified_responses_have_no_body() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn detects_streaming_sigv4_payloads() {
+#[tokio::test]
+async fn verifies_fragmented_aws_chunks_through_the_end_of_the_trailer() -> Result<()> {
+    use futures_util::{TryStreamExt, stream};
     let mut headers = HeaderMap::new();
-    assert!(!is_streaming_payload(&headers));
+    headers.insert(header::CONTENT_ENCODING, "aws-chunked, gzip".parse()?);
     headers.insert(
         "x-amz-content-sha256",
-        HeaderValue::from_static("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER".parse()?,
     );
-    assert!(is_streaming_payload(&headers));
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_ENCODING,
-        HeaderValue::from_static("aws-chunked, gzip"),
+    headers.insert("x-amz-trailer", "x-amz-checksum-crc32".parse()?);
+    headers.insert("x-amz-decoded-content-length", "9".parse()?);
+    assert_eq!(
+        metadata_from_headers(&headers).content_encoding.as_deref(),
+        Some("gzip")
     );
-    assert!(is_streaming_payload(&headers));
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    assert!(!is_streaming_payload(&headers));
+    let decode = async |suffix: &str| {
+        let framed = format!("3\r\n123\r\n6\r\n456789\r\n0\r\nx-amz-checksum-crc32:{suffix}");
+        let frames = framed
+            .into_bytes()
+            .into_iter()
+            .map(|b| Ok::<_, std::io::Error>(vec![b]));
+        let mut input =
+            body::upload_input(&headers, Body::from_stream(stream::iter(frames)), None)?;
+        assert_eq!(input.length, Some(9));
+        while let Some(data) = input.stream.try_next().await? {
+            input.checksums.update(&data);
+        }
+        input.checksums.verify(&[])
+    };
+    assert_eq!(decode("y/Q5Jg==\r\n\r\n").await?.unwrap().value, "y/Q5Jg==");
+    assert_eq!(
+        classify(&decode("AAAAAA==\r\n\r\n").await.unwrap_err()),
+        Some(RequestError::BadDigest)
+    );
+    assert!(decode("y/Q5Jg==\r\n").await.is_err());
+    assert!(decode("y/Q5Jg==\r\n\r\nextra").await.is_err());
+    Ok(())
 }
 
 #[test]

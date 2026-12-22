@@ -1,10 +1,12 @@
 use super::Db;
 use super::support::{block_from_row, load_object_blocks_tx, parse_metadata};
-use crate::model::{BlockRef, ObjectHead, validate_coverage};
+use crate::checksum::Checksum;
+use crate::model::{BlockRef, ObjectHead, StoredPart, validate_coverage};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, ensure};
 use futures_util::TryStreamExt;
 use sqlx::{Executor, Row, Sqlite};
+use sqlx::{sqlite::SqliteRow, types::Json};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
@@ -43,54 +45,133 @@ pub(crate) struct ObjectRead {
     pub pin: Arc<HashSet<i64>>,
 }
 
+fn stored_part(row: &SqliteRow) -> Result<StoredPart> {
+    Ok(StoredPart {
+        number: row.get("part_number"),
+        offset: row.get("byte_offset"),
+        size: row.get("part_size"),
+        etag: row.get("part_etag"),
+        checksum: row
+            .try_get::<Option<Json<Checksum>>, _>("checksum_json")?
+            .map(|c| c.0),
+    })
+}
+
 async fn head<'c>(
     connection: impl Executor<'c, Database = Sqlite>,
     bucket: &str,
     key: &str,
+    part_number: Option<i32>,
 ) -> Result<ObjectHead> {
     let row = sqlx::query(
-        "SELECT id, size, etag, metadata_json, modified_at
-         FROM objects WHERE bucket = ?1 AND object_key = ?2",
+        "SELECT o.id, o.generation, o.size, o.etag, o.metadata_json, o.modified_at,
+                p.part_number, p.byte_offset, p.size AS part_size, p.etag AS part_etag, p.checksum_json
+         FROM objects o LEFT JOIN object_parts p ON p.object_id = o.id AND p.part_number = ?3
+         WHERE o.bucket = ?1 AND o.object_key = ?2",
     )
     .bind(bucket)
     .bind(key)
+    .bind(part_number)
     .fetch_optional(connection)
     .await?
     .ok_or_else(|| anyhow!(RequestError::NoSuchKey))?;
     let size = row.get("size");
     ensure!(size >= 0, "object storage layout is invalid");
+    let metadata = parse_metadata(row.get("metadata_json"))?;
+    let part = match part_number {
+        None => None,
+        Some(_) if row.get::<Option<i32>, _>("part_number").is_some() => Some(stored_part(&row)?),
+        // Older catalogs retained only the multipart ETag, with no boundaries.
+        Some(_) if metadata.part_count.is_none() && row.get::<&str, _>("etag").contains('-') => {
+            return Err(RequestError::NotImplemented.into());
+        }
+        Some(1) if metadata.part_count.is_none() => None,
+        Some(_) => return Err(RequestError::InvalidRange.into()),
+    };
     Ok(ObjectHead {
+        generation: row.get("generation"),
+        part,
         id: row.get("id"),
         size,
         etag: row.get("etag"),
-        metadata: parse_metadata(row.get("metadata_json"))?,
+        metadata,
         modified_at: row.get("modified_at"),
     })
 }
 
 impl Db {
-    pub(crate) async fn object_head(&self, bucket: &str, key: &str) -> Result<ObjectHead> {
-        head(&self.pool, bucket, key).await
+    pub(crate) async fn object_head(
+        &self,
+        bucket: &str,
+        key: &str,
+        part: Option<i32>,
+    ) -> Result<ObjectHead> {
+        head(&self.pool, bucket, key, part).await
+    }
+
+    pub(crate) async fn matching_part(
+        &self,
+        object: i64,
+        offset: i64,
+        size: i64,
+    ) -> Result<Option<StoredPart>> {
+        let row = sqlx::query(
+            "SELECT part_number, byte_offset, size AS part_size, etag AS part_etag, checksum_json
+             FROM object_parts WHERE object_id = ?1 AND byte_offset = ?2 AND size = ?3",
+        )
+        .bind(object)
+        .bind(offset)
+        .bind(size)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(stored_part).transpose()
+    }
+
+    pub(crate) async fn object_attributes(
+        &self,
+        bucket: &str,
+        key: &str,
+        marker: i32,
+        limit: usize,
+    ) -> Result<(ObjectHead, Vec<StoredPart>)> {
+        let mut tx = self.pool.begin().await?;
+        let head = head(&mut *tx, bucket, key, None).await?;
+        let mut parts = Vec::new();
+        if head.metadata.part_count.is_some() && limit != 0 {
+            let mut rows = sqlx::query(
+                "SELECT part_number, byte_offset, size AS part_size, etag AS part_etag, checksum_json
+                 FROM object_parts WHERE object_id = ?1 AND part_number > ?2 ORDER BY part_number LIMIT ?3",
+            ).bind(head.id).bind(marker).bind(limit as i64).fetch(&mut *tx);
+            while let Some(row) = rows.try_next().await? {
+                parts.push(stored_part(&row)?);
+            }
+        }
+        tx.commit().await?;
+        Ok((head, parts))
     }
 
     pub(crate) async fn pin_object(
         &self,
         bucket: &str,
         key: &str,
+        part: Option<i32>,
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<ObjectRead> {
         let _opening = self.reads.gate.read().await;
         let mut tx = self.pool.begin().await?;
-        let head = head(&mut *tx, bucket, key).await?;
+        let head = head(&mut *tx, bucket, key, part).await?;
         let range = select(&head)?;
-        let blocks = if range == (0..head.size) {
+        let blocks = if range.is_empty() {
+            Vec::new()
+        } else if range == (0..head.size) {
             load_object_blocks_tx(&mut tx, head.id).await?
         } else {
             // Seek to the preceding start offset so a range inside a block
             // includes that block without scanning earlier ones.
             let mut rows = sqlx::query(
                 "SELECT b.id, ob.ordinal, ob.byte_offset, ob.size, b.chat_id, b.message_id,
-                        b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date
+                        b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
+                        ob.document_offset, b.size AS document_size
                  FROM object_blocks ob JOIN telegram_blocks b ON b.id = ob.block_id
                  WHERE ob.object_id = ?1 AND ob.byte_offset >= (
                      SELECT MAX(byte_offset) FROM object_blocks

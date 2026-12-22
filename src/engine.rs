@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore};
 
 mod bucket;
+mod completion;
+mod copy;
 mod download;
 mod gc;
 mod multipart;

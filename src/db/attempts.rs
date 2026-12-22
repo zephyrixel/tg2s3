@@ -95,7 +95,7 @@ async fn insert_staged_block(
         "INSERT INTO telegram_blocks
          (chat_id, message_id, backend, document_id, file_id, file_unique_id, size, message_date,
           ref_count, state, created_at, staging_upload_id)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 'staged', ?9, ?10) RETURNING id",
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 'staged', ?9, ?10) RETURNING id",
     )
     .bind(block.chat_id)
     .bind(block.message_id)

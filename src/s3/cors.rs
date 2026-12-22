@@ -1,105 +1,137 @@
 use super::target::Target;
-use super::xml::{CorsConfigurationXml, xml_response};
+use super::xml::xml_response;
 use super::{AppState, empty_response, insert_header};
-use crate::model::CorsConfiguration;
+use crate::model::{CorsConfiguration, CorsRule};
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, ensure};
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderName, Method, StatusCode, header, request::Parts};
 use axum::response::Response;
-use quick_xml::de::from_str;
+use quick_xml::de::from_reader;
 
-async fn effective_cors(
-    state: &AppState,
-    uri: &Uri,
-    headers: &HeaderMap,
-) -> Result<CorsConfiguration> {
-    let target = Target::parse(uri, headers, state.public_host.as_deref())?;
-    let Some(bucket) = target.bucket else {
-        return Ok(state.cors.clone());
+fn matches_pattern(pattern: &str, value: &str) -> bool {
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return pattern.eq_ignore_ascii_case(value);
     };
-    Ok(state
-        .engine
-        .cors_override(&bucket)
-        .await?
-        .unwrap_or_else(|| state.cors.clone()))
+    value.len() >= prefix.len() + suffix.len()
+        && value
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        && value
+            .get(value.len() - suffix.len()..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+}
+
+fn select_rule<'a>(
+    rules: &'a [CorsRule],
+    origin: &str,
+    method: &str,
+    headers: &[&str],
+) -> Option<&'a CorsRule> {
+    rules.iter().find(|rule| {
+        rule.allowed_origins
+            .iter()
+            .any(|o| matches_pattern(o, origin))
+            && rule.allowed_methods.iter().any(|m| m == method)
+            && headers
+                .iter()
+                .all(|h| rule.allowed_headers.iter().any(|p| matches_pattern(p, h)))
+    })
 }
 
 pub(super) async fn apply_cors(
     state: &AppState,
-    uri: &Uri,
-    request_headers: &HeaderMap,
+    request: &Parts,
     mut response: Response,
 ) -> Response {
-    let Some(origin) = request_headers
-        .get("origin")
-        .and_then(|value| value.to_str().ok())
-    else {
+    let headers = &request.headers;
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return response;
     };
-    let Ok(cors) = effective_cors(state, uri, request_headers).await else {
-        return response;
+    let preflight = request.method == Method::OPTIONS;
+    let method = if preflight {
+        headers
+            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+    } else {
+        request.method.as_str()
     };
-    let origin_allowed = cors
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(origin));
-    if !origin_allowed {
-        return response;
+    let mut requested = Vec::new();
+    if preflight {
+        for value in headers.get_all(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+            let Ok(value) = value.to_str() else {
+                return empty_response(StatusCode::BAD_REQUEST);
+            };
+            for name in value.split(',').map(str::trim) {
+                if HeaderName::from_bytes(name.as_bytes()).is_err() {
+                    return empty_response(StatusCode::BAD_REQUEST);
+                }
+                requested.push(name);
+            }
+        }
     }
-    let allow_origin = if cors.allowed_origins.iter().any(|allowed| allowed == "*") {
+    let Ok(target) = Target::parse(&request.uri, headers, state.public_host.as_deref()) else {
+        return response;
+    };
+    let config = match target.bucket {
+        Some(bucket) => match state.engine.cors_override(&bucket).await {
+            Ok(config) => config,
+            Err(_) => return response,
+        },
+        None => None,
+    };
+    let rules = &config.as_ref().unwrap_or(&state.cors).rules;
+    let vary = if preflight {
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+    } else {
+        "Origin"
+    };
+    insert_header(response.headers_mut(), header::VARY, vary);
+    let Some(rule) = select_rule(rules, origin, method, &requested) else {
+        if preflight {
+            *response.status_mut() = StatusCode::FORBIDDEN;
+        }
+        return response;
+    };
+    let allow_origin = if rule.allowed_origins.iter().any(|o| o == "*") {
         "*"
     } else {
         origin
     };
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Allow-Origin",
-        allow_origin,
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Allow-Methods",
-        &allow_methods(&cors).join(", "),
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Allow-Headers",
-        &cors.allowed_headers.join(", "),
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Expose-Headers",
-        &cors.expose_headers.join(", "),
-    );
-    insert_header(
-        response.headers_mut(),
-        "Access-Control-Max-Age",
-        &cors.max_age_seconds.to_string(),
-    );
-    insert_header(response.headers_mut(), header::VARY, "Origin");
-    response
-}
-
-fn allow_methods(cors: &CorsConfiguration) -> Vec<String> {
-    let mut methods = cors.allowed_methods.clone();
-    if !methods
-        .iter()
-        .any(|method| method.eq_ignore_ascii_case("OPTIONS"))
-    {
-        methods.push("OPTIONS".to_string());
+    let output = response.headers_mut();
+    insert_header(output, header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+    if preflight {
+        insert_header(
+            output,
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            &rule.allowed_methods.join(", "),
+        );
+        if !requested.is_empty() {
+            insert_header(
+                output,
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                &requested.join(", "),
+            );
+        }
+        if let Some(seconds) = rule.max_age_seconds {
+            insert_header(output, header::ACCESS_CONTROL_MAX_AGE, &seconds.to_string());
+        }
     }
-    methods
+    if !rule.expose_headers.is_empty() {
+        insert_header(
+            output,
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            &rule.expose_headers.join(", "),
+        );
+    }
+    response
 }
 
 pub(super) async fn get_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
     state.engine.require_bucket(bucket).await?;
-    let configuration = state
-        .engine
-        .cors_override(bucket)
-        .await?
-        .unwrap_or_else(|| state.cors.clone());
-    xml_response(CorsConfigurationXml::from(&configuration))
+    let configuration = state.engine.cors_override(bucket).await?;
+    xml_response(configuration.as_ref().unwrap_or(&state.cors))
 }
 
 pub(super) async fn put_bucket_cors(
@@ -107,11 +139,34 @@ pub(super) async fn put_bucket_cors(
     bucket: &str,
     body: Body,
 ) -> Result<Response> {
-    let bytes = to_bytes(body, 1024 * 1024).await?;
-    let xml: CorsConfigurationXml =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!(RequestError::MalformedXML))?)
-            .map_err(|_| anyhow!(RequestError::MalformedXML))?;
-    let configuration = xml.into_configuration()?;
+    let bytes = to_bytes(body, 1024 * 1024)
+        .await
+        .map_err(|_| RequestError::InvalidRequest)?;
+    let mut configuration: CorsConfiguration =
+        from_reader(bytes.as_ref()).map_err(|_| RequestError::MalformedXML)?;
+    ensure!(
+        (1..=100).contains(&configuration.rules.len()),
+        RequestError::InvalidRequest
+    );
+    for rule in &mut configuration.rules {
+        ensure!(
+            !rule.allowed_origins.is_empty() && !rule.allowed_methods.is_empty(),
+            RequestError::InvalidRequest
+        );
+        for method in &mut rule.allowed_methods {
+            method.make_ascii_uppercase();
+            ensure!(
+                matches!(method.as_str(), "GET" | "PUT" | "POST" | "DELETE" | "HEAD"),
+                RequestError::InvalidRequest
+            );
+        }
+        for pattern in rule.allowed_headers.iter().chain(&rule.allowed_origins) {
+            ensure!(
+                !pattern.is_empty() && pattern.matches('*').count() <= 1,
+                RequestError::InvalidRequest
+            );
+        }
+    }
     state.engine.set_cors(bucket, Some(&configuration)).await?;
     Ok(empty_response(StatusCode::OK))
 }

@@ -1,3 +1,4 @@
+use crate::checksum::{Checksum, ChecksumSpec};
 use crate::model::{
     MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord, UploadListing,
     UploadRecord, key_successor,
@@ -5,12 +6,13 @@ use crate::model::{
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
 use sqlx::Row;
+use sqlx::types::Json;
 use uuid::Uuid;
 
 use super::Db;
-use super::parts::{release_unused_blocks, verify_parts_tx};
+use super::parts::{record_object_parts, verify_parts_tx};
 use super::support::{
-    ensure_blocks_not_queued, insert_object_blocks, now, release_blocks, remove_existing_object,
+    ensure_blocks_not_queued, insert_object_blocks, now, queue_unattached, remove_existing_object,
     upload_from_row, validate_parts_layout,
 };
 
@@ -54,34 +56,46 @@ impl Db {
         upload: &str,
         marker: i32,
         limit: usize,
-    ) -> Result<Vec<PartListing>> {
+    ) -> Result<(Option<ChecksumSpec>, Vec<PartListing>)> {
         // A left join preserves an existing empty upload, while a missing
         // upload still yields no rows. No block data is read for listing.
         let rows = sqlx::query(
-            "SELECT p.part_number, p.size, p.etag, COALESCE(p.modified_at, u.created_at) AS modified_at
+            "SELECT p.part_number, p.size, p.etag, p.checksum_json,
+                    json_extract(u.metadata_json, '$.checksum_spec') AS spec,
+                    COALESCE(p.modified_at, u.created_at) AS modified_at
              FROM multipart_uploads u LEFT JOIN multipart_parts p
                ON p.upload_id = u.upload_id AND p.part_number > ?4
              WHERE u.upload_id = ?1 AND u.bucket = ?2 AND u.object_key = ?3
                AND u.kind = 'multipart'
              ORDER BY p.part_number LIMIT ?5",
         )
-        .bind(upload).bind(bucket).bind(key).bind(marker).bind(i64::try_from(limit.max(1))?)
-        .fetch_all(&self.pool).await?;
-        if rows.is_empty() {
-            bail!(RequestError::NoSuchUpload);
-        }
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| {
-                let number: Option<i32> = row.get("part_number");
-                number.map(|number| PartListing {
+        .bind(upload)
+        .bind(bucket)
+        .bind(key)
+        .bind(marker)
+        .bind(i64::try_from(limit.max(1))?)
+        .fetch_all(&self.pool)
+        .await?;
+        let spec = rows
+            .first()
+            .ok_or(RequestError::NoSuchUpload)?
+            .try_get::<Option<Json<ChecksumSpec>>, _>("spec")?
+            .map(|s| s.0);
+        let mut parts = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(number) = row.get::<Option<i32>, _>("part_number") {
+                parts.push(PartListing {
                     number,
                     size: row.get("size"),
                     etag: row.get("etag"),
                     modified_at: row.get("modified_at"),
-                })
-            })
-            .collect())
+                    checksum: row
+                        .try_get::<Option<Json<Checksum>>, _>("checksum_json")?
+                        .map(|c| c.0),
+                });
+            }
+        }
+        Ok((spec, parts))
     }
 
     pub(crate) async fn scan_multipart_uploads(
@@ -141,7 +155,7 @@ impl Db {
         etag: &str,
         parts: Vec<PartRecord>,
         condition: &ObjectCondition,
-        completion_fingerprint: Option<&str>,
+        completion: Option<(&str, Option<Checksum>)>,
     ) -> Result<Option<ObjectRecord>> {
         if validate_parts_layout(&parts)? != size {
             bail!("object storage layout is invalid");
@@ -166,8 +180,14 @@ impl Db {
         ensure_blocks_not_queued(&mut tx, &block_ids).await?;
         let bucket: String = upload.get("bucket");
         let key: String = upload.get("object_key");
-        let metadata_json: String = upload.get("metadata_json");
-        let metadata = serde_json::from_str(&metadata_json)?;
+        let mut metadata = super::support::parse_metadata(upload.get("metadata_json"))?;
+        metadata.checksum_spec = None;
+        if let Some((_, checksum)) = &completion {
+            metadata.part_count = Some(parts.len());
+            metadata.checksum = checksum.clone();
+        } else {
+            metadata.checksum = parts.first().and_then(|part| part.checksum.clone());
+        }
         let generation = Uuid::new_v4().simple().to_string();
         let created_at: i64 = upload.get("created_at");
         let released = remove_existing_object(&mut tx, &bucket, &key, condition)
@@ -184,13 +204,16 @@ impl Db {
         .bind(&key)
         .bind(size)
         .bind(etag)
-        .bind(metadata_json)
+        .bind(serde_json::to_string(&metadata)?)
         .bind(created_at)
         .bind(modified_at)
         .bind(&generation)
         .fetch_one(&mut *tx)
         .await?;
         let object_id: i64 = object_row.get("id");
+        if completion.is_some() {
+            record_object_parts(&mut tx, object_id, &parts).await?;
+        }
         let mut offset = 0_i64;
         let mut blocks = Vec::with_capacity(block_ids.len());
         for mut block in parts.into_iter().flat_map(|part| part.blocks) {
@@ -200,25 +223,11 @@ impl Db {
             blocks.push(block);
         }
         insert_object_blocks(&mut tx, object_id, &blocks).await?;
-        sqlx::query(
-            "UPDATE telegram_blocks SET ref_count = MAX(1, ref_count), state = 'committed'
-                     WHERE id IN (SELECT block_id FROM object_blocks WHERE object_id = ?1)",
-        )
-        .bind(object_id)
-        .execute(&mut *tx)
-        .await?;
-
-        // Completing a subset of the uploaded parts releases the rest.
-        let unused = if has_unused {
-            release_unused_blocks(&mut tx, upload_id, object_id).await?
-        } else {
-            0
-        };
-        if let Some(fingerprint) = completion_fingerprint {
+        if let Some((fingerprint, checksum)) = completion {
             sqlx::query(
                 "INSERT INTO multipart_receipts
-                 (upload_id,bucket,object_key,fingerprint,etag,completed_at)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
+                 (upload_id,bucket,object_key,fingerprint,etag,completed_at,checksum_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
             )
             .bind(upload_id)
             .bind(&bucket)
@@ -226,6 +235,7 @@ impl Db {
             .bind(fingerprint)
             .bind(etag)
             .bind(modified_at)
+            .bind(checksum.map(Json))
             .execute(&mut *tx)
             .await?;
         }
@@ -246,7 +256,7 @@ impl Db {
             modified_at,
             blocks,
         };
-        self.released(released + unused);
+        self.released(released + usize::from(has_unused));
         Ok(Some(object))
     }
 
@@ -257,8 +267,8 @@ impl Db {
         key: &str,
         fingerprint: &str,
     ) -> Result<Option<MultipartCompletion>> {
-        let etag = sqlx::query_scalar::<_, String>(
-            "SELECT etag FROM multipart_receipts
+        let receipt = sqlx::query_as::<_, (String, Option<Json<Checksum>>)>(
+            "SELECT etag, checksum_json FROM multipart_receipts
              WHERE upload_id = ?1 AND bucket = ?2 AND object_key = ?3 AND fingerprint = ?4",
         )
         .bind(upload_id)
@@ -267,7 +277,8 @@ impl Db {
         .bind(fingerprint)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(etag.map(|etag| MultipartCompletion {
+        Ok(receipt.map(|(etag, checksum)| MultipartCompletion {
+            checksum: checksum.map(|c| c.0),
             bucket: bucket.to_string(),
             key: key.to_string(),
             etag,
@@ -294,17 +305,19 @@ impl Db {
     pub async fn abort_upload(&self, upload_id: &str) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let ids = sqlx::query_scalar::<_, i64>(
-            "SELECT block_id FROM multipart_part_blocks WHERE upload_id = ?1
-             UNION SELECT id FROM telegram_blocks WHERE staging_upload_id = ?1 AND state = 'staged'",
-        ).bind(upload_id).fetch_all(&mut *tx).await?;
+            "SELECT id FROM telegram_blocks WHERE staging_upload_id = ?1 AND state = 'staged'",
+        )
+        .bind(upload_id)
+        .fetch_all(&mut *tx)
+        .await?;
         let removed = sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = ?1")
             .bind(upload_id)
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        release_blocks(&mut tx, &ids).await?;
+        queue_unattached(&mut tx, &ids).await?;
         tx.commit().await?;
-        self.released(ids.len());
+        self.released(ids.len() + removed as usize);
         Ok(removed != 0)
     }
 }

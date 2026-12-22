@@ -4,12 +4,15 @@ use super::xml::{
     DeleteResult, DeletedXml, ListMultipartUploadsResult, ListPartsResult, PartXml, UploadXml,
     xml_response,
 };
+use super::{body, headers};
 use super::{format_time, query_value, quoted};
 use crate::engine::Engine;
+use crate::model::{CompletionRequest, RequestedPart};
 use crate::model::{MultipartSearch, ObjectCondition, normalize_etag};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use axum::body::{Body, to_bytes};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use quick_xml::de::from_str;
 
@@ -19,6 +22,7 @@ pub(super) async fn complete_multipart(
     key: &str,
     upload_id: &str,
     body: Body,
+    headers: &HeaderMap,
     condition: &ObjectCondition,
 ) -> Result<Response> {
     let bytes = to_bytes(body, 2 * 1024 * 1024).await?;
@@ -28,13 +32,27 @@ pub(super) async fn complete_multipart(
     let requested = request
         .parts
         .into_iter()
-        .map(|part| (part.part_number, normalize_etag(&part.etag)))
+        .map(|part| RequestedPart {
+            number: part.part_number,
+            etag: normalize_etag(&part.etag),
+            checksum: part.checksum.map(|c| c.into_pair()),
+        })
         .collect::<Vec<_>>();
+    let request = CompletionRequest {
+        parts: requested,
+        checksum: body::checksum_value(headers)?,
+        kind: headers::checksum_kind(headers)?,
+        size: headers::single(headers, "x-amz-mp-object-size")?
+            .map(|s| s.parse().map_err(|_| RequestError::InvalidArgument))
+            .transpose()?,
+    };
     let object = engine
-        .complete_multipart(bucket, key, upload_id, &requested, condition)
+        .complete_multipart(bucket, key, upload_id, &request, condition)
         .await?;
     let location = format!("/{}/{}", object.bucket, object.key);
     xml_response(CompleteMultipartResult {
+        checksum_type: object.checksum.as_ref().map(|c| c.spec.kind.name()),
+        checksum: object.checksum.map(Into::into),
         bucket: object.bucket,
         key: object.key,
         etag: quoted(&object.etag),
@@ -62,12 +80,14 @@ pub(super) async fn list_parts(
         .transpose()?
         .unwrap_or_default();
     let max_parts = page_limit(query, "max-parts")?;
-    let mut parts = engine
+    let (spec, mut parts) = engine
         .list_parts(bucket, key, upload_id, marker, max_parts)
         .await?;
     let is_truncated = parts.len() > max_parts;
     parts.truncate(max_parts);
     xml_response(ListPartsResult {
+        checksum_algorithm: spec.map(|s| s.algorithm.name()),
+        checksum_type: spec.map(|s| s.kind.name()),
         bucket: bucket.to_string(),
         key: key.to_string(),
         upload_id: upload_id.to_string(),
@@ -80,6 +100,7 @@ pub(super) async fn list_parts(
         parts: parts
             .into_iter()
             .map(|part| PartXml {
+                checksum: part.checksum.map(Into::into),
                 part_number: part.number,
                 etag: quoted(&part.etag),
                 size: part.size,

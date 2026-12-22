@@ -105,7 +105,7 @@ impl TelegramClient {
         match block.backend {
             TelegramBackend::BotApi => {
                 self.bot_api
-                    .download_stream(&block.file_id, block.size, start, end)
+                    .download_stream(&block.file_id, block.document_size, start, end)
                     .await
             }
             TelegramBackend::Grammers => {

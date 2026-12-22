@@ -1,10 +1,10 @@
 use self::cors::apply_cors;
 use self::target::decode_path;
-use self::xml::{ErrorXml, with_namespace};
+use self::xml::ErrorXml;
 use crate::auth::SigV4;
 use crate::engine::Engine;
 use crate::model::{
-    CorsConfiguration, ObjectCondition, ObjectHead, ObjectMetadata, ObjectRecord, normalize_etag,
+    CorsConfiguration, ObjectCondition, ObjectHead, ObjectMetadata, normalize_etag,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
@@ -21,8 +21,11 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::form_urlencoded;
 use uuid::Uuid;
 
+mod attributes;
 mod body;
+mod chunked;
 mod cors;
+mod headers;
 mod list;
 mod multipart;
 mod object;
@@ -87,57 +90,62 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
                     request_uri,
                     &request_id,
                 );
-                return apply_cors(&state, request_uri, request_headers, response).await;
+                return apply_cors(&state, &parts, response).await;
             }
         }
     } else {
         None
     };
-    if parts.method != Method::OPTIONS
-        && let Err(error) = state.auth.verify_with_payload_hash(
+    let auth = if parts.method == Method::OPTIONS {
+        Ok(None)
+    } else {
+        state.auth.authenticate(
             &parts.method,
             &parts.uri,
             &parts.headers,
             payload_hash.as_deref(),
         )
-    {
-        tracing::warn!(
-            request_id = %request_id,
-            method = %parts.method,
-            path = %parts.uri.path(),
-            query_keys = ?query_keys,
-            host = ?parts.headers.get(header::HOST).and_then(|value| value.to_str().ok()),
-            signed_headers = ?parts
-                .headers
-                .get("authorization")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split("SignedHeaders=").nth(1))
-                .and_then(|value| value.split(',').next()),
-            content_sha256 = ?parts
-                .headers
-                .get("x-amz-content-sha256")
-                .and_then(|value| value.to_str().ok()),
-            computed_payload_sha256 = ?payload_hash,
-            error = %error,
-            "S3 request authentication failed"
-        );
-        let code = classify(&error)
-            .unwrap_or(RequestError::AccessDenied)
-            .to_string();
-        return apply_cors(
-            &state,
-            request_uri,
-            request_headers,
-            error_response(
-                StatusCode::FORBIDDEN,
-                code.clone(),
-                &code,
-                &parts.uri,
-                &request_id,
-            ),
-        )
-        .await;
-    }
+    };
+    let verifier = match auth {
+        Ok(verifier) => verifier,
+        Err(error) => {
+            tracing::warn!(
+                request_id = %request_id,
+                method = %parts.method,
+                path = %parts.uri.path(),
+                query_keys = ?query_keys,
+                host = ?parts.headers.get(header::HOST).and_then(|value| value.to_str().ok()),
+                signed_headers = ?parts
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split("SignedHeaders=").nth(1))
+                    .and_then(|value| value.split(',').next()),
+                content_sha256 = ?parts
+                    .headers
+                    .get("x-amz-content-sha256")
+                    .and_then(|value| value.to_str().ok()),
+                computed_payload_sha256 = ?payload_hash,
+                error = %error,
+                "S3 request authentication failed"
+            );
+            let code = classify(&error)
+                .unwrap_or(RequestError::AccessDenied)
+                .to_string();
+            return apply_cors(
+                &state,
+                &parts,
+                error_response(
+                    StatusCode::FORBIDDEN,
+                    code.clone(),
+                    &code,
+                    &parts.uri,
+                    &request_id,
+                ),
+            )
+            .await;
+        }
+    };
     tracing::info!(
         request_id = %request_id,
         method = %parts.method,
@@ -146,39 +154,28 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
         host = ?request_headers.get(header::HOST).and_then(|value| value.to_str().ok()),
         "S3 request received"
     );
-    if parts.method != Method::OPTIONS && is_streaming_payload(&parts.headers) {
-        // aws-chunked bodies carry chunk framing and chunk signatures; storing
-        // them verbatim would corrupt the object, so reject them up front.
-        let response = error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "NotImplemented".to_string(),
-            "aws-chunked streaming payloads are not supported; retry with a non-streaming payload",
-            request_uri,
-            &request_id,
-        );
-        return apply_cors(&state, request_uri, request_headers, response).await;
-    }
     let request_method = &parts.method;
-    let mut response = match route::dispatch(&state, &parts, &query, body, &request_id).await {
-        Ok(response) => response,
-        Err(error) => {
-            let status = status_for(&error);
-            let code = error_code(&error);
-            let message = public_error_message(&code).to_string();
-            log_request_failure(
-                &request_id,
-                request_method,
-                request_uri.path(),
-                status,
-                &code,
-                &error,
-            );
-            error_response(status, code, &message, request_uri, &request_id)
-        }
-    };
+    let mut response =
+        match route::dispatch(&state, &parts, &query, body, &request_id, verifier).await {
+            Ok(response) => response,
+            Err(error) => {
+                let status = status_for(&error);
+                let code = error_code(&error);
+                let message = public_error_message(&code).to_string();
+                log_request_failure(
+                    &request_id,
+                    request_method,
+                    request_uri.path(),
+                    status,
+                    &code,
+                    &error,
+                );
+                error_response(status, code, &message, request_uri, &request_id)
+            }
+        };
     insert_header(response.headers_mut(), "x-amz-request-id", &request_id);
     tracing::info!(%request_id, status = %response.status(), "S3 response ready");
-    apply_cors(&state, request_uri, request_headers, response).await
+    apply_cors(&state, &parts, response).await
 }
 
 fn parse_copy_source(source: &str) -> Result<(String, String)> {
@@ -212,11 +209,21 @@ fn metadata_from_headers(headers: &HeaderMap) -> ObjectMetadata {
     }
     ObjectMetadata {
         content_type: text("content-type"),
+        content_language: text("content-language"),
         content_disposition: text("content-disposition"),
-        content_encoding: text("content-encoding"),
+        content_encoding: text("content-encoding").and_then(|value| {
+            let encodings = value
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.eq_ignore_ascii_case("aws-chunked"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (!encodings.is_empty()).then_some(encodings)
+        }),
         cache_control: text("cache-control"),
         expires: text("expires"),
         user,
+        ..Default::default()
     }
 }
 
@@ -243,6 +250,9 @@ fn object_headers(object: &ObjectHead, range: &std::ops::Range<i64>, partial: bo
             .as_deref()
             .unwrap_or("application/octet-stream"),
     );
+    if let Some(value) = &object.metadata.content_language {
+        insert_header(&mut headers, header::CONTENT_LANGUAGE, value);
+    }
     if let Some(value) = &object.metadata.content_disposition {
         insert_header(&mut headers, header::CONTENT_DISPOSITION, value);
     }
@@ -259,7 +269,7 @@ fn object_headers(object: &ObjectHead, range: &std::ops::Range<i64>, partial: bo
         let name = format!("x-amz-meta-{key}");
         insert_dynamic_header(&mut headers, &name, value);
     }
-    if partial {
+    if partial && !range.is_empty() {
         insert_header(
             &mut headers,
             header::CONTENT_RANGE,
@@ -332,24 +342,23 @@ fn object_condition(headers: &HeaderMap) -> ObjectCondition {
     }
 }
 
-fn check_copy_source_conditions(object: &ObjectRecord, headers: &HeaderMap) -> Result<()> {
-    if let Some(value) = headers
-        .get("x-amz-copy-source-if-match")
-        .and_then(|value| value.to_str().ok())
-        && value != "*"
-        && !value
-            .split(',')
-            .any(|candidate| normalize_etag(candidate) == object.etag)
-    {
-        bail!(RequestError::PreconditionFailed);
-    }
-    if let Some(value) = headers
-        .get("x-amz-copy-source-if-none-match")
-        .and_then(|value| value.to_str().ok())
-        && (value == "*"
-            || value
-                .split(',')
-                .any(|candidate| normalize_etag(candidate) == object.etag))
+fn check_copy_source_conditions(etag: &str, modified_at: i64, headers: &HeaderMap) -> Result<()> {
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let modified =
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified_at.max(0) as u64);
+    let condition = ObjectCondition {
+        if_match: header("x-amz-copy-source-if-match").map(str::to_owned),
+        if_none_match: header("x-amz-copy-source-if-none-match").map(str::to_owned),
+    };
+    if !condition.allows(Some(etag))
+        || (condition.if_match.is_none()
+            && header("x-amz-copy-source-if-unmodified-since")
+                .and_then(|v| httpdate::parse_http_date(v).ok())
+                .is_some_and(|since| modified > since))
+        || (condition.if_none_match.is_none()
+            && header("x-amz-copy-source-if-modified-since")
+                .and_then(|v| httpdate::parse_http_date(v).ok())
+                .is_some_and(|since| modified <= since))
     {
         bail!(RequestError::PreconditionFailed);
     }
@@ -565,9 +574,9 @@ fn error_response(
     };
     let xml = to_string(&response)
         .unwrap_or_else(|_| "<Error><Code>InternalError</Code></Error>".to_string());
+    // S3 clients identify errors by the unqualified root element.
     let mut response = Response::new(Body::from(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>{}",
-        with_namespace(&xml)
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>{xml}"
     )));
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -579,34 +588,4 @@ fn error_response(
         insert_header(response.headers_mut(), "retry-after", "5");
     }
     response
-}
-
-fn is_streaming_payload(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-amz-content-sha256")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("STREAMING-"))
-        || headers
-            .get(header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("aws-chunked"))
-            })
-}
-
-fn request_content_length(headers: &HeaderMap) -> Result<Option<i64>> {
-    let Some(value) = headers.get(header::CONTENT_LENGTH) else {
-        return Ok(None);
-    };
-    let value = value
-        .to_str()
-        .map_err(|_| anyhow!(RequestError::InvalidRequest))?
-        .parse::<i64>()
-        .map_err(|_| anyhow!(RequestError::InvalidRequest))?;
-    if value < 0 {
-        bail!(RequestError::InvalidRequest);
-    }
-    Ok(Some(value))
 }

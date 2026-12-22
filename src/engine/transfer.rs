@@ -19,9 +19,7 @@ impl Engine {
             self.upload_slots.clone(),
         );
         let part = crate::transfer::upload(&context, upload_id, part_number, body).await?;
-        self.db
-            .replace_part(upload_id, part_number, part.size, &part.etag, &part.blocks)
-            .await?;
+        self.db.save_part(&part, None).await?;
         context.adopted();
         Ok(part)
     }

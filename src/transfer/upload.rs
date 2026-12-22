@@ -137,11 +137,14 @@ pub(crate) async fn upload(
     }
     let mut blocks = uploads.blocks;
     blocks.sort_unstable_by_key(|block| block.ordinal);
+    let size = input.position;
+    let (etag, checksum) = input.finish()?;
     Ok(PartRecord {
         upload_id: upload_id.to_owned(),
         part_number,
-        size: input.position,
-        etag: input.etag()?,
+        size,
+        etag,
+        checksum,
         blocks,
     })
 }

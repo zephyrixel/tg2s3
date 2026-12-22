@@ -1,14 +1,12 @@
-use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART};
-use crate::engine::UploadInput;
+use super::{Engine, MAX_MULTIPART_PARTS, UploadInput};
+use crate::checksum::ChecksumSpec;
 use crate::limits::check_size;
 use crate::model::{
-    MultipartCompletion, MultipartPage, MultipartSearch, ObjectCondition, ObjectMetadata,
-    PartListing, PartRecord, UploadRecord, common_prefix, key_successor, normalize_etag,
+    MultipartPage, MultipartSearch, ObjectMetadata, PartListing, PartRecord, UploadRecord,
+    common_prefix, key_successor,
 };
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow, bail};
-use md5::{Digest, Md5};
-use sha2::Sha256;
+use anyhow::{Result, ensure};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -48,124 +46,14 @@ impl Engine {
         key: &str,
         upload_id: &str,
         part_number: i32,
-        body: UploadInput,
+        mut body: UploadInput,
     ) -> Result<PartRecord> {
-        if !(1..=10_000).contains(&part_number) {
-            return Err(anyhow::anyhow!(RequestError::InvalidArgument)
-                .context("part number must be between 1 and 10,000"));
-        }
-        self.require_upload(bucket, key, upload_id).await?;
+        check_part_number(part_number)?;
+        let spec = self.require_upload(bucket, key, upload_id).await?;
+        body.checksums.prepare(spec.map(|s| s.algorithm))?;
         check_size(body.length, self.config.max_object_size)?;
         let _permit = self.limits.admission.acquire().await?;
         self.store_part(upload_id, part_number, body).await
-    }
-
-    pub async fn complete_multipart(
-        &self,
-        bucket: &str,
-        key: &str,
-        upload_id: &str,
-        requested: &[(i32, String)],
-        condition: &ObjectCondition,
-    ) -> Result<MultipartCompletion> {
-        self.require_bucket(bucket).await?;
-        if requested.is_empty() || requested.len() > MAX_MULTIPART_PARTS {
-            bail!(RequestError::InvalidPart);
-        }
-        if requested.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            bail!(RequestError::InvalidPartOrder);
-        }
-        let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            requested,
-            &condition.if_match,
-            &condition.if_none_match,
-        ))?));
-        if let Some(receipt) = self
-            .db
-            .multipart_receipt(upload_id, bucket, key, &fingerprint)
-            .await?
-        {
-            return Ok(receipt);
-        }
-
-        let result = self
-            .complete_live_upload(bucket, key, upload_id, requested, condition, &fingerprint)
-            .await;
-        match result {
-            Ok(receipt) => Ok(receipt),
-            Err(error) => {
-                // Another identical completion may have consumed the upload
-                // between our metadata/part reads and the publication commit.
-                match self
-                    .db
-                    .multipart_receipt(upload_id, bucket, key, &fingerprint)
-                    .await?
-                {
-                    Some(receipt) => Ok(receipt),
-                    None => Err(error),
-                }
-            }
-        }
-    }
-
-    async fn complete_live_upload(
-        &self,
-        bucket: &str,
-        key: &str,
-        upload_id: &str,
-        requested: &[(i32, String)],
-        condition: &ObjectCondition,
-        fingerprint: &str,
-    ) -> Result<MultipartCompletion> {
-        self.require_upload(bucket, key, upload_id).await?;
-        // Both lists are in ascending part-number order. A single pass
-        // selects the requested subset before any blocks are loaded.
-        let mut stored = self.db.part_metadata(upload_id, false).await?.into_iter();
-        let mut ordered = Vec::with_capacity(requested.len());
-        let mut total_size = 0_i64;
-        let mut composite = Md5::new();
-        for (index, (part_number, requested_etag)) in requested.iter().enumerate() {
-            let part = stored
-                .find(|part| part.part_number == *part_number)
-                .ok_or_else(|| anyhow!(RequestError::InvalidPart))?;
-            let etag = normalize_etag(&part.etag);
-            if etag != normalize_etag(requested_etag) {
-                bail!(RequestError::InvalidPart);
-            }
-            if index + 1 != requested.len() && part.size < MIN_MULTIPART_PART {
-                bail!(RequestError::EntityTooSmall);
-            }
-            let mut digest = [0; 16];
-            hex::decode_to_slice(etag, &mut digest)
-                .map_err(|_| anyhow!(RequestError::InvalidPart))?;
-            composite.update(digest);
-            total_size = total_size
-                .checked_add(part.size)
-                .ok_or_else(|| anyhow!("multipart object is too large"))?;
-            if total_size > self.config.max_object_size {
-                bail!(RequestError::EntityTooLarge);
-            }
-            ordered.push(part);
-        }
-        let etag = format!("{:x}-{}", composite.finalize(), requested.len());
-        self.db.load_part_blocks(upload_id, &mut ordered).await?;
-        let object = self
-            .db
-            .publish_upload(
-                upload_id,
-                total_size,
-                &etag,
-                ordered,
-                condition,
-                Some(fingerprint),
-            )
-            .await?
-            .ok_or_else(|| anyhow!(RequestError::NoSuchUpload))?;
-        Ok(MultipartCompletion {
-            bucket: object.bucket,
-            key: object.key,
-            etag: object.etag,
-        })
     }
 
     pub(crate) async fn list_parts(
@@ -175,15 +63,16 @@ impl Engine {
         upload: &str,
         marker: i32,
         limit: usize,
-    ) -> Result<Vec<PartListing>> {
-        let mut parts = self
+    ) -> Result<(Option<ChecksumSpec>, Vec<PartListing>)> {
+        self.require_bucket(bucket).await?;
+        let (spec, mut parts) = self
             .db
             .part_page(bucket, key, upload, marker, limit.saturating_add(1))
             .await?;
         if limit == 0 {
             parts.clear();
         }
-        Ok(parts)
+        Ok((spec, parts))
     }
 
     pub(crate) async fn list_uploads(
@@ -286,15 +175,20 @@ impl Engine {
         Ok(page)
     }
 
-    async fn require_upload(&self, bucket: &str, key: &str, upload_id: &str) -> Result<()> {
+    pub(super) async fn require_upload(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<Option<ChecksumSpec>> {
         self.require_bucket(bucket).await?;
-        if self.db.get_upload(upload_id).await?.is_some_and(|upload| {
-            upload.kind == "multipart" && upload.bucket == bucket && upload.key == key
-        }) {
-            Ok(())
-        } else {
-            bail!(RequestError::NoSuchUpload)
-        }
+        let upload = self
+            .db
+            .get_upload(upload_id)
+            .await?
+            .filter(|u| u.kind == "multipart" && u.bucket == bucket && u.key == key)
+            .ok_or(RequestError::NoSuchUpload)?;
+        Ok(upload.metadata.checksum_spec)
     }
 
     pub async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> Result<bool> {
@@ -317,4 +211,12 @@ fn upload_id_timestamp(id: &str) -> Option<i64> {
         return None;
     }
     i64::from_str_radix(seconds, 16).ok()
+}
+
+pub(super) fn check_part_number(number: i32) -> Result<()> {
+    ensure!(
+        (1..=MAX_MULTIPART_PARTS as i32).contains(&number),
+        RequestError::InvalidArgument
+    );
+    Ok(())
 }

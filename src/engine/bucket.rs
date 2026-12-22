@@ -3,6 +3,10 @@ use crate::model::{BucketRecord, CorsConfiguration, ListingRecord};
 use anyhow::Result;
 
 impl Engine {
+    pub(crate) fn region(&self) -> &str {
+        &self.config.region
+    }
+
     pub(crate) fn bucket_location(&self) -> &str {
         if self.config.region == "us-east-1" {
             ""

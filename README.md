@@ -10,8 +10,9 @@ can be selected for streaming Telegram downloads and larger document chunks.
 The transport is recorded for every stored block, so existing Bot API objects
 remain readable when new objects use grammers.
 
-Uploads with a known `Content-Length` stream into Telegram through bounded
-1 MiB pipes. Without a length, tg2s3 buffers one document at a time in an
+Uploads with a known `Content-Length` (or `x-amz-decoded-content-length` for
+`aws-chunked`) stream into Telegram through bounded 1 MiB pipes. Without a
+decoded length, tg2s3 buffers one document at a time in an
 anonymous file under `TG2S3_DATA_DIR/upload-spool` to determine its exact size.
 Up to `TG2S3_UPLOAD_CONCURRENCY` documents per request can be in flight. The
 file and its quota reservation are released when its reader closes, including
@@ -194,9 +195,10 @@ The default CORS policy is intentionally open for browser uploads:
 - preflight: `OPTIONS`
 - max age: `3600`
 
-Cloudreve may call `PutBucketCors`; that configuration is stored as a
-Bucket-level override in SQLite. Deleting the override returns to the
-environment-variable defaults.
+`PutBucketCors` stores an ordered bucket override in SQLite. The first rule
+matching the origin, method and all requested headers applies. An unmatched
+preflight returns 403. Origins and allowed headers support one wildcard per
+pattern. Deleting the override restores the environment defaults.
 
 Set `RUST_LOG=info` to see S3 request and response status logs. Authentication
 failures include the request path, Host, signed-header list, and payload hash
@@ -254,17 +256,32 @@ Object and multipart listings support `encoding-type=url`. GET accepts the
 six standard `response-*` header overrides. DeleteObjects checks each
 supplied ETag independently and reports mismatches in the response XML.
 
-PUT and UploadPart validate `Content-MD5`, signed SHA-256 payloads, and
-the CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256 `x-amz-checksum-*` headers
-as data arrives. A mismatch prevents publication. Multipart verification
-is per part. Whole-object multipart checksums and aws-chunked trailers
-are unsupported.
+PUT and UploadPart verify `Content-MD5`, signed SHA-256 payloads and one
+additional checksum (CRC32, CRC32C, CRC64NVME, SHA-1 or SHA-256). Both signed
+SigV4 chunks and unsigned `aws-chunked` uploads with a checksum trailer are
+supported. Framing is removed as the body arrives. A bad digest, signature
+or decoded length prevents publication. New uploads default to CRC64NVME
+when the client supplies no checksum algorithm.
 
-Versioning, ACL, tags, lifecycle, Object Lock, notifications, replication,
-website hosting, and Select remain intentionally unimplemented and return
+Multipart completion combines stored part digests without reading Telegram.
+`FULL_OBJECT` supports CRC32, CRC32C and CRC64NVME. `COMPOSITE` supports
+CRC32, CRC32C, SHA-1 and SHA-256. Use consecutive part numbers starting at
+1 when requesting a checksum at initiation. GET and HEAD accept
+`x-amz-checksum-mode: ENABLED` and `partNumber`. Use `GetObjectAttributes`
+for the stored checksum, size, ETag, storage class and paginated part details.
+
+`CopyObject` shares the source documents and preserves the recorded checksum
+and part boundaries. Selecting a different checksum algorithm for that
+operation is unsupported. `UploadPartCopy` can share byte ranges across
+document boundaries. It reads the selected bytes to compute digests when
+there is no matching stored part. Neither operation re-uploads the data.
+
+Versioning, ACLs, tags, server-side encryption, lifecycle, Object Lock,
+notifications, replication, website hosting and Select return
 standard S3 `NotImplemented` responses. Unsupported subresources and versioned
 deletes are rejected before any mutation, including an entire DeleteObjects
-batch if any entry has a `VersionId`.
+batch if any entry has a `VersionId`. Requests for unsupported encryption,
+access grants, tagging, retention or non-`STANDARD` storage are rejected.
 
 ## Telegram requirements
 
@@ -310,6 +327,12 @@ separate SQLite file and is not part of SQLx migrations.
 The range-read migration replaces duplicate listing and ordinal indexes with
 an offset index and adds indexes for upload recovery. SQLite can reuse freed
 pages without shrinking the database file on disk.
+
+The S3 manifest migration preserves existing documents and converts each
+stored CORS override into a single rule. Older objects remain readable.
+Checksums and original multipart boundaries that were never recorded
+cannot be recovered from the catalog. Older multipart objects still support
+byte ranges and return `NotImplemented` for `partNumber`.
 
 ## Telegram cleanup caveat
 

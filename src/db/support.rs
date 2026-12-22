@@ -6,7 +6,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::TryStreamExt;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
-use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn now() -> i64 {
@@ -33,11 +32,10 @@ pub(super) fn upload_from_row(row: SqliteRow) -> Result<UploadRecord> {
 
 pub(super) fn validate_parts_layout(parts: &[PartRecord]) -> Result<i64> {
     let mut total = 0_i64;
-    let mut block_ids = HashSet::new();
     for part in parts {
         let mut offset = 0_i64;
         for block in &part.blocks {
-            if block.size <= 0 || block.offset != offset || !block_ids.insert(block.id) {
+            if !block.valid_span() || block.offset != offset {
                 bail!("object storage layout is invalid");
             }
             offset = offset
@@ -60,7 +58,8 @@ pub(super) async fn load_object_blocks_tx(
 ) -> Result<Vec<BlockRef>> {
     let mut rows = sqlx::query(
         "SELECT b.id, ob.ordinal, ob.byte_offset, ob.size, b.chat_id, b.message_id,
-                b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date
+                b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
+                ob.document_offset, b.size AS document_size
          FROM object_blocks ob JOIN telegram_blocks b ON b.id = ob.block_id
          WHERE ob.object_id = ?1 ORDER BY ob.ordinal",
     )
@@ -87,6 +86,8 @@ pub(super) fn block_from_row(row: SqliteRow) -> Result<BlockRef> {
         file_id: row.get(8),
         file_unique_id: row.get(9),
         message_date: row.get(10),
+        document_offset: row.get("document_offset"),
+        document_size: row.get("document_size"),
     })
 }
 
@@ -110,16 +111,9 @@ pub(super) fn id_query<'a>(sql: &'static str, ids: &[i64]) -> QueryBuilder<'a, S
     query
 }
 
-/// A release and its durable deletion intent always commit together.
-pub(super) async fn release_blocks(tx: &mut Transaction<'_, Sqlite>, ids: &[i64]) -> Result<()> {
+/// Only for staged sends without a manifest. Linked spans use SQL triggers.
+pub(super) async fn queue_unattached(tx: &mut Transaction<'_, Sqlite>, ids: &[i64]) -> Result<()> {
     for batch in ids.chunks(ID_BATCH) {
-        id_query(
-            "UPDATE telegram_blocks SET ref_count = MAX(0, ref_count - 1) WHERE id IN",
-            batch,
-        )
-        .build()
-        .execute(&mut **tx)
-        .await?;
         id_query(
             "INSERT OR IGNORE INTO gc_queue(block_id, next_attempt)
                   SELECT id, unixepoch() FROM telegram_blocks WHERE ref_count = 0 AND id IN",
@@ -141,14 +135,15 @@ pub(super) async fn insert_object_blocks(
 ) -> Result<()> {
     for batch in blocks.chunks(160) {
         let mut sql = QueryBuilder::new(
-            "INSERT INTO object_blocks(object_id, ordinal, block_id, byte_offset, size) ",
+            "INSERT INTO object_blocks(object_id, ordinal, block_id, byte_offset, size, document_offset) ",
         );
         sql.push_values(batch, |mut row, block| {
             row.push_bind(object_id)
                 .push_bind(block.ordinal)
                 .push_bind(block.id)
                 .push_bind(block.offset)
-                .push_bind(block.size);
+                .push_bind(block.size)
+                .push_bind(block.document_offset);
         });
         sql.build().execute(&mut **tx).await?;
     }
@@ -177,17 +172,15 @@ pub(super) async fn remove_existing_object(
         return Ok(None);
     };
     let object_id: i64 = row.get("id");
-    let block_ids =
-        sqlx::query_scalar::<_, i64>("SELECT block_id FROM object_blocks WHERE object_id = ?1")
-            .bind(object_id)
-            .fetch_all(&mut **tx)
-            .await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM object_blocks WHERE object_id = ?1")
+        .bind(object_id)
+        .fetch_one(&mut **tx)
+        .await?;
     sqlx::query("DELETE FROM objects WHERE id = ?1")
         .bind(object_id)
         .execute(&mut **tx)
         .await?;
-    release_blocks(tx, &block_ids).await?;
-    Ok(Some(block_ids.len()))
+    Ok(Some(count as usize))
 }
 
 // A writer must not resurrect a block after GC has claimed it.

@@ -5,7 +5,7 @@ use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
 use super::Db;
-use super::support::{ID_BATCH, id_query, parse_backend, release_blocks};
+use super::support::{ID_BATCH, id_query, parse_backend, queue_unattached};
 
 impl Db {
     pub(crate) async fn gc_notified(&self) {
@@ -128,7 +128,7 @@ impl Db {
     }
 
     /// Only blocks still belonging to this failed transfer may be released.
-    /// Adoption clears staging_upload_id in the same transaction as replace_part.
+    /// Adoption clears staging_upload_id in the same transaction as save_part.
     pub(crate) async fn release_staged(&self, upload_id: &str, ids: &[i64]) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut released = 0;
@@ -142,7 +142,7 @@ impl Db {
             .build_query_scalar::<i64>()
             .fetch_all(&mut *tx)
             .await?;
-            release_blocks(&mut tx, &owned).await?;
+            queue_unattached(&mut tx, &owned).await?;
             released += owned.len();
         }
         tx.commit().await?;
@@ -167,7 +167,7 @@ impl Db {
             .bind(ID_BATCH as i64)
             .fetch_all(&mut *tx)
             .await?;
-            release_blocks(&mut tx, &ids).await?;
+            queue_unattached(&mut tx, &ids).await?;
             tx.commit().await?;
             if ids.len() < ID_BATCH {
                 return Ok(());
@@ -192,7 +192,7 @@ impl Db {
         .bind(i64::try_from(limit)?)
         .fetch_all(&mut *tx)
         .await?;
-        release_blocks(&mut tx, &ids).await?;
+        queue_unattached(&mut tx, &ids).await?;
         tx.commit().await?;
         self.released(ids.len());
         Ok(ids.len())

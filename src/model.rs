@@ -1,3 +1,4 @@
+use crate::checksum::{Algorithm, Checksum, ChecksumSpec, Kind};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -97,6 +98,13 @@ fn etag_matches(value: &str, etag: Option<&str>) -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ObjectMetadata {
     pub content_type: Option<String>,
+    pub content_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<Checksum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_spec: Option<ChecksumSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_count: Option<usize>,
     pub content_disposition: Option<String>,
     pub content_encoding: Option<String>,
     pub cache_control: Option<String>,
@@ -106,34 +114,64 @@ pub struct ObjectMetadata {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename = "CORSConfiguration")]
 pub struct CorsConfiguration {
+    #[serde(rename = "CORSRule", default)]
+    pub rules: Vec<CorsRule>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CorsRule {
+    #[serde(rename = "ID", default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "AllowedOrigin", alias = "allowed_origins", default)]
     pub allowed_origins: Vec<String>,
+    #[serde(rename = "AllowedMethod", alias = "allowed_methods", default)]
     pub allowed_methods: Vec<String>,
+    #[serde(rename = "AllowedHeader", alias = "allowed_headers", default)]
     pub allowed_headers: Vec<String>,
+    #[serde(rename = "ExposeHeader", alias = "expose_headers", default)]
     pub expose_headers: Vec<String>,
-    pub max_age_seconds: u64,
+    #[serde(
+        rename = "MaxAgeSeconds",
+        alias = "max_age_seconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_age_seconds: Option<u64>,
 }
 
 impl Default for CorsConfiguration {
     fn default() -> Self {
         Self {
-            allowed_origins: vec!["*".to_string()],
-            allowed_methods: vec![
-                "GET".to_string(),
-                "POST".to_string(),
-                "PUT".to_string(),
-                "DELETE".to_string(),
-                "HEAD".to_string(),
-            ],
-            allowed_headers: vec!["*".to_string()],
-            expose_headers: vec!["ETag".to_string()],
-            max_age_seconds: 3600,
+            rules: vec![CorsRule {
+                id: None,
+                allowed_origins: vec!["*".to_string()],
+                allowed_methods: ["GET", "POST", "PUT", "DELETE", "HEAD"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                allowed_headers: vec!["*".to_string()],
+                expose_headers: vec!["ETag".to_string()],
+                max_age_seconds: Some(3600),
+            }],
         }
     }
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct StoredPart {
+    pub number: i32,
+    pub offset: i64,
+    pub size: i64,
+    pub etag: String,
+    pub checksum: Option<Checksum>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ObjectHead {
+    pub generation: String,
+    pub part: Option<StoredPart>,
     pub id: i64,
     pub size: i64,
     pub etag: String,
@@ -143,6 +181,8 @@ pub(crate) struct ObjectHead {
 
 #[derive(Clone, Debug)]
 pub struct BlockRef {
+    pub document_offset: i64,
+    pub document_size: i64,
     pub id: i64,
     pub ordinal: i64,
     pub offset: i64,
@@ -156,12 +196,37 @@ pub struct BlockRef {
     pub message_date: i64,
 }
 
+impl BlockRef {
+    pub(crate) fn valid_span(&self) -> bool {
+        self.size > 0
+            && self.document_offset >= 0
+            && self.document_size >= self.size
+            && self.document_offset <= self.document_size - self.size
+    }
+
+    pub(crate) fn clip(&mut self, range: &Range<i64>) {
+        let start = self.offset.max(range.start);
+        let end = (self.offset + self.size).min(range.end);
+        self.document_offset += start - self.offset;
+        self.offset = start - range.start;
+        self.size = end - start;
+    }
+}
+
 /// Validate just the bytes in this snapshot. The ID set doubles as its lease.
 pub(crate) fn validate_coverage(
     blocks: &[BlockRef],
     range: &Range<i64>,
     size: i64,
 ) -> Result<HashSet<i64>> {
+    if range.is_empty()
+        && range.start >= 0
+        && range.start == range.end
+        && range.end <= size
+        && blocks.is_empty()
+    {
+        return Ok(HashSet::new());
+    }
     let mut ids = HashSet::with_capacity(blocks.len());
     let mut offset = blocks.first().map_or(0, |b| b.offset);
     ensure!(
@@ -170,9 +235,10 @@ pub(crate) fn validate_coverage(
     );
     for block in blocks {
         ensure!(
-            block.size > 0 && block.offset == offset && ids.insert(block.id),
+            block.offset == offset && block.valid_span(),
             "object storage layout is invalid"
         );
+        ids.insert(block.id);
         offset = offset
             .checked_add(block.size)
             .ok_or_else(|| anyhow!("object storage layout is invalid"))?;
@@ -200,8 +266,24 @@ pub struct ObjectRecord {
     pub blocks: Vec<BlockRef>,
 }
 
+#[derive(Serialize)]
+pub struct RequestedPart {
+    pub number: i32,
+    pub etag: String,
+    pub checksum: Option<(Algorithm, String)>,
+}
+
+#[derive(Serialize)]
+pub struct CompletionRequest {
+    pub parts: Vec<RequestedPart>,
+    pub checksum: Option<(Algorithm, String)>,
+    pub kind: Option<Kind>,
+    pub size: Option<i64>,
+}
+
 #[derive(Debug)]
 pub struct MultipartCompletion {
+    pub checksum: Option<Checksum>,
     pub bucket: String,
     pub key: String,
     pub etag: String,
@@ -220,6 +302,7 @@ pub struct UploadRecord {
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PartRecord {
+    pub checksum: Option<Checksum>,
     pub upload_id: String,
     pub part_number: i32,
     pub size: i64,
@@ -228,6 +311,7 @@ pub struct PartRecord {
 }
 
 pub(crate) struct PartListing {
+    pub checksum: Option<Checksum>,
     pub number: i32,
     pub size: i64,
     pub etag: String,
@@ -339,6 +423,8 @@ impl GarbageRecord {
     pub fn as_block_ref(&self) -> BlockRef {
         BlockRef {
             id: self.block_id,
+            document_offset: 0,
+            document_size: 0,
             ordinal: 0,
             offset: 0,
             size: 0,

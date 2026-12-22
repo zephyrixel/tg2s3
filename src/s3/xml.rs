@@ -1,6 +1,5 @@
-use crate::model::CorsConfiguration;
-use crate::request_error::RequestError;
-use anyhow::{Result, anyhow, bail};
+use crate::checksum::{Algorithm, Checksum};
+use anyhow::{Result, anyhow};
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
@@ -115,91 +114,6 @@ pub(super) struct BucketLocation {
     pub(super) location: String,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename = "CORSConfiguration")]
-pub(super) struct CorsConfigurationXml {
-    #[serde(rename = "CORSRule", default)]
-    pub(super) rules: Vec<CorsRuleXml>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct CorsRuleXml {
-    #[serde(rename = "AllowedOrigin", default)]
-    pub(super) allowed_origins: Vec<String>,
-    #[serde(rename = "AllowedMethod", default)]
-    pub(super) allowed_methods: Vec<String>,
-    #[serde(rename = "AllowedHeader", default)]
-    pub(super) allowed_headers: Vec<String>,
-    #[serde(rename = "ExposeHeader", default)]
-    pub(super) expose_headers: Vec<String>,
-    #[serde(rename = "MaxAgeSeconds", default)]
-    pub(super) max_age_seconds: Option<u64>,
-}
-
-impl CorsConfigurationXml {
-    pub(super) fn from(configuration: &CorsConfiguration) -> Self {
-        Self {
-            rules: vec![CorsRuleXml {
-                allowed_origins: configuration.allowed_origins.clone(),
-                allowed_methods: configuration.allowed_methods.clone(),
-                allowed_headers: configuration.allowed_headers.clone(),
-                expose_headers: configuration.expose_headers.clone(),
-                max_age_seconds: Some(configuration.max_age_seconds),
-            }],
-        }
-    }
-
-    pub(super) fn into_configuration(self) -> Result<CorsConfiguration> {
-        if self.rules.is_empty() {
-            bail!(RequestError::InvalidRequest);
-        }
-        let mut configuration = CorsConfiguration {
-            allowed_origins: Vec::new(),
-            allowed_methods: Vec::new(),
-            allowed_headers: Vec::new(),
-            expose_headers: Vec::new(),
-            max_age_seconds: 3600,
-        };
-        for rule in self.rules {
-            configuration.allowed_origins.extend(rule.allowed_origins);
-            configuration.allowed_methods.extend(
-                rule.allowed_methods
-                    .into_iter()
-                    .map(|method| method.to_ascii_uppercase()),
-            );
-            configuration.allowed_headers.extend(rule.allowed_headers);
-            configuration.expose_headers.extend(rule.expose_headers);
-            if let Some(max_age) = rule.max_age_seconds {
-                configuration.max_age_seconds = max_age;
-            }
-        }
-        for values in [
-            &mut configuration.allowed_origins,
-            &mut configuration.allowed_methods,
-            &mut configuration.allowed_headers,
-            &mut configuration.expose_headers,
-        ] {
-            values.sort_unstable();
-            values.dedup();
-        }
-        if configuration.allowed_origins.is_empty()
-            || configuration.allowed_methods.is_empty()
-            || configuration.allowed_headers.is_empty()
-        {
-            bail!(RequestError::InvalidRequest);
-        }
-        if configuration
-            .allowed_origins
-            .iter()
-            .any(|origin| origin == "*")
-            && configuration.allowed_origins.len() > 1
-        {
-            bail!(RequestError::InvalidRequest);
-        }
-        Ok(configuration)
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename = "InitiateMultipartUploadResult")]
 pub(super) struct InitiateMultipartUpload {
@@ -209,6 +123,54 @@ pub(super) struct InitiateMultipartUpload {
     pub(super) key: String,
     #[serde(rename = "UploadId")]
     pub(super) upload_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum ChecksumXml {
+    #[serde(rename = "ChecksumCRC32")]
+    Crc32(String),
+    #[serde(rename = "ChecksumCRC32C")]
+    Crc32c(String),
+    #[serde(rename = "ChecksumCRC64NVME")]
+    Crc64nvme(String),
+    #[serde(rename = "ChecksumSHA1")]
+    Sha1(String),
+    #[serde(rename = "ChecksumSHA256")]
+    Sha256(String),
+}
+
+impl ChecksumXml {
+    pub(super) fn into_pair(self) -> (Algorithm, String) {
+        match self {
+            Self::Crc32(value) => (Algorithm::Crc32, value),
+            Self::Crc32c(value) => (Algorithm::Crc32c, value),
+            Self::Crc64nvme(value) => (Algorithm::Crc64nvme, value),
+            Self::Sha1(value) => (Algorithm::Sha1, value),
+            Self::Sha256(value) => (Algorithm::Sha256, value),
+        }
+    }
+}
+
+impl From<Checksum> for ChecksumXml {
+    fn from(checksum: Checksum) -> Self {
+        match checksum.spec.algorithm {
+            Algorithm::Crc32 => Self::Crc32(checksum.value),
+            Algorithm::Crc32c => Self::Crc32c(checksum.value),
+            Algorithm::Crc64nvme => Self::Crc64nvme(checksum.value),
+            Algorithm::Sha1 => Self::Sha1(checksum.value),
+            Algorithm::Sha256 => Self::Sha256(checksum.value),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct CopyPartResult {
+    #[serde(rename = "ETag")]
+    pub(super) etag: String,
+    #[serde(rename = "LastModified")]
+    pub(super) last_modified: String,
+    #[serde(rename = "$value", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum: Option<ChecksumXml>,
 }
 
 #[derive(Serialize)]
@@ -222,6 +184,10 @@ pub(super) struct CompleteMultipartResult {
     pub(super) key: String,
     #[serde(rename = "ETag")]
     pub(super) etag: String,
+    #[serde(rename = "$value", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum: Option<ChecksumXml>,
+    #[serde(rename = "ChecksumType", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum_type: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -230,10 +196,16 @@ pub(super) struct CopyObjectResult {
     pub(super) etag: String,
     #[serde(rename = "LastModified")]
     pub(super) last_modified: String,
+    #[serde(rename = "$value", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum: Option<ChecksumXml>,
 }
 
 #[derive(Serialize)]
 pub(super) struct ListPartsResult {
+    #[serde(rename = "ChecksumAlgorithm", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum_algorithm: Option<&'static str>,
+    #[serde(rename = "ChecksumType", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum_type: Option<&'static str>,
     #[serde(rename = "Bucket")]
     pub(super) bucket: String,
     #[serde(rename = "Key")]
@@ -265,6 +237,8 @@ pub(super) struct PartXml {
     pub(super) etag: String,
     #[serde(rename = "Size")]
     pub(super) size: i64,
+    #[serde(rename = "$value", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum: Option<ChecksumXml>,
 }
 
 #[derive(Serialize)]
@@ -354,6 +328,8 @@ pub(super) struct CompletedPart {
     pub(super) part_number: i32,
     #[serde(rename = "ETag")]
     pub(super) etag: String,
+    #[serde(rename = "$value", skip_serializing_if = "Option::is_none")]
+    pub(super) checksum: Option<ChecksumXml>,
 }
 
 #[derive(Deserialize)]

@@ -1,13 +1,15 @@
-use super::xml::{CopyObjectResult, xml_response};
+use super::headers::{checksum_headers, single};
+use super::xml::{CopyObjectResult, CopyPartResult, xml_response};
 use super::{
     AppState, check_conditions, check_copy_source_conditions, format_time, metadata_from_headers,
     object_headers, parse_copy_source, parse_range, quoted,
 };
 use crate::engine::Engine;
 use crate::model::{ObjectCondition, ObjectHead};
-use anyhow::{Context, Result};
+use crate::request_error::RequestError;
+use anyhow::{Context, Result, bail, ensure};
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, TryStreamExt, stream};
 
@@ -17,30 +19,60 @@ pub(super) async fn get_object(
     key: &str,
     headers: &HeaderMap,
     head_only: bool,
+    part: Option<i32>,
     request_id: &str,
 ) -> Result<Response> {
-    let requested = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok());
+    let requested = single(headers, "range")?;
+    ensure!(
+        requested.is_none() || part.is_none(),
+        RequestError::InvalidRequest
+    );
+    let checksum_mode = match single(headers, "x-amz-checksum-mode")? {
+        Some("ENABLED") => true,
+        None => false,
+        _ => bail!(RequestError::InvalidArgument),
+    };
     let select = |object: &ObjectHead| {
         check_conditions(object, headers)?;
+        if let Some(part) = &object.part {
+            return Ok(part.offset..part.offset + part.size);
+        }
         parse_range(requested, object.size)
     };
-    let partial = requested.is_some();
+    let partial = requested.is_some() || part.is_some();
+    let response_headers =
+        |object: &ObjectHead, range: &std::ops::Range<i64>| -> Result<HeaderMap> {
+            let mut result = object_headers(object, range, partial);
+            if part.is_some()
+                && let Some(count) = object.metadata.part_count
+            {
+                result.insert("x-amz-mp-parts-count", count.into());
+            }
+            if checksum_mode && requested.is_none() {
+                let checksum = match &object.part {
+                    Some(part) => part.checksum.as_ref(),
+                    None => object.metadata.checksum.as_ref(),
+                };
+                if let Some(checksum) = checksum {
+                    checksum_headers(&mut result, checksum)?;
+                }
+            }
+            Ok(result)
+        };
     let status = if partial {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
     };
     if head_only {
-        let head = engine.head_object(bucket, key).await?;
-        let headers = object_headers(&head, &select(&head)?, partial);
+        let head = engine.head_object(bucket, key, part).await?;
+        let headers = response_headers(&head, &select(&head)?)?;
         return Ok((status, headers, Body::empty()).into_response());
     }
 
-    let read = engine.open_read(bucket, key, select).await?;
+    let read = engine.open_read(bucket, key, part, select).await?;
     let range = &read.snapshot.range;
-    let headers = object_headers(&read.snapshot.head, range, partial);
+    let headers = response_headers(&read.snapshot.head, range)?;
     if range.is_empty() {
         return Ok((status, headers, Body::empty()).into_response());
     }
@@ -95,24 +127,78 @@ pub(super) async fn copy_object(
     condition: &ObjectCondition,
 ) -> Result<Response> {
     let (source_bucket, source_key) = parse_copy_source(source)?;
-    let source_object = state.engine.get_object(&source_bucket, &source_key).await?;
-    check_copy_source_conditions(&source_object, headers)?;
-    let metadata = if headers
-        .get("x-amz-metadata-directive")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("REPLACE"))
-        .unwrap_or(false)
+    let source_object = state
+        .engine
+        .head_object(&source_bucket, &source_key, None)
+        .await?;
+    check_copy_source_conditions(&source_object.etag, source_object.modified_at, headers)?;
+    if let Some(name) = single(headers, "x-amz-checksum-algorithm")?
+        && !source_object
+            .metadata
+            .checksum
+            .as_ref()
+            .is_some_and(|c| c.spec.algorithm.name() == name)
     {
-        metadata_from_headers(headers)
-    } else {
-        source_object.metadata.clone()
+        bail!(RequestError::NotImplemented);
+    }
+    let metadata = match single(headers, "x-amz-metadata-directive")? {
+        Some("REPLACE") => metadata_from_headers(headers),
+        Some("COPY") | None => source_object.metadata.clone(),
+        _ => bail!(RequestError::InvalidArgument),
     };
     let object = state
         .engine
         .copy_object(&source_object, bucket, key, &metadata, condition)
         .await?;
     xml_response(CopyObjectResult {
+        checksum: object.metadata.checksum.map(Into::into),
         etag: quoted(&object.etag),
         last_modified: format_time(object.modified_at),
+    })
+}
+
+pub(super) async fn copy_part(
+    engine: &Engine,
+    bucket: &str,
+    key: &str,
+    upload: &str,
+    number: i32,
+    source: &str,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let (source_bucket, source_key) = parse_copy_source(source)?;
+    let requested = single(headers, "x-amz-copy-source-range")?;
+    let part = engine
+        .copy_part(
+            bucket,
+            key,
+            upload,
+            number,
+            (&source_bucket, &source_key),
+            |head| {
+                check_copy_source_conditions(&head.etag, head.modified_at, headers)?;
+                if let Some(value) = requested {
+                    let (start, end) = value
+                        .strip_prefix("bytes=")
+                        .and_then(|v| v.split_once('-'))
+                        .ok_or(RequestError::InvalidRange)?;
+                    let start = start
+                        .parse::<i64>()
+                        .map_err(|_| RequestError::InvalidRange)?;
+                    let end = end.parse::<i64>().map_err(|_| RequestError::InvalidRange)?;
+                    ensure!(
+                        start >= 0 && start <= end && end < head.size,
+                        RequestError::InvalidRange
+                    );
+                    return Ok(start..end + 1);
+                }
+                Ok(0..head.size)
+            },
+        )
+        .await?;
+    xml_response(CopyPartResult {
+        etag: quoted(&part.etag),
+        last_modified: format_time(time::OffsetDateTime::now_utc().unix_timestamp()),
+        checksum: part.checksum.map(Into::into),
     })
 }

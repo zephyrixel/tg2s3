@@ -34,11 +34,12 @@ impl Engine {
         &self,
         bucket: &str,
         key: &str,
-        body: UploadInput,
+        mut body: UploadInput,
         metadata: ObjectMetadata,
         condition: ObjectCondition,
     ) -> Result<ObjectRecord> {
         self.require_bucket(bucket).await?;
+        body.checksums.prepare(None)?;
         check_size(body.length, self.config.max_object_size)?;
         if !condition.allows(self.db.etag(bucket, key).await?.as_deref()) {
             bail!(RequestError::PreconditionFailed);
@@ -99,19 +100,6 @@ impl Engine {
             .delete_object(bucket, key, condition)
             .await?
             .is_some())
-    }
-
-    pub async fn copy_object(
-        &self,
-        source: &ObjectRecord,
-        bucket: &str,
-        key: &str,
-        metadata: &ObjectMetadata,
-        condition: &ObjectCondition,
-    ) -> Result<ObjectRecord> {
-        self.db
-            .copy_object(source, bucket, key, metadata, condition)
-            .await
     }
 }
 

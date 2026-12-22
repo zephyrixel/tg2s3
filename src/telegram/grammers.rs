@@ -197,7 +197,7 @@ impl GrammersClient {
         start: i64,
         end: i64,
     ) -> Result<DownloadStream> {
-        if start < 0 || end < start || end >= block.size {
+        if start < 0 || end < start || end >= block.document_size {
             bail!("invalid Telegram range");
         }
         let message_id =
@@ -220,7 +220,7 @@ impl GrammersClient {
             .is_some_and(|expected| document.id() != expected)
             || document
                 .size()
-                .is_some_and(|size| Some(size) != usize::try_from(block.size).ok())
+                .is_some_and(|size| Some(size) != usize::try_from(block.document_size).ok())
         {
             bail!("Telegram returned a different document than the indexed block");
         }

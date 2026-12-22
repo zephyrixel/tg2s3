@@ -1,14 +1,13 @@
-use crate::model::{ListingRecord, ObjectCondition, ObjectMetadata, ObjectRecord, key_successor};
+use crate::model::{
+    ListingRecord, ObjectCondition, ObjectHead, ObjectMetadata, ObjectRecord, key_successor,
+};
 use crate::request_error::RequestError;
 use anyhow::Result;
 use sqlx::Row;
 use uuid::Uuid;
 
 use super::Db;
-use super::support::{
-    ensure_blocks_not_queued, insert_object_blocks, load_object_blocks_tx, now, parse_metadata,
-    remove_existing_object,
-};
+use super::support::{load_object_blocks_tx, now, parse_metadata, remove_existing_object};
 
 impl Db {
     pub(crate) async fn etag(&self, bucket: &str, key: &str) -> Result<Option<String>> {
@@ -116,40 +115,57 @@ impl Db {
         Ok(Some(released))
     }
 
-    pub async fn copy_object(
+    pub(crate) async fn copy_object(
         &self,
-        source: &ObjectRecord,
+        source: &ObjectHead,
         bucket: &str,
         key: &str,
         metadata: &ObjectMetadata,
         condition: &ObjectCondition,
-    ) -> Result<ObjectRecord> {
+    ) -> Result<ObjectHead> {
         let mut tx = self.begin_bucket_write(bucket).await?;
-        let current: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM objects
-             WHERE id = ?1 AND bucket = ?2 AND object_key = ?3 AND generation = ?4)",
+        // The generation distinguishes an overwritten source even if SQLite
+        // reused its row ID. Keep both manifests entirely inside SQLite.
+        let same_key: bool = sqlx::query_scalar(
+            "SELECT bucket = ?1 AND object_key = ?2 FROM objects WHERE id = ?3 AND generation = ?4",
         )
+        .bind(bucket)
+        .bind(key)
         .bind(source.id)
-        .bind(&source.bucket)
-        .bind(&source.key)
         .bind(&source.generation)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !current {
-            return Err(anyhow::anyhow!(RequestError::PreconditionFailed)
-                .context("copy source version changed"));
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(RequestError::PreconditionFailed)?;
+        let mut metadata = metadata.clone();
+        metadata.part_count = source.metadata.part_count;
+        metadata.checksum = source.metadata.checksum.clone();
+        let timestamp = now();
+        let generation = Uuid::new_v4().simple().to_string();
+        if same_key {
+            if !condition.allows(Some(&source.etag)) {
+                anyhow::bail!(RequestError::PreconditionFailed);
+            }
+            sqlx::query(
+                "UPDATE objects SET metadata_json = ?1, modified_at = ?2, generation = ?3
+                 WHERE id = ?4",
+            )
+            .bind(serde_json::to_string(&metadata)?)
+            .bind(timestamp)
+            .bind(&generation)
+            .bind(source.id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(ObjectHead {
+                metadata,
+                modified_at: timestamp,
+                generation,
+                ..source.clone()
+            });
         }
-        let source_block_ids = source
-            .blocks
-            .iter()
-            .map(|block| block.id)
-            .collect::<Vec<_>>();
-        ensure_blocks_not_queued(&mut tx, &source_block_ids).await?;
         let released = remove_existing_object(&mut tx, bucket, key, condition)
             .await?
             .unwrap_or_default();
-        let timestamp = now();
-        let generation = Uuid::new_v4().simple().to_string();
         let object_row = sqlx::query(
             "INSERT INTO objects
              (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
@@ -160,42 +176,36 @@ impl Db {
         .bind(key)
         .bind(source.size)
         .bind(&source.etag)
-        .bind(serde_json::to_string(metadata)?)
+        .bind(serde_json::to_string(&metadata)?)
         .bind(timestamp)
         .bind(&generation)
         .fetch_one(&mut *tx)
         .await?;
         let object_id: i64 = object_row.get("id");
-        insert_object_blocks(&mut tx, object_id, &source.blocks).await?;
         sqlx::query(
-            "UPDATE telegram_blocks SET ref_count = ref_count + 1, state = 'committed'
-                     WHERE id IN (SELECT block_id FROM object_blocks WHERE object_id = ?1)",
+            "INSERT INTO object_blocks(object_id, ordinal, block_id, byte_offset, size, document_offset)
+             SELECT ?1, ordinal, block_id, byte_offset, size, document_offset FROM object_blocks WHERE object_id = ?2",
         )
         .bind(object_id)
+        .bind(source.id)
         .execute(&mut *tx)
         .await?;
-        // A metadata-only copy onto itself may just have queued these IDs.
         sqlx::query(
-            "DELETE FROM gc_queue WHERE block_id IN (
-                     SELECT block_id FROM object_blocks WHERE object_id = ?1)",
+            "INSERT INTO object_parts(object_id, part_number, byte_offset, size, etag, checksum_json)
+             SELECT ?1, part_number, byte_offset, size, etag, checksum_json FROM object_parts WHERE object_id = ?2",
         )
         .bind(object_id)
+        .bind(source.id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         self.released(released);
-        let object = ObjectRecord {
+        Ok(ObjectHead {
             id: object_id,
             generation,
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            size: source.size,
-            etag: source.etag.clone(),
-            metadata: metadata.clone(),
-            created_at: timestamp,
+            metadata,
             modified_at: timestamp,
-            blocks: source.blocks.clone(),
-        };
-        Ok(object)
+            ..source.clone()
+        })
     }
 }

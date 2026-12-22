@@ -1,4 +1,4 @@
-use crate::checksum::Checksums;
+use crate::checksum::{Checksum, Checksums};
 use crate::engine::{UploadInput, WriteStream};
 use crate::limits::{TransferDirection, TransferLimits};
 use crate::request_error::RequestError;
@@ -77,9 +77,8 @@ impl<'a> UploadBody<'a> {
         Ok(Some(self.pending.split_to(len as usize)))
     }
 
-    pub(super) fn etag(self) -> Result<String> {
+    pub(super) fn finish(self) -> Result<(String, Option<Checksum>)> {
         let digest = self.digest.finalize();
-        self.checksums.verify(&digest)?;
-        Ok(format!("{digest:x}"))
+        Ok((format!("{digest:x}"), self.checksums.verify(&digest)?))
     }
 }

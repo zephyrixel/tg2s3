@@ -84,6 +84,8 @@ pub(super) async fn upload_one(
         ordinal: spec.ordinal,
         offset: spec.offset,
         size: spec.size as i64,
+        document_size: spec.size as i64,
+        document_offset: 0,
         chat_id: context.config.chat_id,
         message_id: document.message_id,
         backend: document.backend,

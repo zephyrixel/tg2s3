@@ -30,9 +30,20 @@ impl SigV4 {
         headers: &HeaderMap,
         payload_hash_override: Option<&str>,
     ) -> Result<()> {
+        self.authenticate(method, uri, headers, payload_hash_override)
+            .map(drop)
+    }
+
+    pub(crate) fn authenticate(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        payload_hash_override: Option<&str>,
+    ) -> Result<Option<ChunkVerifier>> {
         let Some(access_key) = &self.access_key else {
             if self.allow_anonymous {
-                return Ok(());
+                return Ok(None);
             }
             bail!(RequestError::AccessDenied);
         };
@@ -117,6 +128,17 @@ impl SigV4 {
             (credential, signed_headers, signature, amz_date, None)
         };
 
+        // A presigned PUT only grants access to its destination. A copy
+        // source must also be covered by the signature. Query parameters
+        // are authenticated separately in the canonical query string.
+        if headers.contains_key("x-amz-copy-source")
+            && !signed_headers
+                .split(';')
+                .any(|name| name == "x-amz-copy-source")
+        {
+            bail!(RequestError::AccessDenied);
+        }
+
         let credential_parts: Vec<&str> = credential.split('/').collect();
         if credential_parts.len() != 5
             || credential_parts[0] != access_key
@@ -188,6 +210,50 @@ impl SigV4 {
         if !matches && !matches_unsigned {
             bail!(RequestError::SignatureDoesNotMatch);
         }
+        Ok(payload_hash
+            .starts_with("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .then_some(ChunkVerifier {
+                signing_key,
+                scope,
+                date: amz_date,
+                previous: signature,
+            }))
+    }
+}
+
+/// The seed signature was authenticated with this request's signing key.
+/// Each verified signature binds the next chunk, including the zero chunk.
+pub(crate) struct ChunkVerifier {
+    signing_key: Vec<u8>,
+    scope: String,
+    date: String,
+    previous: String,
+}
+
+impl ChunkVerifier {
+    pub(crate) fn chunk(&mut self, hash: Sha256, signature: &str) -> Result<()> {
+        let suffix = format!("{:x}\n{:x}", Sha256::digest([]), hash.finalize());
+        self.verify("PAYLOAD", &suffix, signature)
+    }
+
+    pub(crate) fn trailer(&mut self, field: &str, signature: &str) -> Result<()> {
+        self.verify(
+            "TRAILER",
+            &hex::encode(Sha256::digest(field.as_bytes())),
+            signature,
+        )
+    }
+
+    fn verify(&mut self, kind: &str, suffix: &str, signature: &str) -> Result<()> {
+        let input = format!(
+            "AWS4-HMAC-SHA256-{kind}\n{}\n{}\n{}\n{suffix}",
+            self.date, self.scope, self.previous
+        );
+        let expected = hex::encode(hmac_bytes(&self.signing_key, input.as_bytes())?);
+        if !bool::from(expected.as_bytes().ct_eq(signature.as_bytes())) {
+            bail!(RequestError::SignatureDoesNotMatch);
+        }
+        self.previous = expected;
         Ok(())
     }
 }

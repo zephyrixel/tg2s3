@@ -1,109 +1,137 @@
-use super::request_content_length;
-use crate::checksum::{Checksum, Checksums};
-use crate::engine::UploadInput;
+use super::{chunked, headers::single};
+use crate::auth::ChunkVerifier;
+use crate::checksum::{Algorithm, Checksums, Expected};
+use crate::engine::{UploadInput, WriteStream};
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail, ensure};
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, header};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use crc::Crc;
 use futures_util::TryStreamExt;
 
 const MAX_CONTROL_BODY: usize = 4 * 1024 * 1024;
-static CRC32: Crc<u32> = Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
-static CRC32C: Crc<u32> = Crc::<u32>::new(&crc::CRC_32_ISCSI);
-static CRC64NVME: Crc<u64> = Crc::<u64>::new(&crc::CRC_64_NVME);
 
-pub(super) fn upload_input(headers: &HeaderMap, body: Body) -> Result<UploadInput> {
-    let stream = body.into_data_stream().map_err(anyhow::Error::from);
+fn is_streaming_payload(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-amz-content-sha256")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("STREAMING-"))
+        || headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("aws-chunked"))
+            })
+}
+
+fn length(headers: &HeaderMap, name: &str) -> Result<Option<i64>> {
+    single(headers, name)?
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| RequestError::InvalidRequest.into())
+        })
+        .transpose()
+}
+
+pub(super) fn upload_input(
+    headers: &HeaderMap,
+    body: Body,
+    verifier: Option<ChunkVerifier>,
+) -> Result<UploadInput> {
+    let mut checksums = checksums(headers, false)?;
+    let stream: WriteStream = Box::pin(body.into_data_stream().map_err(anyhow::Error::from));
+    let (stream, length) = if is_streaming_payload(headers) {
+        let stream = chunked::decode(headers, stream, verifier, &mut checksums)?;
+        (stream, length(headers, "x-amz-decoded-content-length")?)
+    } else {
+        ensure!(
+            !headers.contains_key("x-amz-trailer"),
+            RequestError::InvalidRequest
+        );
+        (stream, length(headers, "content-length")?)
+    };
+    check_algorithm(headers, &checksums)?;
     Ok(UploadInput {
-        stream: Box::pin(stream),
-        length: request_content_length(headers)?,
-        checksums: checksums(headers)?,
+        stream,
+        length,
+        checksums,
     })
 }
 
-// Control operations can mutate the catalog without polling the request
-// body. Verify them before dispatch, even for an otherwise bodyless DELETE.
-pub(super) async fn verify_control(headers: &HeaderMap, body: Body) -> Result<Body> {
-    let checks = checksums(headers)?;
-    if checks.md5.is_none() && checks.extra.is_empty() {
+// On CompleteMultipartUpload the checksum describes the assembled object.
+// Content-MD5 and the SigV4 payload digest still cover the control XML.
+pub(super) async fn verify_control(
+    headers: &HeaderMap,
+    body: Body,
+    completion: bool,
+) -> Result<Body> {
+    if is_streaming_payload(headers) || headers.contains_key("x-amz-trailer") {
+        bail!(RequestError::NotImplemented);
+    }
+    let checks = checksums(headers, completion)?;
+    if !completion {
+        check_algorithm(headers, &checks)?;
+    }
+    if checks.md5.is_none() && checks.signed.is_none() && checks.algorithm().is_none() {
         return Ok(body);
     }
-    let bytes = to_bytes(body, MAX_CONTROL_BODY).await.map_err(|error| {
-        anyhow!(RequestError::InvalidRequest).context(format!("read control body: {error}"))
-    })?;
+    let bytes = to_bytes(body, MAX_CONTROL_BODY)
+        .await
+        .map_err(|_| RequestError::InvalidRequest)?;
     checks.verify_bytes(&bytes)?;
     Ok(Body::from(bytes))
 }
 
-fn checksums(headers: &HeaderMap) -> Result<Checksums> {
-    let mut checks = Checksums::default();
-    let mut sha256 = None;
-    if let Some(value) = single(headers, "x-amz-content-sha256")?
-        && value != "UNSIGNED-PAYLOAD"
-    {
-        let mut expected = [0; 32];
-        hex::decode_to_slice(value.as_bytes(), &mut expected)
-            .map_err(|_| anyhow!(RequestError::InvalidArgument))?;
-        sha256 = Some(expected);
-        checks.extra.push(Checksum::Sha256(
-            Default::default(),
-            expected,
-            RequestError::XAmzContentSHA256Mismatch,
-        ));
+fn check_algorithm(headers: &HeaderMap, checks: &Checksums) -> Result<()> {
+    if let Some(name) = single(headers, "x-amz-sdk-checksum-algorithm")? {
+        ensure!(
+            Some(Algorithm::parse(name)?) == checks.algorithm(),
+            RequestError::InvalidRequest
+        );
     }
-    if let Some(value) = single(headers, "content-md5")? {
-        checks.md5 = Some(decode(value).map_err(|_| anyhow!(RequestError::InvalidDigest))?);
-    }
-    if let Some(algorithm) = single(headers, "x-amz-sdk-checksum-algorithm")? {
-        let algorithm = algorithm
-            .to_str()
-            .map_err(|_| anyhow!(RequestError::InvalidArgument))?;
-        if !headers.contains_key(format!("x-amz-checksum-{algorithm}")) {
-            bail!(RequestError::InvalidRequest);
-        }
-    }
+    Ok(())
+}
+
+pub(super) fn checksum_value(headers: &HeaderMap) -> Result<Option<(Algorithm, String)>> {
+    let mut value = None;
     for name in headers.keys() {
         let Some(algorithm) = name.as_str().strip_prefix("x-amz-checksum-") else {
             continue;
         };
-        let value = single(headers, name.as_str())?.unwrap();
-        let checksum = match algorithm {
-            "crc32" => Checksum::Crc32(CRC32.digest(), decode(value)?),
-            "crc32c" => Checksum::Crc32(CRC32C.digest(), decode(value)?),
-            "crc64nvme" => Checksum::Crc64(CRC64NVME.digest(), decode(value)?),
-            "sha1" => Checksum::Sha1(Default::default(), decode(value)?),
-            "sha256" => {
-                let expected = decode(value)?;
-                if let Some(signed) = sha256 {
-                    if signed != expected {
-                        bail!(RequestError::BadDigest);
-                    }
-                    continue;
-                }
-                Checksum::Sha256(Default::default(), expected, RequestError::BadDigest)
-            }
-            _ => bail!(RequestError::NotImplemented),
-        };
-        checks.extra.push(checksum);
-    }
-    Ok(checks)
-}
-
-fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a HeaderValue>> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next();
-    if values.next().is_some() {
-        bail!(RequestError::InvalidArgument);
+        if matches!(algorithm, "algorithm" | "type") {
+            continue;
+        }
+        ensure!(value.is_none(), RequestError::InvalidRequest);
+        let digest = single(headers, name.as_str())?.expect("header from keys");
+        value = Some((Algorithm::parse(algorithm)?, digest.to_owned()));
     }
     Ok(value)
 }
 
-fn decode<const N: usize>(value: &HeaderValue) -> Result<[u8; N]> {
-    let mut expected = [0; N];
-    if STANDARD.decode_slice(value.as_bytes(), &mut expected) != Ok(N) {
-        bail!(RequestError::InvalidArgument);
+fn checksums(headers: &HeaderMap, completion: bool) -> Result<Checksums> {
+    let mut checks = Checksums::default();
+    if let Some(value) = single(headers, "x-amz-content-sha256")?
+        && value != "UNSIGNED-PAYLOAD"
+        && !value.starts_with("STREAMING-")
+    {
+        let mut expected = [0; 32];
+        hex::decode_to_slice(value, &mut expected).map_err(|_| RequestError::InvalidArgument)?;
+        checks.signed = Some(expected);
     }
-    Ok(expected)
+    if let Some(value) = single(headers, "content-md5")? {
+        let mut expected = [0; 16];
+        if STANDARD.decode_slice(value, &mut expected) != Ok(16) {
+            bail!(RequestError::InvalidDigest);
+        }
+        checks.md5 = Some(expected);
+    }
+    if !completion && let Some((algorithm, value)) = checksum_value(headers)? {
+        checks.add(algorithm, Expected::Header(algorithm.decode(&value)?));
+    }
+    Ok(checks)
 }

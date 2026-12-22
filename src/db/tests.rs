@@ -13,6 +13,8 @@ fn block(message_id: i64, size: i64) -> BlockRef {
         ordinal: 0,
         offset: 0,
         size,
+        document_size: size,
+        document_offset: 0,
         chat_id: -100,
         message_id,
         backend: TelegramBackend::BotApi,
@@ -26,6 +28,7 @@ fn block(message_id: i64, size: i64) -> BlockRef {
 #[test]
 fn rejects_inconsistent_part_layouts() {
     let part = PartRecord {
+        checksum: None,
         upload_id: "upload".to_string(),
         part_number: 1,
         size: 4,
@@ -158,6 +161,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     let id = db.add_staged_block(&staged).await?;
     let staged = BlockRef { id, ..staged };
     let part = PartRecord {
+        checksum: None,
         upload_id: upload.upload_id.clone(),
         part_number: 0,
         size: 3,
@@ -184,11 +188,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     assert_eq!(loaded.blocks[0].backend, TelegramBackend::Grammers);
     assert_eq!(loaded.blocks[0].document_id, Some(42));
 
-    let source = db
-        .get_object("bucket", "one")
-        .await?
-        .expect("source object");
-    assert_eq!(source.blocks.len(), 1);
+    let source = db.object_head("bucket", "one", None).await?;
 
     let conditional_upload = UploadRecord {
         upload_id: "conditional-upload".to_string(),
@@ -206,6 +206,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         ..replacement
     };
     let replacement_part = PartRecord {
+        checksum: None,
         upload_id: conditional_upload.upload_id.clone(),
         part_number: 0,
         size: 3,
@@ -364,6 +365,14 @@ async fn baseline_adopts_existing_database_without_losing_metadata() -> Result<(
     )
     .execute(&legacy)
     .await?;
+    sqlx::query(include_str!(
+        "../../migrations/20260801010000_bucket_cors.sql"
+    ))
+    .execute(&legacy)
+    .await?;
+    sqlx::query("INSERT INTO bucket_cors VALUES('legacy', ?1, 1, 1)")
+        .bind(r#"{"allowed_origins":["https://client.test"],"allowed_methods":["GET"],"max_age_seconds":42}"#)
+        .execute(&legacy).await?;
     legacy.close().await;
 
     let db = Db::open(&path).await?;
@@ -372,7 +381,9 @@ async fn baseline_adopts_existing_database_without_losing_metadata() -> Result<(
     assert_eq!(object.size, 3);
     assert_eq!(object.etag, "etag");
     assert_eq!(object.generation.len(), 32);
-    assert!(db.get_bucket_cors("legacy").await?.is_none());
+    let cors = db.get_bucket_cors("legacy").await?.expect("legacy rule");
+    assert_eq!(cors.rules[0].allowed_origins, ["https://client.test"]);
+    assert_eq!(cors.rules[0].max_age_seconds, Some(42));
     Ok(())
 }
 
@@ -436,6 +447,7 @@ async fn queued_stale_block_cannot_be_reused_for_commit() -> Result<()> {
     let staged = BlockRef { id, ..staged };
     assert_eq!(db.queue_stale_blocks(now() + 1, 1).await?, 1);
     let part = PartRecord {
+        checksum: None,
         upload_id: upload.upload_id.clone(),
         part_number: 0,
         size: 3,
@@ -566,6 +578,7 @@ async fn completing_and_aborting_upload_are_serialized() -> Result<()> {
     let block = block(1, 3);
     let block_id = db.add_staged_block(&block).await?;
     let part = PartRecord {
+        checksum: None,
         upload_id: upload.upload_id.clone(),
         part_number: 0,
         size: 3,

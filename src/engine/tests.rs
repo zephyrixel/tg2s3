@@ -214,6 +214,8 @@ fn validates_object_block_layout() {
             ordinal: 0,
             offset: 0,
             size: 3,
+            document_size: 3,
+            document_offset: 0,
             chat_id: -100,
             message_id: 1,
             backend: TelegramBackend::BotApi,
@@ -230,6 +232,8 @@ fn validates_object_block_layout() {
         offset: 3,
         ..duplicate.blocks[0].clone()
     });
+    assert!(validate_object_layout(&duplicate).is_ok());
+    duplicate.blocks[1].document_offset = 1;
     assert!(validate_object_layout(&duplicate).is_err());
 
     let mut invalid = object;
@@ -380,7 +384,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .await?;
     assert_eq!(object.size, data.len() as i64);
     let read = engine
-        .open_read(&object.bucket, &object.key, |_| Ok(6..14))
+        .open_read(&object.bucket, &object.key, None, |_| Ok(6..14))
         .await?;
     assert_eq!(read.snapshot.blocks.len(), 2);
     assert_eq!(read.snapshot.pin.len(), 2);
@@ -473,6 +477,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     // the current object, even when the versioned key is last in a batch.
     for request in [
         client.put(format!("{endpoint}?tagging")).body("<Tagging/>"),
+        client.put(&endpoint).header("x-amz-acl", "public-read"),
+        client.put(&endpoint).header("x-amz-server-side-encryption", "AES256"),
         client.delete(format!("{endpoint}?versionId=old")),
         client.post(format!("http://{s3_address}/bucket/?delete")).body(
             "<Delete><Object><Key>http-key</Key></Object><Object><Key>file</Key><VersionId>v</VersionId></Object></Delete>"
@@ -495,8 +501,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert_eq!(kept.headers()["content-type"], "text/plain");
     assert_eq!(kept.bytes().await?, "abcdef");
 
-    // aws-chunked streaming payloads carry chunk framing and must be rejected
-    // instead of stored verbatim.
+    // Signed chunks require an authenticated seed, even on an anonymous server.
     let streaming = client
         .put(format!("http://{s3_address}/bucket/streaming-reject"))
         .header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
@@ -745,6 +750,11 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
                 <ExposeHeader>ETag</ExposeHeader>
                 <MaxAgeSeconds>600</MaxAgeSeconds>
               </CORSRule>
+              <CORSRule>
+                <AllowedOrigin>https://*.upload.example</AllowedOrigin>
+                <AllowedMethod>PUT</AllowedMethod>
+                <AllowedHeader>x-amz-*</AllowedHeader>
+              </CORSRule>
             </CORSConfiguration>
         "#;
     let response = client
@@ -758,7 +768,20 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .send()
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert!(response.text().await?.contains("cloudreve.example"));
+    assert_eq!(response.text().await?.matches("<CORSRule>").count(), 2);
+    for (origin, status) in [
+        ("https://cloudreve.example", StatusCode::FORBIDDEN),
+        ("https://app.upload.example", StatusCode::NO_CONTENT),
+    ] {
+        let response = client
+            .request(reqwest::Method::OPTIONS, &endpoint)
+            .header("origin", origin)
+            .header("access-control-request-method", "PUT")
+            .header("access-control-request-headers", "X-Amz-Date")
+            .send()
+            .await?;
+        assert_eq!(response.status(), status);
+    }
     let response = client
         .delete(format!("http://{s3_address}/bucket?cors"))
         .send()
@@ -797,19 +820,20 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .nth(1)
         .and_then(|value| value.split("</UploadId>").next())
         .ok_or_else(|| anyhow!("missing multipart upload id"))?;
-    let part_response = client
+    // Copy a slice straddling two Telegram documents without re-uploading.
+    let copy = client
         .put(format!(
             "{multipart_base}?partNumber=1&uploadId={upload_id}"
         ))
-        .body("part-data")
+        .header("x-amz-copy-source", "/bucket/file")
+        .header("x-amz-copy-source-range", "bytes=6-13")
         .send()
+        .await?
+        .error_for_status()?
+        .text()
         .await?;
-    assert_eq!(part_response.status(), reqwest::StatusCode::OK);
-    let part_etag = part_response
-        .headers()
-        .get("etag")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| anyhow!("missing part etag"))?;
+    let part_etag = format!("{:x}", <md5::Md5 as md5::Digest>::digest(b"telegram"));
+    assert!(copy.contains(&part_etag));
     // Upload a second part that the completion below does not reference: S3
     // allows completing with a subset, and the unused part must be reclaimed.
     assert_eq!(
@@ -851,18 +875,6 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert!(second_parts.contains("<PartNumber>2</PartNumber>"));
     assert!(second_parts.contains("<IsTruncated>false</IsTruncated>"));
     let delete_count_before_complete = delete_count.load(std::sync::atomic::Ordering::SeqCst);
-    // UploadPartCopy is unsupported and must not silently create a part.
-    assert_eq!(
-        client
-            .put(format!(
-                "{multipart_base}?partNumber=3&uploadId={upload_id}"
-            ))
-            .header("x-amz-copy-source", "/bucket/file")
-            .send()
-            .await?
-            .status(),
-        reqwest::StatusCode::NOT_IMPLEMENTED
-    );
     let complete_xml = format!(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
     );
@@ -921,10 +933,16 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(
-        client.get(&multipart_base).send().await?.bytes().await?,
-        Bytes::from_static(b"part-data")
-    );
+    let copied = engine.get_object("bucket", "multipart").await?;
+    assert_eq!(copied.blocks[0].id, object.blocks[0].id);
+    assert_eq!(copied.blocks[1].id, object.blocks[1].id);
+    let part = client
+        .get(format!("{multipart_base}?partNumber=1"))
+        .send()
+        .await?;
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.headers()["x-amz-mp-parts-count"], "1");
+    assert_eq!(part.bytes().await?, "telegram");
     // Reclaim the two unused part chunks and the previous object.
     wait_for_deletes(&delete_count, delete_count_before_complete + 3).await?;
 
@@ -989,6 +1007,17 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     );
     wait_for_deletes(&delete_count, delete_count_before_shared_copy_delete + 1).await?;
 
+    // Only the source's last document is unreferenced after deletion.
+    let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
+    engine
+        .delete_object("bucket", "file", &ObjectCondition::default())
+        .await?;
+    wait_for_deletes(&delete_count, before + 1).await?;
+    assert_eq!(
+        client.get(&multipart_base).send().await?.bytes().await?,
+        "telegram"
+    );
+
     // From here on the test drives the GC explicitly.
     gc.abort();
     let _ = gc.await;
@@ -1000,6 +1029,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         ordinal: 0,
         offset: 0,
         size: 1,
+        document_size: 1,
+        document_offset: 0,
         chat_id: -200,
         message_id: 1,
         backend: TelegramBackend::BotApi,
@@ -1072,7 +1103,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     // Digest failure can leave confirmed blocks queued for collection.
     engine.run_gc(100).await?;
     let pinned = engine
-        .open_read("bucket", "content-check", |head| Ok(0..head.size))
+        .open_read("bucket", "content-check", None, |head| Ok(0..head.size))
         .await?;
     let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     assert!(

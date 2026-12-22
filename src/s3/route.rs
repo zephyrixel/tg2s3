@@ -1,13 +1,16 @@
 use super::cors::{delete_bucket_cors, get_bucket_cors, put_bucket_cors};
 use super::list::{list_buckets, list_objects};
 use super::multipart::{complete_multipart, list_multipart_uploads, list_parts, multi_delete};
-use super::object::{copy_object, get_object};
+use super::object::{copy_object, copy_part, get_object};
 use super::target::{Resource, Target, response_header};
 use super::xml::{BucketLocation, InitiateMultipartUpload, xml_response};
 use super::{
     AppState, body, empty_response, metadata_from_headers, object_condition, query_value, quoted,
     validate_bucket,
 };
+use super::{attributes, headers};
+use crate::auth::ChunkVerifier;
+use crate::checksum::Checksum;
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use axum::body::Body;
@@ -20,6 +23,7 @@ pub(super) async fn dispatch(
     query: &[(String, String)],
     body: Body,
     request_id: &str,
+    verifier: Option<ChunkVerifier>,
 ) -> Result<Response> {
     let Parts {
         method,
@@ -32,20 +36,24 @@ pub(super) async fn dispatch(
     }
     let target = Target::parse(uri, headers, state.public_host.as_deref())?;
     let resource = Resource::parse(method, query)?;
-    // Completion checksum headers describe the assembled object, not the
-    // control XML. Only individual upload parts support these checksums.
-    if *method == Method::POST
-        && matches!(resource, Resource::Upload(_))
-        && headers
-            .keys()
-            .any(|name| name.as_str().starts_with("x-amz-checksum-"))
+    let resolved = headers::request_headers(headers, query)?;
+    let headers = resolved.as_ref();
+    headers::check_features(headers)?;
+    let copy_source = headers::single(headers, "x-amz-copy-source")?;
+    let completion = *method == Method::POST && matches!(resource, Resource::Upload(_));
+    let init = *method == Method::POST && resource == Resource::Uploads;
+    let streamed = *method == Method::PUT && target.key.is_some() && copy_source.is_none();
+    let copy_object_request = copy_source.is_some() && resource == Resource::Base;
+    if copy_source.is_some() && (*method != Method::PUT || target.key.is_none())
+        || headers.contains_key("x-amz-checksum-algorithm") && !init && !copy_object_request
+        || headers.contains_key("x-amz-checksum-type") && !init && !completion
+        || headers.contains_key("x-amz-copy-source-range")
+            && !(copy_source.is_some() && matches!(resource, Resource::Upload(_)))
     {
-        bail!(RequestError::NotImplemented);
+        bail!(RequestError::InvalidRequest);
     }
-    let copy_source = headers.get("x-amz-copy-source");
-    let streamed = method == Method::PUT && target.key.is_some() && copy_source.is_none();
     let body = if !streamed && matches!(*method, Method::PUT | Method::POST | Method::DELETE) {
-        body::verify_control(headers, body).await?
+        body::verify_control(headers, body, completion).await?
     } else {
         body
     };
@@ -64,23 +72,25 @@ pub(super) async fn dispatch(
         (Resource::Base, &Method::PUT) => {
             let condition = object_condition(headers);
             if let Some(source) = copy_source {
-                let source = source
-                    .to_str()
-                    .map_err(|_| anyhow!(RequestError::InvalidRequest))?;
                 return copy_object(state, bucket, key, source, headers, &condition).await;
             }
             let object = engine
                 .put_object(
                     bucket,
                     key,
-                    body::upload_input(headers, body)?,
+                    body::upload_input(headers, body, verifier)?,
                     metadata_from_headers(headers),
                     condition,
                 )
                 .await?;
-            etag_response(&object.etag)
+            etag_response(&object.etag, object.metadata.checksum.as_ref())
         }
-        (Resource::Base, &Method::GET | &Method::HEAD) => {
+        (Resource::Attributes, &Method::GET) => attributes::get(engine, bucket, key, headers).await,
+        (Resource::Base | Resource::ReadPart(_), &Method::GET | &Method::HEAD) => {
+            let part = match resource {
+                Resource::ReadPart(number) => Some(number),
+                _ => None,
+            };
             let mut overrides = axum::http::HeaderMap::new();
             for (name, value) in query {
                 if let Some(header) = response_header(name) {
@@ -95,6 +105,7 @@ pub(super) async fn dispatch(
                 key,
                 headers,
                 method == Method::HEAD,
+                part,
                 request_id,
             )
             .await?;
@@ -109,30 +120,50 @@ pub(super) async fn dispatch(
         }
         (Resource::Base, &Method::POST) => Err(anyhow!(RequestError::NotImplemented)),
         (Resource::Uploads, &Method::POST) => {
-            let upload_id = engine
-                .create_multipart(bucket, key, metadata_from_headers(headers))
-                .await?;
-            xml_response(InitiateMultipartUpload {
+            let spec = headers::multipart_spec(headers)?;
+            let mut metadata = metadata_from_headers(headers);
+            metadata.checksum_spec = spec;
+            let upload_id = engine.create_multipart(bucket, key, metadata).await?;
+            let mut response = xml_response(InitiateMultipartUpload {
                 bucket: bucket.to_owned(),
                 key: key.to_owned(),
                 upload_id,
-            })
+            })?;
+            if let Some(spec) = spec {
+                headers::spec_headers(response.headers_mut(), spec);
+            }
+            Ok(response)
         }
         (Resource::Upload(id), &Method::POST) => {
-            complete_multipart(engine, bucket, key, id, body, &object_condition(headers)).await
+            complete_multipart(
+                engine,
+                bucket,
+                key,
+                id,
+                body,
+                headers,
+                &object_condition(headers),
+            )
+            .await
         }
         (Resource::Upload(id), &Method::GET) => list_parts(engine, bucket, key, id, query).await,
         (Resource::Upload(id), &Method::PUT) => {
-            if copy_source.is_some() {
-                bail!(RequestError::NotImplemented);
-            }
             let number = query_value(query, "partNumber")
                 .and_then(|number| number.parse().ok())
                 .ok_or_else(|| anyhow!(RequestError::InvalidArgument))?;
+            if let Some(source) = copy_source {
+                return copy_part(engine, bucket, key, id, number, source, headers).await;
+            }
             let part = engine
-                .upload_part(bucket, key, id, number, body::upload_input(headers, body)?)
+                .upload_part(
+                    bucket,
+                    key,
+                    id,
+                    number,
+                    body::upload_input(headers, body, verifier)?,
+                )
                 .await?;
-            etag_response(&part.etag)
+            etag_response(&part.etag, part.checksum.as_ref())
         }
         (Resource::Upload(id), &Method::DELETE) => {
             if !engine.abort_multipart(bucket, key, id).await? {
@@ -144,11 +175,14 @@ pub(super) async fn dispatch(
     }
 }
 
-fn etag_response(etag: &str) -> Result<Response> {
+fn etag_response(etag: &str, checksum: Option<&Checksum>) -> Result<Response> {
     let mut response = empty_response(StatusCode::OK);
     response
         .headers_mut()
         .insert(header::ETAG, HeaderValue::from_str(&quoted(etag))?);
+    if let Some(checksum) = checksum {
+        headers::checksum_headers(response.headers_mut(), checksum)?;
+    }
     Ok(response)
 }
 
@@ -186,7 +220,12 @@ async fn dispatch_bucket(
         }
         (Resource::Base, &Method::HEAD) => {
             state.engine.require_bucket(bucket).await?;
-            Ok(empty_response(StatusCode::OK))
+            let mut response = empty_response(StatusCode::OK);
+            response.headers_mut().insert(
+                "x-amz-bucket-region",
+                HeaderValue::from_str(state.engine.region())?,
+            );
+            Ok(response)
         }
         (Resource::Base, &Method::DELETE) => {
             state.engine.delete_bucket(bucket).await?;

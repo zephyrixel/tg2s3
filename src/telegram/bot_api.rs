@@ -564,6 +564,8 @@ impl From<UploadedDocument> for BlockRef {
             ordinal: 0,
             offset: 0,
             size: document.file_size,
+            document_size: document.file_size,
+            document_offset: 0,
             chat_id: 0,
             message_id: document.message_id,
             backend: TelegramBackend::BotApi,

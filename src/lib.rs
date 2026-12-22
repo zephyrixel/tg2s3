@@ -1,7 +1,7 @@
 pub mod auth;
 mod block_store;
 pub mod bootstrap;
-mod checksum;
+pub mod checksum;
 pub mod config;
 pub mod db;
 pub mod engine;

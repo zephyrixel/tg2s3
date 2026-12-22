@@ -56,6 +56,8 @@ pub(super) enum Resource<'a> {
     Base,
     Cors,
     Location,
+    Attributes,
+    ReadPart(i32),
     Delete,
     Uploads,
     Upload(&'a str),
@@ -69,6 +71,15 @@ impl<'a> Resource<'a> {
             let selector = match name.as_str() {
                 "cors" => Self::Cors,
                 "location" => Self::Location,
+                "attributes" if *method == Method::GET => Self::Attributes,
+                "partNumber" if matches!(*method, Method::GET | Method::HEAD) => {
+                    let number = value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|n| (1..=crate::engine::MAX_MULTIPART_PARTS as i32).contains(n))
+                        .ok_or(RequestError::InvalidArgument)?;
+                    Self::ReadPart(number)
+                }
                 "delete" => Self::Delete,
                 "uploads" => Self::Uploads,
                 "uploadId" if !value.is_empty() => Self::Upload(value),
@@ -85,6 +96,7 @@ impl<'a> Resource<'a> {
                     continue;
                 }
                 name if *method == Method::GET && is_read_parameter(name) => continue,
+                name if *method == Method::HEAD && response_header(name).is_some() => continue,
                 _ => bail!(RequestError::NotImplemented),
             };
             if resource != Self::Base {

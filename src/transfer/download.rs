@@ -122,7 +122,11 @@ async fn open_block(
     let start = range.start.max(block.offset) - block.offset;
     let end = range.end.min(block.offset + block.size) - block.offset;
     let stream = telegram
-        .download_stream(&block, start, end - 1)
+        .download_stream(
+            &block,
+            block.document_offset + start,
+            block.document_offset + end - 1,
+        )
         .await
         .map_err(|error| block_error(block.ordinal, error))?;
     Ok(ActiveBlock {
