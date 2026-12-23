@@ -107,7 +107,7 @@ impl Db {
         &self,
         id: i64,
         problem: Problem,
-        rpc: Option<&str>,
+        upstream_code: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         if !matches!(problem, Problem::Unknown) {
@@ -119,13 +119,10 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         }
-        let (state, reason) = match problem {
-            Problem::Unknown => ("unknown", "unconfirmed_send"),
-            Problem::Refused => ("failed", "request_rejected"),
-            Problem::Limited => ("ready", "rate_limited"),
-            Problem::Repair => ("ready", "missing_segment"),
-            Problem::Expired => ("ready", "session_expired"),
-            Problem::Temporary => ("ready", "temporary_upload"),
+        let state = match problem {
+            Problem::Unknown => "unknown",
+            Problem::Refused => "failed",
+            Problem::Limited | Problem::Repair | Problem::Expired | Problem::Temporary => "ready",
         };
         sqlx::query(
             "UPDATE local_packs SET
@@ -137,7 +134,13 @@ impl Db {
                 retry_at=unixepoch()+CASE ?3 WHEN 'missing_segment' THEN 0 WHEN 'rate_limited' THEN 1
                                             ELSE min(300, 1 << min(attempts,9)) END
              WHERE block_id=?1 AND status IN ('open','ready','unknown')"
-        ).bind(id).bind(state).bind(reason).bind(rpc).execute(&mut *tx).await?;
+        )
+        .bind(id)
+        .bind(state)
+        .bind(problem.reason())
+        .bind(upstream_code)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }

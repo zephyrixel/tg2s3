@@ -5,7 +5,7 @@ use crate::model::{ObjectHead, StoredPart};
 use crate::transfer::ReadMode;
 use anyhow::Result;
 use bytes::Bytes;
-use futures_util::{Stream, TryStreamExt};
+use futures_util::Stream;
 use std::ops::Range;
 
 pub(crate) struct OpenRead {
@@ -51,7 +51,7 @@ impl Engine {
     pub(crate) fn range_stream(
         &self,
         read: OpenRead,
-    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    ) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
         self.stream_read(
             read.snapshot,
             ReadMode::Client {
@@ -65,9 +65,7 @@ impl Engine {
     pub(super) fn copy_input(&self, read: OpenRead) -> UploadInput {
         let range = &read.snapshot.range;
         let size = range.end - range.start;
-        let stream = self
-            .stream_read(read.snapshot, ReadMode::Copy)
-            .map_err(anyhow::Error::from);
+        let stream = self.stream_read(read.snapshot, ReadMode::Copy);
         UploadInput {
             copy_permit: Some(read.permit),
             ..UploadInput::new(Box::pin(stream), Some(size))
@@ -78,7 +76,7 @@ impl Engine {
         &self,
         snapshot: ObjectRead,
         mode: ReadMode,
-    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    ) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
         crate::transfer::range_stream(
             self.stores.clone(),
             self.download_slots.clone(),

@@ -183,6 +183,10 @@ async fn bot_cooldown_survives_restart_and_targeted_recovery() -> Result<()> {
     assert_eq!(retry(0).apply(&path).await?, 0);
     assert_eq!(retry(stores[1]).apply(&path).await?, 1);
     let db = Db::open(&path).await?;
+    // An overlapping upload must use the longer cooldown set by GC.
+    assert_eq!(db.pause_bot(7, t + 1).await?, t + 90);
+    assert!(db.bot_retry_after(7).await?.is_some_and(|wait| wait > 90));
+    assert_eq!(db.bot_retry_after(8).await?, None);
     assert!(db.gc_candidates(t + 89, 2).await?.is_empty());
     assert_eq!(db.next_gc_retry(t).await?, Some(t + 90));
     assert_eq!(db.gc_candidates(t + 90, 2).await?.len(), 2);
@@ -781,8 +785,14 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     drop(db);
 
     // Inspection must see the pre-recovery state without aborting the PUT.
-    let stats = super::CatalogSnapshot::open(&path).await?.stats().await?;
-    assert_eq!(stats.gc_pending, 0);
+    let snapshot = super::CatalogSnapshot::open(&path).await?;
+    assert_eq!(snapshot.stats().await?.gc_pending, 0);
+    let attempts = snapshot.attempts(0, 10).await?;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].filename(), "tg2s3-uncertain.part");
+    assert_eq!((attempts[0].part_number, attempts[0].ordinal), (1, 1));
+    assert!(snapshot.attempts(attempts[0].cursor, 10).await?.is_empty());
+    drop(snapshot);
     let db = Db::open(&path).await?;
     assert!(db.get_upload(&put.upload_id).await?.is_none());
     let queued = db.gc_candidates(now(), 10).await?;

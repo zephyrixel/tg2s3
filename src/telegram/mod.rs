@@ -10,7 +10,6 @@ use futures_util::future::BoxFuture;
 
 pub use crate::block_store::{DownloadStream, SentMessage, StoredDocument, UploadReader};
 pub use bot_api::{BotApiClient, ChatCheck};
-pub(crate) use grammers::UploadRpc;
 #[cfg(test)]
 pub(crate) use grammers::upload_error;
 
@@ -42,6 +41,16 @@ impl std::fmt::Display for Rejection {
 }
 
 impl std::error::Error for Rejection {}
+
+/// Stable details for local recovery. Never persist arbitrary server text.
+pub(crate) fn failure_code(error: &anyhow::Error) -> Option<String> {
+    if let Some(rpc) = error.downcast_ref::<grammers::RpcStatus>() {
+        return Some(rpc.0.clone());
+    }
+    error
+        .downcast_ref::<bot_api::TelegramFailure>()
+        .map(|failure| failure.status.as_u16().to_string())
+}
 
 /// Protocols share one verified storage identity. Only successfully verified
 /// clients can be reached by a transfer or delete request.

@@ -22,7 +22,11 @@ impl Drop for PendingPut {
             let db = self.db.clone();
             runtime.spawn(async move {
                 if let Err(error) = db.abort_upload(&id).await {
-                    tracing::error!(id, %error, "failed to abort cancelled PUT");
+                    tracing::error!(
+                        upload_id = id,
+                        error = crate::diagnostic(&error),
+                        "failed to abort cancelled PUT"
+                    );
                 }
             });
         }
@@ -84,7 +88,11 @@ impl Engine {
         if result.is_err()
             && let Err(error) = self.db.abort_upload(&upload_id).await
         {
-            tracing::error!(upload_id, %error, "failed to abort failed PUT");
+            tracing::error!(
+                upload_id,
+                error = crate::diagnostic(&error),
+                "failed to abort failed PUT"
+            );
         }
         pending.id = None;
         result

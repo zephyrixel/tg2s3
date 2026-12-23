@@ -1,9 +1,13 @@
 use super::read::{modified, parse_range};
+use super::response::{classify, error_response};
 use super::target::Target;
 use super::xml::{BucketLocation, CompleteMultipartResult, InitiateMultipartUpload};
 use super::*;
 use crate::model::ObjectHead;
 use anyhow::anyhow;
+use axum::body::to_bytes;
+use axum::http::Uri;
+use quick_xml::se::to_string;
 
 #[test]
 fn parses_full_suffix_and_open_ranges() -> Result<()> {
@@ -73,14 +77,8 @@ fn parses_path_style_and_validates_bucket_names() -> Result<()> {
 
 #[tokio::test]
 async fn serializes_standard_s3_error_root() -> Result<()> {
-    let uri: Uri = "/A".parse()?;
-    let response = error_response(
-        StatusCode::FORBIDDEN,
-        "SignatureDoesNotMatch".to_string(),
-        "signature mismatch",
-        &uri,
-        "request-1",
-    );
+    let (parts, _) = Request::get("/A").body(())?.into_parts();
+    let response = error_response(RequestError::SignatureDoesNotMatch, &parts, "request-1");
     let body = to_bytes(response.into_body(), 1024 * 1024).await?;
     let body = std::str::from_utf8(&body)?;
     assert!(body.contains("<Error><Code>SignatureDoesNotMatch</Code>"));
@@ -119,28 +117,25 @@ fn serializes_s3_multipart_and_location_roots() -> Result<()> {
 #[test]
 fn maps_typed_s3_errors_without_exposing_untrusted_diagnostics() {
     assert_eq!(
-        status_for(&anyhow!(RequestError::InvalidArgument)),
+        RequestError::InvalidArgument.status(),
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(
-        status_for(&anyhow!(RequestError::BucketNotEmpty)),
-        StatusCode::CONFLICT
-    );
+    assert_eq!(RequestError::BucketNotEmpty.status(), StatusCode::CONFLICT);
     let incomplete = anyhow!(RequestError::IncompleteBody).context("length 4, expected 10");
-    assert_eq!(status_for(&incomplete), StatusCode::BAD_REQUEST);
-    assert_eq!(error_code(&incomplete), "IncompleteBody");
-    assert_eq!(
-        error_code(&anyhow!(RequestError::InvalidPartOrder)),
-        "InvalidPartOrder"
-    );
+    assert_eq!(classify(&incomplete).status(), StatusCode::BAD_REQUEST);
+    assert_eq!(classify(&incomplete).code(), "IncompleteBody");
+    assert_eq!(RequestError::InvalidPartOrder.code(), "InvalidPartOrder");
     let full = anyhow!(std::io::Error::from(std::io::ErrorKind::StorageFull)).context("write pack");
-    assert_eq!(status_for(&full), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(error_code(&full), "SlowDown");
+    assert_eq!(classify(&full).status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(classify(&full).code(), "SlowDown");
     let untrusted = anyhow!("upstream error: NoSuchKey in /secret/catalog");
-    assert_eq!(status_for(&untrusted), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error_code(&untrusted), "InternalError");
     assert_eq!(
-        public_error_message(&error_code(&untrusted)),
+        classify(&untrusted).status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(classify(&untrusted).code(), "InternalError");
+    assert_eq!(
+        classify(&untrusted).public_message(),
         "Internal server error"
     );
 }
@@ -180,7 +175,7 @@ async fn verifies_fragmented_aws_chunks_through_the_end_of_the_trailer() -> Resu
     }
     assert_eq!(
         classify(&decode("AAAAAA==\r\n\r\n").await.unwrap_err()),
-        Some(RequestError::BadDigest)
+        RequestError::BadDigest
     );
     assert!(decode("y/Q5Jg==\r\n").await.is_err());
     assert!(decode("y/Q5Jg==\n\r\n").await.is_err());
@@ -213,11 +208,11 @@ fn rejects_invalid_utf8_paths_as_client_errors() -> Result<()> {
     let error = Target::parse(&uri, &HeaderMap::new(), None)
         .err()
         .ok_or_else(|| anyhow!("expected invalid path error"))?;
-    assert_eq!(status_for(&error), StatusCode::BAD_REQUEST);
+    assert_eq!(classify(&error).status(), StatusCode::BAD_REQUEST);
     let error = parse_copy_source("/bucket/%FF")
         .err()
         .ok_or_else(|| anyhow!("expected invalid copy source error"))?;
-    assert_eq!(status_for(&error), StatusCode::BAD_REQUEST);
+    assert_eq!(classify(&error).status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -275,3 +270,5 @@ async fn public_revalidation_respects_prefixes_and_never_retries_bad_signatures(
     }
     Ok(())
 }
+
+mod diagnostics;

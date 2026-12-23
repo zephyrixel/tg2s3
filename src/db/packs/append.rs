@@ -126,7 +126,7 @@ impl Db {
             .bind(now)
             .execute(&mut *tx)
             .await?;
-            ensure!(result.rows_affected() == 1, RequestError::SlowDown);
+            ensure!(result.rows_affected() == 1, RequestError::SlowDown(None));
             sqlx::query("UPDATE telegram_blocks SET size=? WHERE id=?")
                 .bind(size)
                 .bind(append.id)

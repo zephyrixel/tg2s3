@@ -221,7 +221,8 @@ impl<'a> ReadRequest<'a> {
                     tracing::error!(
                         request_id = %progress.request_id,
                         bytes = progress.produced,
-                        ?error,
+                        expected = progress.expected,
+                        error = crate::diagnostic(error),
                         "S3 download failed"
                     );
                 }

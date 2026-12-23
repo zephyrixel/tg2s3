@@ -20,7 +20,10 @@ impl Engine {
         }
         let _worker = self.db.packs.worker.lock().await;
         while let Err(error) = self.pack_worker().run(false, &stop).await {
-            tracing::error!(%error, "cannot schedule local packs");
+            tracing::error!(
+                error = crate::diagnostic(&error),
+                "cannot schedule local packs"
+            );
             tokio::select! {
                 _ = stop.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}

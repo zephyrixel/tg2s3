@@ -1,10 +1,11 @@
 use super::{BlockRef, BlockSpec, UploadContext};
 use crate::block_store::{SentMessage, UploadReader};
 use crate::db::BlockAttempt;
-use crate::model::TelegramBackend;
-use crate::telegram::PreparedDocument;
+use crate::model::{DocumentKind, TelegramBackend};
+use crate::request_error::RequestError;
+use crate::telegram::{PreparedDocument, Rejection};
 use crate::transfer::segments::{Sender, StreamUpload};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 pub(super) enum Source {
     Reader(UploadReader),
@@ -21,12 +22,12 @@ impl UploadContext {
     }
 
     pub(super) async fn check_flood<T>(&self, result: Result<T>) -> Result<T> {
-        if let Err(error) = &result
-            && self.store.record_flood(&self.db, error).await?
-        {
-            anyhow::bail!(crate::request_error::RequestError::SlowDown);
-        }
-        result
+        let Err(error) = result else { return result };
+        let Some(Rejection::RateLimited(seconds)) = error.downcast_ref() else {
+            return Err(error);
+        };
+        let wait = self.store.record_flood(&self.db, *seconds).await?;
+        Err(error.context(RequestError::SlowDown(Some(wait))))
     }
 }
 
@@ -61,7 +62,7 @@ pub(super) async fn upload_one(
     source: Source,
 ) -> Result<BlockRef> {
     let attempt = uuid::Uuid::new_v4().simple().to_string();
-    let filename = format!("tg2s3-{attempt}.part");
+    let filename = DocumentKind::Part.filename(&attempt);
     let store = &context.store;
     // Temporary parts cannot create a message. Persist uncertainty only
     // when the final send is about to start.
@@ -86,22 +87,19 @@ pub(super) async fn upload_one(
             },
         )
         .await?;
-    let sent = match store.client.send(prepared, &filename).await {
+    let sent = match store.send(prepared, &filename).await {
         Ok(sent) => sent,
-        Err(error) if error.is::<crate::telegram::Rejection>() => {
-            let limited = store.record_flood(&context.db, &error).await?;
+        Err(error) if error.is::<Rejection>() => {
             context.db.discard_rejected_attempt(&attempt).await?;
-            if limited {
-                anyhow::bail!(crate::request_error::RequestError::SlowDown);
-            }
-            return Err(error);
+            return context.check_flood(Err(error)).await;
         }
-        Err(error) => return Err(error.context("Telegram upload outcome could not be confirmed")),
+        Err(error) => {
+            return Err(error.context(format!(
+                "Telegram upload outcome could not be confirmed (attempt_id={attempt} storage_id={} part={} ordinal={})",
+                store.id, spec.part_number, spec.ordinal
+            )));
+        }
     };
-    ensure!(
-        sent.message_id > 0,
-        "Telegram returned no usable message ID"
-    );
     // JoinSet cancels upload tasks when the S3 body goes away. Once the
     // message ID is known, detach only the short catalog handoff so it
     // finishes even then. The last StagedBlocks guard releases unadopted IDs.
@@ -111,11 +109,25 @@ pub(super) async fn upload_one(
         let date = sent.message_date;
         let result = record_message(&context, &spec, &attempt, sent).await;
         if let Err(error) = &result {
-            tracing::warn!(attempt, message_id, %error, "could not adopt Telegram message");
+            tracing::warn!(
+                attempt_id = attempt,
+                message_id,
+                error = crate::diagnostic(error),
+                "could not adopt Telegram message"
+            );
             // Media validation and a rolled-back adoption both leave the
             // attempt intact. Only that attempt can authorize a GC record.
-            if let Err(error) = context.db.reject_block_attempt(&attempt, message_id, date).await {
-                tracing::error!(attempt, message_id, %error, "could not persist Telegram cleanup, inspect the unresolved send");
+            if let Err(error) = context
+                .db
+                .reject_block_attempt(&attempt, message_id, date)
+                .await
+            {
+                tracing::error!(
+                    attempt_id = attempt,
+                    message_id,
+                    error = crate::diagnostic(&error),
+                    "could not persist Telegram cleanup, inspect the unresolved send"
+                );
             }
         }
         result

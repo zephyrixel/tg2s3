@@ -1,10 +1,10 @@
 use super::target::Target;
 use super::xml::xml_response;
-use super::{Engine, empty_response, insert_header};
+use super::{Engine, body, empty_response, insert_header};
 use crate::model::{CorsConfiguration, CorsRule};
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{HeaderName, Method, StatusCode, header, request::Parts};
 use axum::response::Response;
 use quick_xml::de::from_reader;
@@ -42,8 +42,9 @@ fn select_rule<'a>(
 pub(super) async fn apply_cors(
     state: &Engine,
     request: &Parts,
-    mut response: Response,
-) -> Response {
+    target: Option<&Target>,
+    response: &mut Response,
+) -> Result<()> {
     let preflight = request.method == Method::OPTIONS;
     let vary = if preflight {
         "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
@@ -53,9 +54,10 @@ pub(super) async fn apply_cors(
     response
         .headers_mut()
         .append(header::VARY, axum::http::HeaderValue::from_static(vary));
+    let Some(target) = target else { return Ok(()) };
     let headers = &request.headers;
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return response;
+        return Ok(());
     };
     let method = if preflight {
         headers
@@ -68,34 +70,22 @@ pub(super) async fn apply_cors(
     let mut requested = Vec::new();
     if preflight {
         for value in headers.get_all(header::ACCESS_CONTROL_REQUEST_HEADERS) {
-            let Ok(value) = value.to_str() else {
-                return empty_response(StatusCode::BAD_REQUEST);
-            };
+            let value = value.to_str().map_err(|_| RequestError::InvalidRequest)?;
             for name in value.split(',').map(str::trim) {
-                if HeaderName::from_bytes(name.as_bytes()).is_err() {
-                    return empty_response(StatusCode::BAD_REQUEST);
-                }
+                HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| RequestError::InvalidRequest)?;
                 requested.push(name);
             }
         }
     }
-    let Ok(target) = Target::parse(&request.uri, headers, state.config.public_host.as_deref())
-    else {
-        return response;
-    };
-    let config = match target.bucket {
-        Some(bucket) => match state.cors_override(&bucket).await {
-            Ok(config) => config,
-            Err(_) => return response,
-        },
+    let config = match &target.bucket {
+        Some(bucket) => state.cors_override(bucket).await?,
         None => None,
     };
     let rules = &config.as_ref().unwrap_or(&state.config.cors).rules;
     let Some(rule) = select_rule(rules, origin, method, &requested) else {
-        if preflight {
-            *response.status_mut() = StatusCode::FORBIDDEN;
-        }
-        return response;
+        ensure!(!preflight, RequestError::AccessDenied);
+        return Ok(());
     };
     let allow_origin = if rule.allowed_origins.iter().any(|o| o == "*") {
         "*"
@@ -128,7 +118,7 @@ pub(super) async fn apply_cors(
             &rule.expose_headers.join(", "),
         );
     }
-    response
+    Ok(())
 }
 
 pub(super) async fn get_bucket_cors(state: &Engine, bucket: &str) -> Result<Response> {
@@ -138,9 +128,7 @@ pub(super) async fn get_bucket_cors(state: &Engine, bucket: &str) -> Result<Resp
 }
 
 pub(super) async fn put_bucket_cors(state: &Engine, bucket: &str, body: Body) -> Result<Response> {
-    let bytes = to_bytes(body, 1024 * 1024)
-        .await
-        .map_err(|_| RequestError::InvalidRequest)?;
+    let bytes = body::control_bytes(body, body::MAX_CORS_BODY).await?;
     let mut configuration: CorsConfiguration =
         from_reader(bytes.as_ref()).map_err(|_| RequestError::MalformedXML)?;
     ensure!(

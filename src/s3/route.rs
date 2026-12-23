@@ -75,7 +75,7 @@ pub(super) async fn dispatch(
         };
     };
     let Some(key) = target.key.as_deref() else {
-        return dispatch_bucket(engine, method, bucket, resource, query, body).await;
+        return dispatch_bucket(engine, method, bucket, resource, query, body, request_id).await;
     };
 
     match (resource, method) {
@@ -186,6 +186,7 @@ async fn dispatch_bucket(
     resource: Resource<'_>,
     query: &[(String, String)],
     body: Body,
+    request_id: &str,
 ) -> Result<Response> {
     match (resource, method) {
         (Resource::Cors, &Method::GET) => get_bucket_cors(engine, bucket).await,
@@ -198,7 +199,7 @@ async fn dispatch_bucket(
                 location: engine.bucket_location().to_string(),
             })
         }
-        (Resource::Delete, &Method::POST) => multi_delete(engine, bucket, body).await,
+        (Resource::Delete, &Method::POST) => multi_delete(engine, bucket, body, request_id).await,
         (Resource::Base, &Method::PUT) => {
             validate_bucket(bucket)?;
             engine.create_bucket(bucket).await?;

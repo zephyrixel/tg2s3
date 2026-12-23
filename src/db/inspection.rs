@@ -1,5 +1,5 @@
 use super::{CatalogStats, Db, gc::DUE_JOBS, sidecar};
-use crate::model::GarbageRecord;
+use crate::model::{DocumentKind, GarbageRecord};
 use anyhow::{Context, Result, bail};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -20,6 +20,31 @@ pub struct BlockedPage<'a> {
     pub reason: Option<&'a str>,
     pub after: i64,
     pub limit: usize,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct UnknownAttempt {
+    pub cursor: i64,
+    pub attempt_id: String,
+    pub storage_id: i64,
+    pub backend: String,
+    pub chat_id: i64,
+    pub size: i64,
+    pub created_at: i64,
+    pub part_number: i32,
+    pub ordinal: i64,
+    pack: bool,
+}
+
+impl UnknownAttempt {
+    pub fn filename(&self) -> String {
+        let kind = if self.pack {
+            DocumentKind::Pack
+        } else {
+            DocumentKind::Part
+        };
+        kind.filename(&self.attempt_id)
+    }
 }
 
 impl CatalogSnapshot {
@@ -66,6 +91,21 @@ impl CatalogSnapshot {
     pub async fn stats(&self) -> Result<CatalogStats> {
         check_integrity(&self.pool).await?;
         catalog_stats(&self.pool).await
+    }
+
+    /// A cursor is local to this stopped catalog. The attempt ID remains the
+    /// durable identifier even after a pack has been explicitly requeued.
+    pub async fn attempts(&self, after: i64, limit: usize) -> Result<Vec<UnknownAttempt>> {
+        Ok(sqlx::query_as(
+            "SELECT rowid AS cursor, attempt_id, storage_id, backend, chat_id, size,
+                    created_at, part_number, ordinal, upload_id LIKE 'pack-%' AS pack
+             FROM telegram_upload_attempts
+             WHERE state='unknown' AND rowid>? ORDER BY rowid LIMIT ?",
+        )
+        .bind(after)
+        .bind(i64::try_from(limit)?)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn blocked(&self, page: BlockedPage<'_>) -> Result<Vec<GarbageRecord>> {

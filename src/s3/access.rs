@@ -14,7 +14,7 @@ pub(super) enum Access {
 }
 
 pub(super) struct Authorized<'a> {
-    pub target: Target,
+    pub target: &'a Target,
     pub access: Access,
     pub scope: Option<&'a str>,
     pub verifier: Option<ChunkVerifier>,
@@ -23,6 +23,7 @@ pub(super) struct Authorized<'a> {
 pub(super) fn authorize<'a>(
     config: &'a Config,
     request: &Parts,
+    target: &'a Target,
     query: &[(String, String)],
     payload_hash: Option<&str>,
 ) -> Result<Authorized<'a>> {
@@ -32,11 +33,10 @@ pub(super) fn authorize<'a>(
         headers,
         ..
     } = request;
-    let target = Target::parse(uri, headers, config.public_host.as_deref())?;
     let unsigned = if method == Method::OPTIONS || config.allow_anonymous {
         Some(Access::Anonymous)
     } else {
-        public_read(config, &target, request, query)
+        public_read(config, target, request, query)
     };
     if let Some(access) = unsigned {
         return Ok(Authorized {
@@ -49,7 +49,13 @@ pub(super) fn authorize<'a>(
 
     let signed = config
         .auth
-        .authenticate(method, uri, headers, query, payload_hash)?;
+        .authenticate(method, uri, headers, query, payload_hash)
+        .map_err(|error| {
+            error
+                .downcast_ref::<RequestError>()
+                .copied()
+                .unwrap_or(RequestError::AccessDenied)
+        })?;
     if let (Some(scope), Some(bucket)) = (signed.bucket, &target.bucket) {
         ensure!(scope == bucket, RequestError::AccessDenied);
     }

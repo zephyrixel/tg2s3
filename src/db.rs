@@ -33,7 +33,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 pub(crate) use attempts::BlockAttempt;
-pub use inspection::{BlockedPage, CatalogSnapshot, PackInfo, PackStats};
+pub use inspection::{BlockedPage, CatalogSnapshot, PackInfo, PackStats, UnknownAttempt};
 pub(crate) use read::{ObjectRead, ReadPin};
 pub use recovery::Recovery;
 pub(crate) use storage::StoreUsage;

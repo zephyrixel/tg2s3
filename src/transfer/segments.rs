@@ -1,7 +1,6 @@
 //! MTProto streamed uploads. Only a completed final send can create a message.
 use crate::block_store::Store;
 use crate::db::Db;
-use crate::request_error::RequestError;
 use crate::telegram::PreparedDocument;
 use anyhow::{Result, ensure};
 use futures_util::{TryStreamExt, stream::FuturesOrdered};
@@ -33,10 +32,7 @@ pub(crate) struct Sender<'a> {
 impl Sender<'_> {
     pub async fn slot(&self) -> Result<SemaphorePermit<'_>> {
         let slot = self.slots.acquire().await?;
-        ensure!(
-            !self.db.bot_cooling(self.store.bot_id).await?,
-            RequestError::SlowDown
-        );
+        self.store.check_cooldown(self.db).await?;
         Ok(slot)
     }
 }

@@ -31,6 +31,20 @@ pub(crate) enum Problem {
     Temporary,
 }
 
+impl Problem {
+    /// Keep worker events and the stored recovery reason searchable together.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unknown => "unconfirmed_send",
+            Self::Refused => "request_rejected",
+            Self::Limited => "rate_limited",
+            Self::Repair => "missing_segment",
+            Self::Expired => "session_expired",
+            Self::Temporary => "temporary_upload",
+        }
+    }
+}
+
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -10,9 +10,19 @@ use anyhow::{Result, bail, ensure};
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, header};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use futures_util::TryStreamExt;
 
 const MAX_CONTROL_BODY: usize = 4 * 1024 * 1024;
+pub(super) const MAX_CORS_BODY: usize = 1024 * 1024;
+
+/// Bounded XML/control requests share the same public failure, including
+/// reads performed before authentication to calculate the payload hash.
+pub(super) async fn control_bytes(body: Body, limit: usize) -> Result<Bytes> {
+    to_bytes(body, limit)
+        .await
+        .map_err(|_| RequestError::InvalidRequest.into())
+}
 
 fn is_streaming_payload(headers: &HeaderMap) -> bool {
     headers
@@ -47,7 +57,10 @@ pub(super) fn upload_input(
     verifier: Option<ChunkVerifier>,
 ) -> Result<UploadInput> {
     let mut checksums = checksums(headers, false)?;
-    let stream: WriteStream = Box::pin(body.into_data_stream().map_err(anyhow::Error::from));
+    let stream: WriteStream = Box::pin(
+        body.into_data_stream()
+            .map_err(|_| RequestError::IncompleteBody.into()),
+    );
     let (stream, length) = if is_streaming_payload(headers) {
         let stream = chunked::decode(headers, stream, verifier, &mut checksums)?;
         (stream, length(headers, "x-amz-decoded-content-length")?)
@@ -91,9 +104,7 @@ pub(super) async fn verify_control(
     if checks.md5.is_none() && checks.signed.is_none() && checks.algorithm().is_none() {
         return Ok(body);
     }
-    let bytes = to_bytes(body, MAX_CONTROL_BODY)
-        .await
-        .map_err(|_| RequestError::InvalidRequest)?;
+    let bytes = control_bytes(body, MAX_CONTROL_BODY).await?;
     checks.verify_bytes(&bytes)?;
     Ok(Body::from(bytes))
 }

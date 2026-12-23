@@ -3,7 +3,7 @@ use crate::config::{Config, PackingConfig};
 use crate::db::Db;
 use crate::model::PartRecord;
 use crate::request_error::RequestError;
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::{Duration, Instant, sleep, timeout_at};
@@ -86,10 +86,14 @@ impl Packs {
                 }
             };
             if let Some(until) = deadline {
-                ensure!(Instant::now() < until, RequestError::SlowDown);
-                timeout_at(until, wake)
-                    .await
-                    .map_err(|_| RequestError::SlowDown)?;
+                if Instant::now() >= until || timeout_at(until, wake).await.is_err() {
+                    let reason = if low_disk {
+                        "insufficient disk space for a local pack"
+                    } else {
+                        "local pack space wait timed out"
+                    };
+                    return Err(anyhow!(RequestError::SlowDown(None)).context(reason));
+                }
             } else {
                 wake.await;
             }

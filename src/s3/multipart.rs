@@ -11,7 +11,7 @@ use crate::model::{CompletionRequest, RequestedPart};
 use crate::model::{MultipartSearch, ObjectCondition, normalize_etag};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use quick_xml::de::from_str;
@@ -25,10 +25,10 @@ pub(super) async fn complete_multipart(
     headers: &HeaderMap,
     condition: &ObjectCondition,
 ) -> Result<Response> {
-    let bytes = to_bytes(body, 2 * 1024 * 1024).await?;
+    let bytes = body::control_bytes(body, 2 * 1024 * 1024).await?;
     let request: CompleteMultipartRequest =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!(RequestError::InvalidRequest))?)
-            .map_err(|_| anyhow!(RequestError::InvalidRequest))?;
+        from_str(std::str::from_utf8(&bytes).map_err(|_| RequestError::MalformedXML)?)
+            .map_err(|_| RequestError::MalformedXML)?;
     let requested = request
         .parts
         .into_iter()
@@ -183,12 +183,17 @@ fn page_limit(query: &[(String, String)], name: &str) -> Result<usize> {
         .map(|limit| limit.unwrap_or(1000))
 }
 
-pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> Result<Response> {
+pub(super) async fn multi_delete(
+    engine: &Engine,
+    bucket: &str,
+    body: Body,
+    request_id: &str,
+) -> Result<Response> {
     engine.require_bucket(bucket).await?;
-    let bytes = to_bytes(body, 4 * 1024 * 1024).await?;
+    let bytes = body::control_bytes(body, 4 * 1024 * 1024).await?;
     let request: DeleteRequest =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| anyhow!(RequestError::MalformedXML))?)
-            .map_err(|_| anyhow!(RequestError::MalformedXML))?;
+        from_str(std::str::from_utf8(&bytes).map_err(|_| RequestError::MalformedXML)?)
+            .map_err(|_| RequestError::MalformedXML)?;
     let DeleteRequest { objects, quiet } = request;
     if objects.is_empty() || objects.len() > 1000 {
         bail!(RequestError::InvalidRequest);
@@ -199,6 +204,7 @@ pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> R
     }
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
+    let mut internal = None;
     for object in objects {
         let key = object.key;
         let condition = ObjectCondition {
@@ -208,11 +214,30 @@ pub(super) async fn multi_delete(engine: &Engine, bucket: &str, body: Body) -> R
         match engine.delete_object(bucket, &key, &condition).await {
             Ok(_) => deleted.push(DeletedXml { key }),
             Err(error) => {
-                let code = super::error_code(&error);
-                let message = super::public_error_message(&code).to_string();
-                errors.push(DeleteErrorXml { key, code, message });
+                let kind = super::response::classify(&error);
+                if kind == RequestError::InternalError && internal.is_none() {
+                    internal = Some(error);
+                }
+                errors.push(DeleteErrorXml {
+                    key,
+                    code: kind.code().into(),
+                    message: kind.public_message().into(),
+                });
             }
         }
+    }
+    // The HTTP status is 200 even for partial failures. Report one summary
+    // per batch, without printing object keys or up to 1000 identical errors.
+    let failed = errors.len();
+    if let Some(error) = internal {
+        tracing::error!(%request_id, failed, error = crate::diagnostic(&error), "S3 batch deletion failed for some objects");
+    } else if let Some(first) = errors.first() {
+        tracing::info!(
+            %request_id,
+            failed,
+            code = first.code,
+            "S3 batch deletion failed for some objects"
+        );
     }
     xml_response(DeleteResult {
         deleted: (!quiet).then_some(deleted),

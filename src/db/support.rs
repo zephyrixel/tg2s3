@@ -194,7 +194,7 @@ pub(super) async fn ensure_blocks_not_queued(
     for batch in block_ids.chunks(ID_BATCH) {
         let mut query = id_query("SELECT block_id FROM gc_queue WHERE block_id IN", batch);
         if query.build().fetch_optional(&mut **tx).await?.is_some() {
-            return Err(anyhow!(RequestError::SlowDown)
+            return Err(anyhow!(RequestError::SlowDown(None))
                 .context("upload block is pending garbage collection"));
         }
     }

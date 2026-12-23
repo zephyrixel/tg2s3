@@ -1,6 +1,7 @@
 # Copy to config.toml. Relative paths start at the directory of this file.
 # For Docker, change listen to "0.0.0.0:9000".
 listen = "127.0.0.1:9000"
+# Logs go to stderr. "warn,tg2s3=debug" also logs hosts and object paths.
 log = "info"
 data_dir = "data"
 # db_path = "data/tg2s3.sqlite3"

@@ -269,9 +269,9 @@ async fn segment_flood_interrupts_a_stalled_unknown_length_body() -> Result<()> 
     let error = result.err().context("upload should have failed")?;
     assert!(matches!(
         error.downcast_ref::<RequestError>(),
-        Some(RequestError::SlowDown)
+        Some(RequestError::SlowDown(Some(2)))
     ));
-    assert!(engine.db.bot_cooling(7).await?);
+    assert!(engine.db.bot_retry_after(7).await?.is_some());
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
     Ok(())
 }
@@ -502,6 +502,39 @@ async fn space_pressure_seals_a_partial_pack_and_resumes_after_cleanup() -> Resu
 }
 
 #[tokio::test]
+async fn flush_reports_catalog_failure_before_sending_and_preserves_local_bytes() -> Result<()> {
+    let dir = tempdir()?;
+    let (engine, tg) = streamed_engine(&dir).await?;
+    tg.resume.notify_one();
+    let object = put(&engine, "held", Bytes::from_static(b"durable")).await?;
+    let id = object.blocks[0].id;
+    sqlx::query(
+        "CREATE TRIGGER fail_attempt BEFORE UPDATE OF status ON local_packs
+        WHEN NEW.status='unknown' BEGIN SELECT RAISE(ABORT, 'cannot record attempt'); END",
+    )
+    .execute(engine.db.pool())
+    .await?;
+    let error = timeout(Duration::from_secs(2), engine.flush_packs())
+        .await?
+        .unwrap_err();
+    let detail = format!("{error:#}");
+    assert!(
+        detail.contains(&format!("block_id={id}")) && detail.contains("cannot record attempt"),
+        "{detail}"
+    );
+    assert!(tg.sends.lock().unwrap().is_empty());
+    assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
+    assert_eq!(engine.db.packs.bytes().await, 7);
+    sqlx::query("DROP TRIGGER fail_attempt")
+        .execute(engine.db.pool())
+        .await?;
+    engine.flush_packs().await?;
+    assert_eq!(tg.sends.lock().unwrap().len(), 1);
+    assert_eq!(engine.db.packs.bytes().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> Result<()> {
     use crate::db::Recovery;
     use crate::model::BlockLocation;
@@ -521,7 +554,7 @@ async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> R
     let full = put(&engine, "c", Bytes::from_static(b"x"))
         .await
         .unwrap_err();
-    assert_eq!(full.downcast_ref(), Some(&RequestError::SlowDown));
+    assert_eq!(full.downcast_ref(), Some(&RequestError::SlowDown(None)));
 
     let BlockLocation::Local(token) = a.blocks[0].location else {
         panic!()
@@ -555,6 +588,11 @@ async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> R
     };
     assert!(retry(false).apply(&config.db_path).await.is_err());
     retry(true).apply(&config.db_path).await?;
+    let snapshot = crate::db::CatalogSnapshot::open(&config.db_path).await?;
+    let attempts = snapshot.attempts(0, 10).await?;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].filename(), "tg2s3-lost.pack");
+    drop(snapshot);
     let engine = crate::bootstrap::prepare(config).await?;
     engine.flush_packs().await?;
     assert!(!path.exists());

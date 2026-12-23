@@ -39,7 +39,11 @@ impl Drop for StagedBlocks {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if let Err(error) = db.release_staged(&upload_id, &ids).await {
-                    tracing::error!(upload_id, %error, "could not queue released upload blocks");
+                    tracing::error!(
+                        upload_id,
+                        error = crate::diagnostic(&error),
+                        "could not queue released upload blocks"
+                    );
                 }
             });
         }

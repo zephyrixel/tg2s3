@@ -89,14 +89,9 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
         let (mut client, check) = TelegramClient::connect(settings)
             .await
             .with_context(|| format!("verify Telegram storage {name:?}"))?;
-        let issues = verify_protocols(&mut client, &check, settings, &usage)
+        let issues = verify_protocols(name, &mut client, &check, settings, &usage)
             .await
             .with_context(|| format!("verify existing storage {name:?}"))?;
-        for (backend, reason) in &issues {
-            tracing::warn!(storage = name, %backend, reason = reason.as_str(), "affected Telegram deletes will be blocked");
-        }
-        tracing::info!(storage = name, chat = %check.title, backend = %settings.backend,
-            chunk_size = settings.chunk_size, "Telegram storage verified");
         identities.push((name, check.bot_id, settings.chat_id));
         clients.push((name, settings, check, Arc::new(client), issues));
     }
@@ -111,7 +106,7 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
         );
         tracing::warn!(
             storage = name,
-            id = usage.id,
+            storage_id = usage.id,
             "missing Telegram cleanup settings"
         );
         stores.offline.insert(usage.id, name);
@@ -120,12 +115,21 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
         .bind_stores(&identities, config.adopt_legacy_storage)
         .await?;
     for ((name, settings, check, client, issues), id) in clients.into_iter().zip(ids) {
+        tracing::info!(
+            storage = name,
+            storage_id = id,
+            chat = check.title,
+            backend = %settings.backend,
+            chunk_size = settings.chunk_size,
+            "Telegram storage verified"
+        );
         stores.insert(name, id, &check, settings, client, issues);
     }
     Ok(stores)
 }
 
 async fn verify_protocols(
+    storage: &str,
     client: &mut TelegramClient,
     check: &ChatCheck,
     settings: &TelegramConfig,
@@ -144,36 +148,38 @@ async fn verify_protocols(
             .any(|original| settings.delete_backend.resolve(original) == backend)
     };
     let mut issues = HashMap::new();
+    let mut block = |backend, reason: BlockReason, error: Option<anyhow::Error>| {
+        tracing::warn!(
+            storage, %backend, reason = reason.as_str(),
+            error = error.as_ref().map(crate::diagnostic),
+            "affected Telegram deletes will be blocked"
+        );
+        issues.insert(backend, reason);
+    };
     if needs_delete(settings.backend) && !check.can_delete {
-        issues.insert(settings.backend, BlockReason::PermissionDenied);
+        block(settings.backend, BlockReason::PermissionDenied, None);
     }
     let read = usage.reads.contains(&other);
     let delete = needs_delete(other);
     if read || delete {
         let verify = client.enable(settings, other, Some(check.bot_id));
         let secondary = if read {
-            Some(
-                verify
-                    .await
-                    .with_context(|| format!("verify existing {other} blocks"))?,
-            )
+            Ok(verify
+                .await
+                .with_context(|| format!("verify existing {other} blocks"))?)
         } else {
             // A secondary protocol needed only for cleanup must not stall startup.
             tokio::time::timeout(Duration::from_secs(settings.timeout_secs.min(15)), verify)
                 .await
-                .ok()
-                .and_then(Result::ok)
+                .context("cleanup protocol verification timed out")
+                .and_then(|result| result)
         };
-        if delete {
-            match secondary {
-                Some(check) if check.can_delete => {}
-                Some(_) => {
-                    issues.insert(other, BlockReason::PermissionDenied);
-                }
-                None => {
-                    issues.insert(other, BlockReason::Unavailable);
-                }
+        match secondary {
+            Ok(check) if delete && !check.can_delete => {
+                block(other, BlockReason::PermissionDenied, None);
             }
+            Ok(_) => {}
+            Err(error) => block(other, BlockReason::Unavailable, Some(error)),
         }
     }
     Ok(issues)

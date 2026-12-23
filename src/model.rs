@@ -5,6 +5,22 @@ use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
+/// Recovery must reconstruct the same Telegram filename as the sender.
+pub(crate) enum DocumentKind {
+    Part,
+    Pack,
+}
+
+impl DocumentKind {
+    pub fn filename(self, attempt_id: &str) -> String {
+        let suffix = match self {
+            Self::Part => "part",
+            Self::Pack => "pack",
+        };
+        format!("tg2s3-{attempt_id}.{suffix}")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "String")]
 pub enum TelegramBackend {

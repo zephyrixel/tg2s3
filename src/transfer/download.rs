@@ -2,9 +2,9 @@ use crate::block_store::{DocumentReader, DownloadStream};
 use crate::db::{ObjectRead, ReadPin};
 use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
 use crate::model::{BlockLocation, BlockRef};
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
-use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -30,7 +30,7 @@ struct Download {
     limits: Arc<TransferLimits>,
     blocks: std::vec::IntoIter<BlockRef>,
     current: Option<ActiveBlock>,
-    ahead: Option<AbortOnDropHandle<io::Result<ActiveBlock>>>,
+    ahead: Option<AbortOnDropHandle<Result<ActiveBlock>>>,
     pin: Arc<ReadPin>,
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn range_stream(
     mut read: ObjectRead,
     mode: ReadMode,
     limits: Arc<TransferLimits>,
-) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
     // Adjacent multipart spans may now share one physical document. Merge
     // only the read plan, leaving the stored part boundaries untouched.
     read.blocks.dedup_by(|next, previous| {
@@ -74,7 +74,7 @@ pub(crate) fn range_stream(
                 state.current = state.next_block().await?;
                 continue;
             };
-            let bytes = chunk.map_err(|error| block_error(active.ordinal, error))?;
+            let bytes = chunk.with_context(|| format!("download block {}", active.ordinal))?;
             active.remaining -= bytes.len() as i64;
             if active.remaining <= super::STREAM_BUFFER_SIZE as i64 {
                 state.prepare_next();
@@ -83,8 +83,7 @@ pub(crate) fn range_stream(
                 .limits
                 .bandwidth
                 .throttle(TransferDirection::Download, bytes.len(), false)
-                .await
-                .map_err(io::Error::other)?;
+                .await?;
             return Ok(Some((bytes, state)));
         }
         Ok(None)
@@ -92,7 +91,7 @@ pub(crate) fn range_stream(
 }
 
 impl Download {
-    async fn next_block(&mut self) -> io::Result<Option<ActiveBlock>> {
+    async fn next_block(&mut self) -> Result<Option<ActiveBlock>> {
         // A copy may still hold an upload slot. Requeuing behind another
         // copy waiting to upload can deadlock when block sizes differ.
         let slot = self
@@ -102,19 +101,14 @@ impl Download {
             .map(|block| block.slot);
         if let Some(ahead) = self.ahead.take() {
             drop(slot);
-            return ahead.await.map_err(io::Error::other)?.map(Some);
+            return ahead.await?.map(Some);
         }
         let Some(block) = self.blocks.next() else {
             return Ok(None);
         };
         let slot = match slot {
             Some(slot) => slot,
-            None => self
-                .slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(io::Error::other)?,
+            None => self.slots.clone().acquire_owned().await?,
         };
         open_block(
             self.reader.clone(),
@@ -154,26 +148,22 @@ async fn open_block(
     block: BlockRef,
     range: Range<i64>,
     slot: OwnedSemaphorePermit,
-) -> io::Result<ActiveBlock> {
+) -> Result<ActiveBlock> {
     let start = range.start.max(block.offset) - block.offset;
     let end = range.end.min(block.offset + block.size) - block.offset;
     let physical = block.document_offset + start..block.document_offset + end;
     let stream = match block.location {
         BlockLocation::Local(token) => pin.packs.read(token, physical).await,
         BlockLocation::Telegram(_) => {
-            let document = block.document().map_err(io::Error::other)?;
+            let document = block.document()?;
             reader.read(document, physical).await
         }
     }
-    .map_err(|error| block_error(block.ordinal, error))?;
+    .with_context(|| format!("download block {}", block.ordinal))?;
     Ok(ActiveBlock {
         ordinal: block.ordinal,
         remaining: end - start,
         stream,
         slot,
     })
-}
-
-fn block_error(ordinal: i64, error: anyhow::Error) -> io::Error {
-    io::Error::other(error.context(format!("download block {ordinal}")))
 }

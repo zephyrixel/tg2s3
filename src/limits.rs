@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::request_error::RequestError;
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,17 +50,15 @@ impl AdmissionController {
 
     pub async fn acquire(&self) -> Result<AdmissionPermit> {
         if self.wait.is_zero() {
-            let global = self
-                .global
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| anyhow::anyhow!(LimitError::SlowDown))?;
+            let global = self.global.clone().try_acquire_owned().map_err(|_| {
+                anyhow!(LimitError::SlowDown).context("all transfer slots are busy")
+            })?;
             return Ok(AdmissionPermit { _global: global });
         }
         let global = tokio::time::timeout(self.wait, self.global.clone().acquire_owned())
             .await
-            .map_err(|_| anyhow::anyhow!(LimitError::SlowDown))?
-            .map_err(|_| anyhow::anyhow!("transfer admission controller closed"))?;
+            .map_err(|_| anyhow!(LimitError::SlowDown).context("transfer admission timed out"))?
+            .map_err(|_| anyhow!("transfer admission controller closed"))?;
         Ok(AdmissionPermit { _global: global })
     }
 }
@@ -104,7 +102,8 @@ impl BandwidthLimiter {
             TransferDirection::Download => (self.download_rate, &self.global_download),
         };
         let Some(wait) = reserve(schedule, rate, bytes, bounded.then_some(self.wait)) else {
-            bail!(LimitError::SlowDown);
+            return Err(anyhow!(LimitError::SlowDown)
+                .context("bandwidth reservation exceeds the wait limit"));
         };
         if !wait.is_zero() {
             sleep(wait).await;
@@ -189,7 +188,7 @@ impl SpoolBudget {
     pub(crate) fn reserve(&self, bytes: u64) -> Result<()> {
         let mut usage = self.usage();
         if bytes > self.max_bytes.saturating_sub(usage.active + usage.retained) {
-            return Err(anyhow::anyhow!(RequestError::SlowDown)
+            return Err(anyhow!(RequestError::SlowDown(None))
                 .context("shared upload spool budget exhausted"));
         }
         usage.active += bytes;

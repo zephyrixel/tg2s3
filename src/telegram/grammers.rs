@@ -71,7 +71,7 @@ impl GrammersClient {
         drop(pool.updates);
         tokio::spawn(async move {
             pool.runner.run().await;
-            tracing::error!("grammers sender pool stopped");
+            tracing::debug!("grammers sender pool stopped");
         });
         if !client.is_authorized().await.map_err(invocation_error)? {
             client
@@ -102,7 +102,7 @@ impl GrammersClient {
             .client
             .resolve_peer(self.peer)
             .await
-            .map_err(|error| anyhow!("grammers upload failed: {error}"))?;
+            .map_err(invocation_error)?;
         let Peer::Channel(channel) = peer else {
             bail!("grammers storage peer must be a channel or supergroup");
         };
@@ -352,23 +352,30 @@ fn rejection(error: &grammers_client::InvocationError) -> Option<Rejection> {
     }
 }
 
-/// Only the RPC identifier and numeric fields are safe to persist. Keep
-/// Rejection in the error chain for retry and send-uncertainty decisions.
+/// Only the RPC identifier and numeric fields are safe to persist or log.
 #[derive(Debug)]
-pub(crate) struct UploadRpc(pub String);
+pub(super) struct RpcStatus(pub String);
 
-impl std::fmt::Display for UploadRpc {
+impl std::fmt::Display for RpcStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Telegram upload RPC {}", self.0)
+        write!(f, "Telegram RPC {}", self.0)
     }
 }
 
-impl std::error::Error for UploadRpc {}
+impl std::error::Error for RpcStatus {}
 
 pub(crate) fn upload_error(error: grammers_client::InvocationError) -> anyhow::Error {
     let failure = rejection(&error);
+    rpc_error(error, failure)
+}
+
+fn invocation_error(error: grammers_client::InvocationError) -> anyhow::Error {
+    rpc_error(error, None)
+}
+
+fn rpc_error(error: grammers_client::InvocationError, failure: Option<Rejection>) -> anyhow::Error {
     let grammers_client::InvocationError::Rpc(rpc) = error else {
-        return invocation_error(error);
+        return anyhow!("grammers Telegram request failed: {error}");
     };
     let name = if !rpc.name.is_empty()
         && rpc.name.len() <= 96
@@ -381,7 +388,7 @@ pub(crate) fn upload_error(error: grammers_client::InvocationError) -> anyhow::E
     } else {
         "UNKNOWN"
     };
-    let detail = UploadRpc(match rpc.value {
+    let detail = RpcStatus(match rpc.value {
         Some(value) => format!("{}/{name}/{value}", rpc.code),
         None => format!("{}/{name}", rpc.code),
     });
@@ -389,10 +396,6 @@ pub(crate) fn upload_error(error: grammers_client::InvocationError) -> anyhow::E
         Some(failure) => anyhow!(failure).context(detail),
         None => anyhow!(detail),
     }
-}
-
-fn invocation_error(error: grammers_client::InvocationError) -> anyhow::Error {
-    anyhow!("grammers Telegram request failed: {error}")
 }
 
 fn bot_id_from_token(token: &str) -> Result<i64> {
@@ -432,7 +435,7 @@ mod tests {
         assert!(refused.to_string().contains("400/FILE_PART_EMPTY"));
         let unknown = rpc(500, "unexpected error containing private text");
         assert!(!unknown.is::<Rejection>());
-        assert_eq!(format!("{unknown:#}"), "Telegram upload RPC 500/UNKNOWN");
+        assert_eq!(format!("{unknown:#}"), "Telegram RPC 500/UNKNOWN");
     }
 
     #[test]

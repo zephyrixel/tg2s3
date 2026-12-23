@@ -40,7 +40,10 @@ impl Engine {
             let retry = match self.db.next_gc_retry(scanned_through).await {
                 Ok(next) => next,
                 Err(error) => {
-                    tracing::error!(%error, "could not schedule next GC retry");
+                    tracing::error!(
+                        error = crate::diagnostic(&error),
+                        "could not schedule next GC retry"
+                    );
                     None
                 }
             };
@@ -54,14 +57,25 @@ impl Engine {
             match self.collect(limit, maintenance).await {
                 Ok(report) => {
                     if report.processed() > 0 || report.queued > 0 || report.expired_uploads > 0 {
-                        tracing::info!(?report, "background Telegram garbage collection completed");
+                        tracing::info!(
+                            completed = report.completed,
+                            retried = report.retried,
+                            blocked = report.blocked,
+                            skipped = report.skipped,
+                            queued = report.queued,
+                            expired_uploads = report.expired_uploads,
+                            "background Telegram garbage collection completed"
+                        );
                     }
                     if report.processed() > 0 && report.processed() + report.skipped >= limit {
                         self.db.wake_gc();
                     }
                 }
                 Err(error) => {
-                    tracing::error!(%error, "background Telegram garbage collection failed")
+                    tracing::error!(
+                        error = crate::diagnostic(&error),
+                        "background Telegram garbage collection failed"
+                    )
                 }
             }
         }
@@ -82,7 +96,12 @@ impl Engine {
             if self.limits.spool.has_retained_files() {
                 match crate::transfer::cleanup_stale_spools(&self.config.data_dir).await {
                     Ok((_, retained)) => self.limits.spool.set_retained(retained),
-                    Err(error) => tracing::warn!(%error, "could not recheck legacy upload spools"),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = crate::diagnostic(&error),
+                            "could not recheck legacy upload spools"
+                        )
+                    }
                 }
             }
             let timestamp = now();
@@ -102,16 +121,21 @@ impl Engine {
                 }
                 Err(reason) => {
                     blocked
-                        .entry(reason.as_str())
+                        .entry((storage, reason.as_str()))
                         .or_default()
                         .push(job.block_id);
                 }
             }
         }
-        for (reason, ids) in blocked {
+        for ((storage_id, reason), ids) in blocked {
             self.db.gc_block(&ids, reason).await?;
             report.blocked += ids.len();
-            tracing::warn!(reason, count = ids.len(), "Telegram cleanup blocked");
+            tracing::warn!(
+                storage_id,
+                reason,
+                count = ids.len(),
+                "Telegram cleanup blocked"
+            );
         }
         let mut cooling = HashSet::new();
         for ((id, backend), group) in groups {
@@ -136,7 +160,7 @@ impl Engine {
     ) -> Result<()> {
         let mut singles = 0;
         while !group.is_empty() {
-            if self.db.bot_cooling(store.bot_id).await? {
+            if self.db.bot_retry_after(store.bot_id).await?.is_some() {
                 report.skipped += group.len();
                 break;
             }
@@ -172,6 +196,14 @@ impl Engine {
                     self.db
                         .gc_retry(&blocks(batch), timestamp, Some((store.bot_id, deadline)))
                         .await?;
+                    tracing::warn!(
+                        storage_id = store.id,
+                        %backend,
+                        reason = "rate_limited",
+                        retry_at = deadline,
+                        count = len,
+                        "Telegram cleanup deferred"
+                    );
                     cooling.insert(store.bot_id);
                     report.retried += len;
                     report.skipped += group.len() - len;
@@ -179,6 +211,13 @@ impl Engine {
                 }
                 Err(DeleteError::Transient) => {
                     self.db.gc_retry(&blocks(group), now(), None).await?;
+                    tracing::warn!(
+                        storage_id = store.id,
+                        %backend,
+                        reason = "transient",
+                        count = group.len(),
+                        "Telegram cleanup deferred"
+                    );
                     report.retried += group.len();
                     break;
                 }
@@ -194,7 +233,8 @@ impl Engine {
                         .gc_block(&blocks(&group[..count]), reason.as_str())
                         .await?;
                     tracing::warn!(
-                        storage = store.id,
+                        storage_id = store.id,
+                        %backend,
                         reason = reason.as_str(),
                         count,
                         "Telegram cleanup blocked"

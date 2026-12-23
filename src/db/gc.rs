@@ -7,7 +7,8 @@ use super::Db;
 use super::support::{ID_BATCH, id_query, queue_unattached};
 
 const UPSERT_LIMIT: &str = "INSERT INTO gc_bot_limits(bot_id, retry_at) VALUES(?1, ?2)
-                 ON CONFLICT(bot_id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)";
+                 ON CONFLICT(bot_id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)
+                 RETURNING retry_at";
 
 pub(super) const DUE_JOBS: &str =
     "SELECT q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend,
@@ -19,24 +20,24 @@ pub(super) const DUE_JOBS: &str =
      ORDER BY q.next_attempt, q.block_id LIMIT ?2";
 
 impl Db {
-    pub(crate) async fn bot_cooling(&self, bot: i64) -> Result<bool> {
+    pub(crate) async fn bot_retry_after(&self, bot: i64) -> Result<Option<u64>> {
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM gc_bot_limits WHERE bot_id=? AND retry_at>unixepoch())",
+            "SELECT retry_at-unixepoch() FROM gc_bot_limits WHERE bot_id=? AND retry_at>unixepoch()",
         )
         .bind(bot)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?)
     }
 
-    pub(crate) async fn pause_bot(&self, bot: i64, retry_at: i64) -> Result<()> {
-        sqlx::query(UPSERT_LIMIT)
+    pub(crate) async fn pause_bot(&self, bot: i64, retry_at: i64) -> Result<i64> {
+        let until = sqlx::query_scalar(UPSERT_LIMIT)
             .bind(bot)
             .bind(retry_at)
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await?;
         self.packs.changed.notify_one();
         self.wake_gc();
-        Ok(())
+        Ok(until)
     }
 
     pub(crate) async fn gc_notified(&self) {

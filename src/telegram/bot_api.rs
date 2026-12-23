@@ -48,9 +48,9 @@ struct ApiParameters {
     retry_after: Option<u64>,
 }
 
-#[derive(Debug)]
-struct TelegramFailure {
-    status: StatusCode,
+pub(super) struct TelegramFailure {
+    method: &'static str,
+    pub(super) status: StatusCode,
     description: String,
     retry_after: Option<Duration>,
 }
@@ -118,7 +118,13 @@ fn delete_failure(error: &anyhow::Error, batch: bool) -> DeleteResult {
 impl std::fmt::Display for TelegramFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // A proxy can echo the request URL (including the token) in its reply.
-        write!(f, "Telegram request failed with {}", self.status)
+        write!(f, "Telegram {} failed with {}", self.method, self.status)
+    }
+}
+
+impl std::fmt::Debug for TelegramFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -367,6 +373,7 @@ impl BotApiClient {
                 let status = response.status();
                 if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
                     return Err(anyhow!(TelegramFailure {
+                        method: "file download",
                         status,
                         description: status.to_string(),
                         retry_after: None
@@ -441,7 +448,7 @@ impl BotApiClient {
 
     async fn call_get<T: DeserializeOwned>(
         &self,
-        method: &str,
+        method: &'static str,
         params: &[(&str, String)],
     ) -> Result<T> {
         let url = self.method_url(method);
@@ -461,7 +468,7 @@ impl BotApiClient {
     async fn decode<T: DeserializeOwned>(
         &self,
         response: reqwest::Response,
-        method: &str,
+        method: &'static str,
     ) -> Result<T> {
         let status = response.status();
         let body = response
@@ -472,6 +479,7 @@ impl BotApiClient {
             Ok(envelope) => envelope,
             Err(error) if !status.is_success() => {
                 return Err(anyhow!(TelegramFailure {
+                    method,
                     status,
                     description: format!("invalid Telegram error response: {error}"),
                     retry_after: None,
@@ -487,6 +495,7 @@ impl BotApiClient {
         };
         if !status.is_success() || !envelope.ok {
             let failure = TelegramFailure {
+                method,
                 status: if status.is_success() {
                     envelope
                         .error_code
@@ -547,7 +556,13 @@ impl BotApiClient {
                         break;
                     }
                     let wait = retry_after.unwrap_or(delay);
-                    tracing::warn!(method, attempt = attempt + 1, ?wait, error = %error, "retrying Telegram request");
+                    tracing::warn!(
+                        method,
+                        attempt = attempt + 1,
+                        ?wait,
+                        error = crate::diagnostic(&error),
+                        "retrying Telegram request"
+                    );
                     sleep(wait).await;
                     delay = (delay * 2).min(Duration::from_secs(30));
                 }
@@ -598,10 +613,30 @@ mod tests {
 
     fn failure(status: StatusCode) -> anyhow::Error {
         anyhow::Error::new(TelegramFailure {
+            method: "getFile",
             status,
             description: "test".to_string(),
             retry_after: Some(Duration::from_secs(3)),
         })
+    }
+
+    #[test]
+    fn upload_failure_preserves_the_status_without_logging_the_response_body() {
+        let failure = TelegramFailure {
+            method: "sendDocument",
+            status: StatusCode::FORBIDDEN,
+            description: "proxy echoed a private URL".into(),
+            retry_after: None,
+        };
+        assert!(!format!("{failure:?}").contains("private"));
+        let error = anyhow!(failure).context(crate::telegram::Rejection::Refused);
+        let detail = format!("{error:#}");
+        assert!(detail.contains("sendDocument") && detail.contains("403"));
+        assert!(!detail.contains("private"));
+        assert_eq!(
+            crate::telegram::failure_code(&error).as_deref(),
+            Some("403")
+        );
     }
 
     #[test]
@@ -645,6 +680,7 @@ mod tests {
     #[test]
     fn recognizes_already_deleted_messages() {
         let error = anyhow::Error::new(TelegramFailure {
+            method: "deleteMessage",
             status: StatusCode::BAD_REQUEST,
             description: "Bad Request: message to delete not found".to_string(),
             retry_after: None,

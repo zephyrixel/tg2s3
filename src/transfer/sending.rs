@@ -1,9 +1,9 @@
-use crate::block_store::Store;
+use crate::block_store::{SentMessage, Store};
 use crate::db::Db;
 use crate::engine::now;
 use crate::request_error::RequestError;
-use crate::telegram::Rejection;
-use anyhow::{Result, bail};
+use crate::telegram::PreparedDocument;
+use anyhow::{Result, anyhow, ensure};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,9 +49,7 @@ impl Store {
     ) -> Result<OwnedSemaphorePermit> {
         loop {
             let permit = slots.clone().acquire_owned().await?;
-            if db.bot_cooling(self.bot_id).await? {
-                bail!(RequestError::SlowDown);
-            }
+            self.check_cooldown(db).await?;
             match self
                 .schedule
                 .as_ref()
@@ -66,13 +64,36 @@ impl Store {
         }
     }
 
-    pub(crate) async fn record_flood(&self, db: &Db, error: &anyhow::Error) -> Result<bool> {
-        if let Some(Rejection::RateLimited(seconds)) = error.downcast_ref() {
-            let delay = i64::try_from(*seconds).unwrap_or(i64::MAX).max(1);
-            db.pause_bot(self.bot_id, now().saturating_add(delay).saturating_add(1))
-                .await?;
-            return Ok(true);
+    /// A missing message ID is an uncertain send. Only Telegram's explicit
+    /// rejection can release the durable attempt without a confirmed ID.
+    pub(crate) async fn send(
+        &self,
+        document: PreparedDocument,
+        filename: &str,
+    ) -> Result<SentMessage> {
+        let sent = self.client.send(document, filename).await?;
+        ensure!(
+            sent.message_id > 0,
+            "Telegram returned no usable message ID"
+        );
+        Ok(sent)
+    }
+
+    pub(crate) async fn check_cooldown(&self, db: &Db) -> Result<()> {
+        if let Some(wait) = db.bot_retry_after(self.bot_id).await? {
+            return Err(anyhow!(RequestError::SlowDown(Some(wait)))
+                .context("Telegram bot cooldown is active"));
         }
-        Ok(false)
+        Ok(())
+    }
+
+    pub(crate) async fn record_flood(&self, db: &Db, seconds: u64) -> Result<u64> {
+        // Keep the longest deadline across concurrent uploads and cleanup.
+        let start = now();
+        let delay = i64::try_from(seconds).unwrap_or(i64::MAX).max(1);
+        let until = db
+            .pause_bot(self.bot_id, start.saturating_add(delay).saturating_add(1))
+            .await?;
+        Ok((until - start) as u64)
     }
 }

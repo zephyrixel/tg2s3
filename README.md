@@ -444,9 +444,26 @@ matching the origin, method and all requested headers applies. An unmatched
 preflight returns 403. Origins and allowed headers support one wildcard per
 pattern. Deleting the override restores the TOML defaults.
 
-The top-level `log = "info"` setting enables request and status logs.
-Authentication failures include the path, host, signed header list and
-payload hash diagnostics. Query values and credentials are omitted.
+### Request logs
+
+Logs go to stderr. Command results such as `inspect` listings go to stdout.
+With the top-level setting `log = "info"`, each S3 request produces one
+`S3 response ready` event when the headers are ready. Match its `request_id`
+to the client's `x-amz-request-id`. The event includes the method, bucket
+when available, HTTP status and elapsed milliseconds. Failures include the
+S3 code and any retry delay in seconds. Authorization failures and throttling
+use `warn`, internal errors use `error`, and ordinary misses use `info`.
+
+For a GET, check the matching download event for the number of bytes sent
+to the HTTP layer. A failure after the headers can truncate a 200 or 206
+response. A multi-object delete can also return 200 with individual errors.
+The log summarizes those failures and the XML response identifies the keys.
+
+Use `log = "warn,tg2s3=debug"` to include request paths, hosts and interrupted
+downloads. Paths can reveal private object names. The S3 logger omits query
+strings, authorization headers and payload hashes. Telegram errors retain
+the method and HTTP status or the RPC code and name when available. Bot API
+response descriptions can contain credentials and are omitted.
 
 ## Transfer limits
 
@@ -464,7 +481,9 @@ Public Bot API mode requires chunks of at most 20 MiB for downloads.
 `limits.max_active_transfers` is the global
 in-flight transfer limit, shared by all clients. `limits.limit_wait_secs`
 bounds admission waiting. If no slot becomes available, the service
-returns `503 SlowDown` with `Retry-After: 5`.
+returns `503 SlowDown` with `Retry-After: 5`. When a Telegram rate limit
+blocks a direct upload, `Retry-After` gives the remaining bot cooldown in
+seconds. Uploads and cleanup share this deadline across restarts.
 
 `limits.upload_idle_timeout_secs` (300 by default) limits how long PUT and
 UploadPart wait for the next bytes from the S3 client. An idle request
@@ -665,6 +684,7 @@ window and other permanent failures stay blocked until operator action.
 
 ```sh
 tg2s3 inspect
+tg2s3 inspect --attempts --limit 50
 tg2s3 inspect --blocked --limit 50
 tg2s3 inspect --blocked --storage-id 0 --reason permission_denied --after 123 --limit 50
 tg2s3 gc --dry-run --limit 100
@@ -677,6 +697,10 @@ tg2s3 gc --limit 100
   consistency. It reports bucket count, unknown sends, pending and blocked
   jobs, the earliest pending time and spool bytes. `--blocked` lists message
   locators and reasons. Pass the last `block_id` as `--after` for the next page.
+- `inspect --attempts` lists sends whose outcome is unknown, including the
+  chat, backend, attempt ID, size and Telegram filename. For the next page,
+  pass the last `cursor` as `--after` while the catalog is unchanged. Use
+  `attempt_id` to correlate a row with logs or a pack.
 - `gc --dry-run` shows currently due candidates and local routing decisions.
   It omits future maintenance work and cannot verify remote access. Both
   inspection and preview require an existing database. They skip migrations,
@@ -708,9 +732,10 @@ tg2s3 pack retry --id 123
 
 - `pack flush` connects to Telegram, seals open packs and sends eligible
   ones. It exits with an error if work is still blocked or awaiting retry.
-  The error identifies one blocked pack. For new grammers RPC failures,
-  both `pack flush` and `inspect --packs` include the RPC code and name
-  when available, for example `request_rejected/400/FILE_PART_INVALID`.
+  The error identifies one blocked pack. For new failures, `pack flush`
+  and `inspect --packs` include the upstream status when available, such as
+  `request_rejected/403` for the Bot API or
+  `request_rejected/400/FILE_PART_INVALID` for grammers.
   `serve` automatically resumes eligible jobs after a cooldown.
 - For `failed`, fix the reported cause, then run `pack retry --id ID`.
   This offline command requeues one pack. Run `pack flush` or start `serve`
@@ -719,7 +744,7 @@ tg2s3 pack retry --id 123
   or crash may have left a message there. The worker keeps the local bytes
   and pauses the pack. Only use `pack retry --id ID --accept-duplicate`
   if you accept that another message may be created. The original attempt
-  stays in the catalog for investigation.
+  stays visible in `inspect --attempts` for investigation.
 
 ### Upload recovery
 
@@ -736,6 +761,7 @@ blocks that an interrupted upload never attached to a part. Saved multipart
 parts remain resumable until expiration.
 
 A lost response can leave an unknown send. The service preserves that record
-and never automatically resends or guesses a message ID. Use the recorded chat, backend and
-attempt ID from `telegram_upload_attempts` to investigate the document named
-`tg2s3-<attempt-id>.part`. Keep the catalog and bot identity together.
+and never automatically resends or guesses a message ID. Stop `serve` and run
+`tg2s3 inspect --attempts`. Look for the listed filename in the indicated chat.
+Direct uploads use `tg2s3-<attempt_id>.part` and packs use
+`tg2s3-<attempt_id>.pack`. Keep the catalog and bot identity together.

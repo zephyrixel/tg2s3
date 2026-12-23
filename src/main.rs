@@ -1,9 +1,11 @@
+mod inspect;
+
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tg2s3::bootstrap;
 use tg2s3::config::{Config, MAX_GC_LIMIT};
-use tg2s3::db::{BlockedPage, CatalogSnapshot, Recovery};
+use tg2s3::db::Recovery;
 use tg2s3::engine::StorageInspection;
 use tg2s3::model::{GarbageRecord, MessageLocator};
 use tg2s3::s3;
@@ -32,23 +34,7 @@ enum Command {
     #[command(alias = "check")]
     Doctor,
     /// Inspect a stopped catalog without migration, recovery or Telegram access.
-    Inspect {
-        /// List blocked messages in ascending block ID order.
-        #[arg(long, group = "listing")]
-        blocked: bool,
-        /// List local packs, including failures and unresolved sends.
-        #[arg(long, group = "listing")]
-        packs: bool,
-        #[arg(long, requires = "blocked")]
-        storage_id: Option<i64>,
-        #[arg(long, requires = "blocked")]
-        reason: Option<String>,
-        /// Resume after this block ID.
-        #[arg(long, requires = "listing")]
-        after: Option<i64>,
-        #[arg(long, requires = "listing")]
-        limit: Option<usize>,
-    },
+    Inspect(inspect::Inspect),
     /// Drain durable local packs or unblock a single failed send.
     Pack {
         #[command(subcommand)]
@@ -108,6 +94,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_new(&config.log)?)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
     match cli.command {
         Command::Serve => serve(config).await,
@@ -148,51 +135,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Inspect {
-            blocked,
-            packs,
-            storage_id,
-            reason,
-            after,
-            limit,
-        } => {
-            let limit = checked_limit(limit, &config)?;
-            let snapshot = CatalogSnapshot::open(&config.db_path).await?;
-            if packs {
-                for job in snapshot.packs(after.unwrap_or(0), limit).await? {
-                    println!(
-                        "block_id={} bucket={} storage_id={} backend={} bytes={} entries={} status={} attempts={} retry_at={} reason={} attempt_id={}",
-                        job.id,
-                        job.bucket,
-                        job.storage_id,
-                        job.backend,
-                        job.size,
-                        job.entries,
-                        job.status,
-                        job.attempts,
-                        job.retry_at,
-                        job.error.as_deref().unwrap_or("-"),
-                        job.attempt_id.as_deref().unwrap_or("-")
-                    );
-                }
-            } else if blocked {
-                let page = BlockedPage {
-                    storage_id,
-                    reason: reason.as_deref(),
-                    after: after.unwrap_or(0),
-                    limit,
-                };
-                for job in snapshot.blocked(page).await? {
-                    print_job(
-                        &job,
-                        &format!("reason={}", job.reason.as_deref().unwrap_or("unknown")),
-                    );
-                }
-            } else {
-                print_inspection(&bootstrap::inspect(&config, &snapshot).await?);
-            }
-            Ok(())
-        }
+        Command::Inspect(options) => options.run(&config).await,
         Command::Gc {
             action: Some(action),
             dry_run,
