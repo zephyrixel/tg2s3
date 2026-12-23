@@ -1,6 +1,6 @@
 use crate::checksum::{Checksum, Checksums};
 use crate::engine::{UploadInput, WriteStream};
-use crate::limits::{TransferDirection, TransferLimits};
+use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
@@ -12,6 +12,7 @@ use md5::{Digest, Md5};
 pub(super) struct UploadBody<'a> {
     source: Fuse<WriteStream>,
     pending: Bytes,
+    copy_permit: Option<AdmissionPermit>,
     expected: Option<i64>,
     limits: &'a TransferLimits,
     digest: Md5,
@@ -27,6 +28,7 @@ impl<'a> UploadBody<'a> {
             checksums: input.checksums,
             limits,
             pending: Bytes::new(),
+            copy_permit: input.copy_permit,
             digest: Md5::new(),
             position: 0,
         }
@@ -38,10 +40,16 @@ impl<'a> UploadBody<'a> {
                 .source
                 .by_ref()
                 .try_filter(|frame| std::future::ready(!frame.is_empty()));
-            let Some(frame) = tokio::time::timeout(self.limits.upload_idle, frames.try_next())
-                .await
-                .map_err(|_| anyhow!(RequestError::RequestTimeout))??
-            else {
+            // Telegram reads have their own timeout. Waiting for a download
+            // slot or bandwidth during a copy is not client inactivity.
+            let frame = if self.copy_permit.is_some() {
+                frames.try_next().await?
+            } else {
+                tokio::time::timeout(self.limits.upload_idle, frames.try_next())
+                    .await
+                    .map_err(|_| anyhow!(RequestError::RequestTimeout))??
+            };
+            let Some(frame) = frame else {
                 if self.expected.is_some_and(|length| self.position != length) {
                     bail!(RequestError::IncompleteBody);
                 }

@@ -1,10 +1,11 @@
-use super::Engine;
+use super::{Engine, UploadInput};
 use crate::db::ObjectRead;
 use crate::limits::AdmissionPermit;
 use crate::model::{ObjectHead, StoredPart};
+use crate::transfer::ReadMode;
 use anyhow::Result;
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, TryStreamExt};
 use std::ops::Range;
 
 pub(crate) struct OpenRead {
@@ -51,16 +52,38 @@ impl Engine {
         &self,
         read: OpenRead,
     ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
-        let ObjectRead {
-            blocks, pin, range, ..
-        } = read.snapshot;
+        self.stream_read(
+            read.snapshot,
+            ReadMode::Client {
+                _permit: read.permit,
+            },
+        )
+    }
+
+    // A copy is one transfer. The upload owns its permit until Telegram
+    // acknowledges the last send, even if the source reached EOF earlier.
+    pub(super) fn copy_input(&self, read: OpenRead) -> UploadInput {
+        let range = &read.snapshot.range;
+        let size = range.end - range.start;
+        let stream = self
+            .stream_read(read.snapshot, ReadMode::Copy)
+            .map_err(anyhow::Error::from);
+        UploadInput {
+            copy_permit: Some(read.permit),
+            ..UploadInput::new(Box::pin(stream), Some(size))
+        }
+    }
+
+    fn stream_read(
+        &self,
+        snapshot: ObjectRead,
+        mode: ReadMode,
+    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
         crate::transfer::range_stream(
             self.stores.clone(),
             self.download_slots.clone(),
-            blocks,
-            pin,
-            range,
-            read.permit,
+            snapshot,
+            mode,
             self.limits.clone(),
         )
     }

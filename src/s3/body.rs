@@ -69,9 +69,8 @@ pub(super) fn upload_input(
         RequestError::InvalidRequest
     );
     Ok(UploadInput {
-        stream,
-        length,
         checksums,
+        ..UploadInput::new(stream, length)
     })
 }
 

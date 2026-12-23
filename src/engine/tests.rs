@@ -276,11 +276,13 @@ async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<(
         &format!(
             r#"
         limits.max_active_transfers = 1
+        limits.download_concurrency = 1
         limits.limit_wait_secs = 0
         [telegram]
         bot_token = "test"
         chat_id = -100
         api_url = "http://{source}"
+        chunk_size = 2
         [buckets.source]
         [buckets.images.telegram]
         chat_id = -200
@@ -305,6 +307,22 @@ async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<(
             Default::default(),
         )
         .await?;
+    // Queue a competing reader after the first frame. The copy must
+    // finish reading without waiting for a second download slot.
+    {
+        let read = engine
+            .open_read("source", "img", None, |h| Ok(0..h.size))
+            .await?;
+        let mut input = engine.copy_input(read);
+        assert!(input.stream.try_next().await?.is_some());
+        tokio::select! {
+            biased;
+            _ = engine.download_slots.acquire() => panic!("copy yielded its download slot"),
+            result = input.stream.try_collect::<Vec<_>>() => { result?; }
+        }
+        // Source EOF can precede the last Telegram upload acknowledgement.
+        assert!(engine.limits.admission.acquire().await.is_err());
+    }
     let original = engine.head_object("source", "img", None).await?;
     engine
         .copy_object(

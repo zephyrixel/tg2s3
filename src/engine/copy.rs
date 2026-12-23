@@ -1,4 +1,4 @@
-use super::{Engine, UploadInput, download::OpenRead};
+use super::Engine;
 use crate::checksum::Checksums;
 use crate::limits::check_size;
 use crate::model::{ObjectCondition, ObjectHead, ObjectMetadata, PartRecord};
@@ -62,15 +62,6 @@ impl Engine {
             modified_at: object.modified_at,
             part: None,
         })
-    }
-
-    // The source stream owns the transfer permit. Never acquire another
-    // slot for the destination, even if only one active transfer is allowed.
-    fn copy_input(&self, read: OpenRead) -> UploadInput {
-        let range = &read.snapshot.range;
-        let size = range.end - range.start;
-        let stream = self.range_stream(read).map_err(anyhow::Error::from);
-        UploadInput::new(Box::pin(stream), Some(size))
     }
 
     pub(crate) async fn copy_part(

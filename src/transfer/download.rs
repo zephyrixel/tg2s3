@@ -1,4 +1,5 @@
 use crate::block_store::{DownloadStream, Stores};
+use crate::db::ObjectRead;
 use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
 use crate::model::BlockRef;
 use bytes::Bytes;
@@ -14,10 +15,16 @@ struct ActiveBlock {
     ordinal: i64,
     remaining: i64,
     stream: DownloadStream,
-    _slot: OwnedSemaphorePermit,
+    slot: OwnedSemaphorePermit,
+}
+
+pub(crate) enum ReadMode {
+    Client { _permit: AdmissionPermit },
+    Copy,
 }
 
 struct Download {
+    mode: ReadMode,
     stores: Arc<Stores>,
     slots: Arc<Semaphore>,
     range: Range<i64>,
@@ -26,41 +33,34 @@ struct Download {
     current: Option<ActiveBlock>,
     ahead: Option<AbortOnDropHandle<io::Result<ActiveBlock>>>,
     _pin: Arc<HashSet<i64>>,
-    _permit: AdmissionPermit,
 }
 
-/// Only intersecting blocks are passed in. Each backend stream owns one slot
-/// and releases it on EOF, failure, or cancellation by the HTTP client.
+/// Stream only the pinned blocks intersecting the requested range.
 pub(crate) fn range_stream(
     stores: Arc<Stores>,
     slots: Arc<Semaphore>,
-    blocks: Vec<BlockRef>,
-    pin: Arc<HashSet<i64>>,
-    range: Range<i64>,
-    permit: AdmissionPermit,
+    read: ObjectRead,
+    mode: ReadMode,
     limits: Arc<TransferLimits>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let state = Download {
+        mode,
         stores,
         slots,
-        range,
+        range: read.range,
         limits,
-        blocks: blocks.into_iter(),
+        blocks: read.blocks.into_iter(),
         current: None,
         ahead: None,
-        _pin: pin,
-        _permit: permit,
+        _pin: read.pin,
     };
     stream::try_unfold(state, |mut state| async move {
-        loop {
-            if state.current.is_none() {
-                state.current = state.next_block().await?;
-            }
-            let Some(active) = &mut state.current else {
-                return Ok(None);
-            };
+        if state.current.is_none() {
+            state.current = state.next_block().await?;
+        }
+        while let Some(active) = &mut state.current {
             let Some(chunk) = active.stream.next().await else {
-                state.current = None;
+                state.current = state.next_block().await?;
                 continue;
             };
             let bytes = chunk.map_err(|error| block_error(active.ordinal, error))?;
@@ -76,23 +76,35 @@ pub(crate) fn range_stream(
                 .map_err(io::Error::other)?;
             return Ok(Some((bytes, state)));
         }
+        Ok(None)
     })
 }
 
 impl Download {
     async fn next_block(&mut self) -> io::Result<Option<ActiveBlock>> {
+        // A copy may still hold an upload slot. Requeuing behind another
+        // copy waiting to upload can deadlock when block sizes differ.
+        let slot = self
+            .current
+            .take()
+            .filter(|_| matches!(self.mode, ReadMode::Copy))
+            .map(|block| block.slot);
         if let Some(ahead) = self.ahead.take() {
+            drop(slot);
             return ahead.await.map_err(io::Error::other)?.map(Some);
         }
         let Some(block) = self.blocks.next() else {
             return Ok(None);
         };
-        let slot = self
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(io::Error::other)?;
+        let slot = match slot {
+            Some(slot) => slot,
+            None => self
+                .slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(io::Error::other)?,
+        };
         open_block(self.stores.clone(), block, self.range.clone(), slot)
             .await
             .map(Some)
@@ -135,7 +147,7 @@ async fn open_block(
         ordinal: block.ordinal,
         remaining: end - start,
         stream,
-        _slot: slot,
+        slot,
     })
 }
 

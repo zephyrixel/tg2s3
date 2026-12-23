@@ -31,6 +31,7 @@ pub struct UploadInput {
     pub(crate) stream: WriteStream,
     pub(crate) length: Option<i64>,
     pub(crate) checksums: crate::checksum::Checksums,
+    pub(crate) copy_permit: Option<crate::limits::AdmissionPermit>,
 }
 
 impl UploadInput {
@@ -39,6 +40,7 @@ impl UploadInput {
             stream,
             length,
             checksums: Default::default(),
+            copy_permit: None,
         }
     }
 }
