@@ -29,7 +29,7 @@ impl Db {
         // Skip busy blocks as rows arrive instead of materializing the union
         // of every live reader or allocating one row per pinned ID.
         let mut rows = sqlx::query(
-            "SELECT q.block_id, b.chat_id, b.message_id, b.backend, b.document_id,
+            "SELECT q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend, b.document_id,
                     b.file_id, b.file_unique_id, b.message_date,
                     q.attempts, q.next_attempt, q.last_error
              FROM gc_queue q JOIN telegram_blocks b ON b.id = q.block_id
@@ -203,6 +203,7 @@ fn garbage_from_row(row: SqliteRow) -> Result<GarbageRecord> {
     let backend = parse_backend(row.get("backend"))?;
     Ok(GarbageRecord {
         block_id: row.get("block_id"),
+        storage_id: row.get("storage_id"),
         chat_id: row.get("chat_id"),
         message_id: row.get("message_id"),
         backend,

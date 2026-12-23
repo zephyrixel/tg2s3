@@ -1,13 +1,10 @@
 use self::cors::apply_cors;
 use self::target::decode_path;
 use self::xml::ErrorXml;
-use crate::auth::SigV4;
 use crate::engine::Engine;
-use crate::model::{
-    CorsConfiguration, ObjectCondition, ObjectHead, ObjectMetadata, normalize_etag,
-};
+use crate::model::{ObjectCondition, ObjectMetadata};
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
@@ -21,6 +18,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::form_urlencoded;
 use uuid::Uuid;
 
+mod access;
 mod attributes;
 mod body;
 mod chunked;
@@ -29,25 +27,27 @@ mod headers;
 mod list;
 mod multipart;
 mod object;
+mod read;
 mod route;
 mod target;
 #[cfg(test)]
 mod tests;
 mod xml;
 
-#[derive(Clone)]
-pub struct AppState {
-    pub engine: Engine,
-    pub auth: SigV4,
-    pub public_host: Option<String>,
-    pub cors: CorsConfiguration,
-}
-
-pub fn router(state: AppState) -> axum::Router {
+pub fn router(state: Engine) -> axum::Router {
     axum::Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .fallback(handle)
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async move {
+                response
+                    .headers_mut()
+                    .entry(header::CACHE_CONTROL)
+                    .or_insert(HeaderValue::from_static("no-store"));
+                response
+            },
+        ))
         .with_state(Arc::new(state))
 }
 
@@ -55,8 +55,8 @@ async fn healthz() -> Response {
     empty_response(StatusCode::OK)
 }
 
-async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    match state.engine.ready().await {
+async fn readyz(State(state): State<Arc<Engine>>) -> Response {
+    match state.ready().await {
         Ok(()) => empty_response(StatusCode::OK),
         Err(error) => {
             tracing::warn!(error = %error, "catalog readiness check failed");
@@ -65,7 +65,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
+async fn handle(State(state): State<Arc<Engine>>, request: Request<Body>) -> Response {
     let (parts, mut body) = request.into_parts();
     let request_id = Uuid::new_v4().simple().to_string();
     let request_uri = &parts.uri;
@@ -96,18 +96,9 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
     } else {
         None
     };
-    let auth = if parts.method == Method::OPTIONS {
-        Ok(None)
-    } else {
-        state.auth.authenticate(
-            &parts.method,
-            &parts.uri,
-            &parts.headers,
-            payload_hash.as_deref(),
-        )
-    };
-    let verifier = match auth {
-        Ok(verifier) => verifier,
+    let authorized = match access::authorize(&state.config, &parts, &query, payload_hash.as_deref())
+    {
+        Ok(authorized) => authorized,
         Err(error) => {
             tracing::warn!(
                 request_id = %request_id,
@@ -136,7 +127,11 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
                 &state,
                 &parts,
                 error_response(
-                    StatusCode::FORBIDDEN,
+                    if classify(&error) == Some(RequestError::InvalidRequest) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
                     code.clone(),
                     &code,
                     &parts.uri,
@@ -156,7 +151,7 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
     );
     let request_method = &parts.method;
     let mut response =
-        match route::dispatch(&state, &parts, &query, body, &request_id, verifier).await {
+        match route::dispatch(&state, &parts, &query, body, &request_id, authorized).await {
             Ok(response) => response,
             Err(error) => {
                 let status = status_for(&error);
@@ -170,7 +165,17 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
                     &code,
                     &error,
                 );
-                error_response(status, code, &message, request_uri, &request_id)
+                let mut response = error_response(status, code, &message, request_uri, &request_id);
+                if matches!(*request_method, Method::GET | Method::HEAD)
+                    && let Some(RequestError::InvalidRange(size)) = classify(&error)
+                {
+                    insert_header(
+                        response.headers_mut(),
+                        header::CONTENT_RANGE,
+                        &format!("bytes */{size}"),
+                    );
+                }
+                response
             }
         };
     insert_header(response.headers_mut(), "x-amz-request-id", &request_id);
@@ -227,108 +232,6 @@ fn metadata_from_headers(headers: &HeaderMap) -> ObjectMetadata {
     }
 }
 
-fn object_headers(object: &ObjectHead, range: &std::ops::Range<i64>, partial: bool) -> HeaderMap {
-    let length = range.end - range.start;
-    let mut headers = HeaderMap::new();
-    insert_header(&mut headers, header::ETAG, &quoted(&object.etag));
-    insert_header(
-        &mut headers,
-        header::LAST_MODIFIED,
-        &httpdate::fmt_http_date(
-            std::time::UNIX_EPOCH
-                + std::time::Duration::from_secs(object.modified_at.max(0) as u64),
-        ),
-    );
-    insert_header(&mut headers, header::CONTENT_LENGTH, &length.to_string());
-    insert_header(&mut headers, header::ACCEPT_RANGES, "bytes");
-    insert_header(
-        &mut headers,
-        header::CONTENT_TYPE,
-        object
-            .metadata
-            .content_type
-            .as_deref()
-            .unwrap_or("application/octet-stream"),
-    );
-    if let Some(value) = &object.metadata.content_language {
-        insert_header(&mut headers, header::CONTENT_LANGUAGE, value);
-    }
-    if let Some(value) = &object.metadata.content_disposition {
-        insert_header(&mut headers, header::CONTENT_DISPOSITION, value);
-    }
-    if let Some(value) = &object.metadata.content_encoding {
-        insert_header(&mut headers, header::CONTENT_ENCODING, value);
-    }
-    if let Some(value) = &object.metadata.cache_control {
-        insert_header(&mut headers, header::CACHE_CONTROL, value);
-    }
-    if let Some(value) = &object.metadata.expires {
-        insert_header(&mut headers, header::EXPIRES, value);
-    }
-    for (key, value) in &object.metadata.user {
-        let name = format!("x-amz-meta-{key}");
-        insert_dynamic_header(&mut headers, &name, value);
-    }
-    if partial && !range.is_empty() {
-        insert_header(
-            &mut headers,
-            header::CONTENT_RANGE,
-            &format!("bytes {}-{}/{}", range.start, range.end - 1, object.size),
-        );
-    }
-    headers
-}
-
-fn check_conditions(object: &ObjectHead, headers: &HeaderMap) -> Result<()> {
-    let has_if_match = headers.contains_key(header::IF_MATCH);
-    if let Some(value) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-        && value != "*"
-        && !value
-            .split(',')
-            .any(|candidate| normalize_etag(candidate) == object.etag)
-    {
-        bail!(RequestError::PreconditionFailed);
-    }
-    let has_if_none_match = headers.contains_key(header::IF_NONE_MATCH);
-    if let Some(value) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        && (value == "*"
-            || value
-                .split(',')
-                .any(|candidate| normalize_etag(candidate) == object.etag))
-    {
-        bail!(RequestError::NotModified);
-    }
-    if !has_if_match
-        && let Some(value) = headers
-            .get(header::IF_UNMODIFIED_SINCE)
-            .and_then(|value| value.to_str().ok())
-        && let Ok(timestamp) = httpdate::parse_http_date(value)
-    {
-        let modified = std::time::UNIX_EPOCH
-            + std::time::Duration::from_secs(object.modified_at.max(0) as u64);
-        if modified > timestamp {
-            bail!(RequestError::PreconditionFailed);
-        }
-    }
-    if !has_if_none_match
-        && let Some(value) = headers
-            .get(header::IF_MODIFIED_SINCE)
-            .and_then(|value| value.to_str().ok())
-        && let Ok(timestamp) = httpdate::parse_http_date(value)
-    {
-        let modified = std::time::UNIX_EPOCH
-            + std::time::Duration::from_secs(object.modified_at.max(0) as u64);
-        if modified <= timestamp {
-            bail!(RequestError::NotModified);
-        }
-    }
-    Ok(())
-}
-
 fn object_condition(headers: &HeaderMap) -> ObjectCondition {
     ObjectCondition {
         if_match: headers
@@ -365,65 +268,8 @@ fn check_copy_source_conditions(etag: &str, modified_at: i64, headers: &HeaderMa
     Ok(())
 }
 
-fn parse_range(value: Option<&str>, size: i64) -> Result<std::ops::Range<i64>> {
-    if size == 0 {
-        if value.is_some() {
-            bail!(RequestError::InvalidRange);
-        }
-        return Ok(0..0);
-    }
-    let Some(value) = value else {
-        return Ok(0..size);
-    };
-    let value = value
-        .strip_prefix("bytes=")
-        .ok_or_else(|| anyhow!(RequestError::InvalidRange))?;
-    if value.contains(',') {
-        bail!(RequestError::InvalidRange);
-    }
-    let (start, end) = value
-        .split_once('-')
-        .ok_or_else(|| anyhow!(RequestError::InvalidRange))?;
-    if start.is_empty() {
-        let suffix = end
-            .parse::<i64>()
-            .map_err(|_| anyhow!(RequestError::InvalidRange))?;
-        if suffix <= 0 {
-            bail!(RequestError::InvalidRange);
-        }
-        return Ok((size - suffix).max(0)..size);
-    }
-    let start = start
-        .parse::<i64>()
-        .map_err(|_| anyhow!(RequestError::InvalidRange))?;
-    if start < 0 || start >= size {
-        bail!(RequestError::InvalidRange);
-    }
-    let end = if end.is_empty() {
-        size - 1
-    } else {
-        end.parse::<i64>()
-            .map_err(|_| anyhow!(RequestError::InvalidRange))?
-            .min(size - 1)
-    };
-    if end < start {
-        bail!(RequestError::InvalidRange);
-    }
-    Ok(start..end + 1)
-}
-
 fn validate_bucket(bucket: &str) -> Result<()> {
-    if bucket.is_empty()
-        || bucket.len() > 63
-        || !bucket
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
-        || !bucket.as_bytes()[0].is_ascii_alphanumeric()
-        || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
-    {
-        bail!(RequestError::InvalidBucketName);
-    }
-    Ok(())
+    crate::config::validate_bucket_name(bucket).map_err(|_| RequestError::InvalidBucketName.into())
 }
 
 fn query_value(query: &[(String, String)], name: &str) -> Option<String> {
@@ -484,9 +330,8 @@ fn status_for(error: &anyhow::Error) -> StatusCode {
         Some(RequestTimeout) => StatusCode::REQUEST_TIMEOUT,
         Some(SlowDown) => StatusCode::SERVICE_UNAVAILABLE,
         Some(PreconditionFailed) => StatusCode::PRECONDITION_FAILED,
-        Some(NotModified) => StatusCode::NOT_MODIFIED,
         Some(BucketNotEmpty) => StatusCode::CONFLICT,
-        Some(InvalidRange) => StatusCode::RANGE_NOT_SATISFIABLE,
+        Some(InvalidRange(_)) => StatusCode::RANGE_NOT_SATISFIABLE,
         Some(NotImplemented) => StatusCode::NOT_IMPLEMENTED,
         Some(MethodNotAllowed) => StatusCode::METHOD_NOT_ALLOWED,
         Some(AccessDenied | SignatureDoesNotMatch | RequestTimeTooSkewed) => StatusCode::FORBIDDEN,
@@ -559,12 +404,6 @@ fn error_response(
     uri: &Uri,
     request_id: &str,
 ) -> Response {
-    if status == StatusCode::NOT_MODIFIED {
-        // 304 responses must not carry a body.
-        let mut response = empty_response(status);
-        insert_header(response.headers_mut(), "x-amz-request-id", request_id);
-        return response;
-    }
     let retryable = code == "SlowDown";
     let response = ErrorXml {
         code,

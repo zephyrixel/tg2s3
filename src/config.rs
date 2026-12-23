@@ -1,8 +1,16 @@
 use crate::model::{CorsConfiguration, CorsRule, TelegramBackend};
 use anyhow::{Context, Result, bail};
-use clap::Args;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 use url::Url;
+
+mod file;
+mod telegram;
+
+pub use telegram::TelegramConfig;
 
 const MAX_TELEGRAM_CONCURRENCY: usize = 1024;
 const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
@@ -17,145 +25,22 @@ pub const DEFAULT_GRAMMERS_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_OBJECT_SIZE: i64 = 50 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_SPOOL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-#[derive(Clone, Debug, Args)]
-pub struct ConfigArgs {
-    #[arg(long, env = "TG2S3_DATA_DIR", default_value = "./data")]
-    pub data_dir: PathBuf,
+#[derive(Clone)]
+pub struct BucketConfig {
+    pub public_read: bool,
+    pub public_prefixes: Vec<String>,
+    pub public_max_age: u32,
+    pub telegram: Option<TelegramConfig>,
+}
 
-    #[arg(long, env = "TG2S3_DB_PATH")]
-    pub db_path: Option<PathBuf>,
-
-    #[arg(long, env = "TG2S3_LISTEN", default_value = "127.0.0.1:9000")]
-    pub listen: SocketAddr,
-
-    #[arg(long, env = "TG2S3_BOT_TOKEN")]
-    pub bot_token: Option<String>,
-
-    #[arg(long, env = "TG2S3_CHAT_ID")]
-    pub chat_id: Option<i64>,
-
-    /// Bind an existing catalog only after verifying its original bot and chat.
-    #[arg(long, env = "TG2S3_ADOPT_LEGACY_STORAGE", default_value_t = false)]
-    pub adopt_legacy_storage: bool,
-
-    #[arg(long, env = "TG2S3_TELEGRAM_BACKEND", default_value = "bot_api")]
-    pub telegram_backend: String,
-
-    #[arg(
-        long,
-        env = "TG2S3_TELEGRAM_API_URL",
-        default_value = "https://api.telegram.org"
-    )]
-    pub telegram_api_url: String,
-
-    #[arg(long, env = "TG2S3_LOCAL_BOT_API", default_value_t = false)]
-    pub local_bot_api: bool,
-
-    #[arg(
-        long,
-        env = "TG2S3_LOCAL_BOT_API_FILES_ROOT",
-        default_value = "/var/lib/telegram-bot-api"
-    )]
-    pub local_bot_api_files_root: PathBuf,
-
-    #[arg(long, env = "TG2S3_CHUNK_SIZE")]
-    pub chunk_size: Option<usize>,
-
-    #[arg(long, env = "TG2S3_UPLOAD_CONCURRENCY", default_value_t = 4)]
-    pub upload_concurrency: usize,
-
-    #[arg(long, env = "TG2S3_DOWNLOAD_CONCURRENCY", default_value_t = 4)]
-    pub download_concurrency: usize,
-
-    #[arg(long, env = "TG2S3_TELEGRAM_TIMEOUT_SECS", default_value_t = 300)]
-    pub telegram_timeout_secs: u64,
-
-    #[arg(long, env = "TG2S3_UPLOAD_IDLE_TIMEOUT_SECS", default_value_t = 300)]
-    pub upload_idle_timeout_secs: u64,
-
-    #[arg(long, env = "TG2S3_TELEGRAM_API_ID")]
-    pub grammers_api_id: Option<i32>,
-
-    #[arg(long, env = "TG2S3_TELEGRAM_API_HASH")]
-    pub grammers_api_hash: Option<String>,
-
-    #[arg(long, env = "TG2S3_GRAMMERS_SESSION_PATH")]
-    pub grammers_session_path: Option<PathBuf>,
-
-    #[arg(long, env = "TG2S3_GRAMMERS_CHAT_USERNAME")]
-    pub grammers_chat_username: Option<String>,
-
-    #[arg(long, env = "TG2S3_GRAMMERS_CHAT_ACCESS_HASH")]
-    pub grammers_chat_access_hash: Option<i64>,
-
-    #[arg(long, env = "TG2S3_GRAMMERS_MAX_FLOOD_WAIT_SECS", default_value_t = 30)]
-    pub grammers_max_flood_wait_secs: u64,
-
-    #[arg(long, env = "TG2S3_ACCESS_KEY")]
-    pub access_key: Option<String>,
-
-    #[arg(long, env = "TG2S3_SECRET_KEY")]
-    pub secret_key: Option<String>,
-
-    #[arg(long, env = "TG2S3_ALLOW_ANONYMOUS", default_value_t = false)]
-    pub allow_anonymous: bool,
-
-    #[arg(long, env = "TG2S3_REGION", default_value = "us-east-1")]
-    pub region: String,
-
-    #[arg(long, env = "TG2S3_PUBLIC_HOST")]
-    pub public_host: Option<String>,
-
-    #[arg(long, env = "TG2S3_INIT_BUCKETS", default_value = "")]
-    pub init_buckets: String,
-
-    #[arg(long, env = "TG2S3_CORS_ALLOWED_ORIGINS", default_value = "*")]
-    pub cors_allowed_origins: String,
-
-    #[arg(
-        long,
-        env = "TG2S3_CORS_ALLOWED_METHODS",
-        default_value = "GET,POST,PUT,DELETE,HEAD"
-    )]
-    pub cors_allowed_methods: String,
-
-    #[arg(long, env = "TG2S3_CORS_ALLOWED_HEADERS", default_value = "*")]
-    pub cors_allowed_headers: String,
-
-    #[arg(long, env = "TG2S3_CORS_EXPOSE_HEADERS", default_value = "ETag")]
-    pub cors_expose_headers: String,
-
-    #[arg(long, env = "TG2S3_CORS_MAX_AGE", default_value_t = 3600)]
-    pub cors_max_age: u64,
-
-    #[arg(long, env = "TG2S3_GC_INTERVAL", default_value_t = 300)]
-    pub gc_interval: u64,
-
-    #[arg(long, env = "TG2S3_GC_LIMIT", default_value_t = 100)]
-    pub gc_limit: usize,
-
-    #[arg(
-        long,
-        env = "TG2S3_MAX_OBJECT_SIZE",
-        default_value_t = DEFAULT_MAX_OBJECT_SIZE as u64
-    )]
-    pub max_object_size: u64,
-
-    /// Shared disk quota for uploads without Content-Length (0 disables spooling).
-    #[arg(long, env = "TG2S3_MAX_SPOOL_BYTES", default_value_t = DEFAULT_MAX_SPOOL_BYTES)]
-    pub max_spool_bytes: u64,
-
-    #[arg(long, env = "TG2S3_MAX_ACTIVE_TRANSFERS", default_value_t = 16)]
-    pub max_active_transfers: usize,
-
-    #[arg(long, env = "TG2S3_LIMIT_WAIT_SECS", default_value_t = 5)]
-    pub limit_wait_secs: u64,
-
-    #[arg(long, env = "TG2S3_UPLOAD_RATE_BPS", default_value_t = 0)]
-    pub upload_rate_bps: u64,
-
-    #[arg(long, env = "TG2S3_DOWNLOAD_RATE_BPS", default_value_t = 0)]
-    pub download_rate_bps: u64,
+impl BucketConfig {
+    pub fn allows_public_read(&self, key: &str) -> bool {
+        self.public_read
+            || self
+                .public_prefixes
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+    }
 }
 
 #[derive(Clone)]
@@ -163,30 +48,16 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub listen: SocketAddr,
-    pub bot_token: String,
-    pub chat_id: i64,
+    pub log: String,
+    pub telegram: TelegramConfig,
     pub adopt_legacy_storage: bool,
-    pub telegram_backend: TelegramBackend,
-    pub telegram_api_url: String,
-    pub local_bot_api: bool,
-    pub local_bot_api_files_root: PathBuf,
-    pub chunk_size: usize,
     pub upload_concurrency: usize,
     pub download_concurrency: usize,
-    pub telegram_timeout_secs: u64,
     pub upload_idle_timeout_secs: u64,
-    pub grammers_api_id: Option<i32>,
-    pub grammers_api_hash: Option<String>,
-    pub grammers_session_path: PathBuf,
-    pub grammers_chat_username: Option<String>,
-    pub grammers_chat_access_hash: Option<i64>,
-    pub grammers_max_flood_wait_secs: u64,
-    pub access_key: Option<String>,
-    pub secret_key: Option<String>,
     pub allow_anonymous: bool,
-    pub region: String,
+    pub auth: crate::auth::SigV4,
     pub public_host: Option<String>,
-    pub init_buckets: Vec<String>,
+    pub buckets: BTreeMap<String, BucketConfig>,
     pub cors: CorsConfiguration,
     pub gc_interval: u64,
     pub gc_limit: usize,
@@ -198,34 +69,48 @@ pub struct Config {
     pub download_rate_bps: u64,
 }
 
-impl ConfigArgs {
-    pub fn into_config(self, require_telegram: bool, require_auth: bool) -> Result<Config> {
-        let telegram_backend = self
-            .telegram_backend
-            .parse::<TelegramBackend>()
-            .map_err(|error| anyhow::anyhow!("TG2S3_TELEGRAM_BACKEND: {error}"))?;
-        let chunk_size = self.chunk_size.unwrap_or(match telegram_backend {
-            TelegramBackend::BotApi => DEFAULT_BOT_API_CHUNK_SIZE,
-            TelegramBackend::Grammers => DEFAULT_GRAMMERS_CHUNK_SIZE,
-        });
-        let db_path = self
-            .db_path
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("tg2s3.sqlite3"));
-        if chunk_size == 0 {
-            bail!("TG2S3_CHUNK_SIZE must be greater than zero");
+impl Config {
+    pub(crate) fn storages(&self) -> impl Iterator<Item = (&str, &TelegramConfig)> {
+        let global = (self.buckets.is_empty()
+            || self.buckets.values().any(|b| b.telegram.is_none())
+            || self.telegram.chat_id != 0 && !self.telegram.bot_token.is_empty())
+        .then_some(("", &self.telegram));
+        global
+            .into_iter()
+            .chain(self.buckets.iter().filter_map(|(name, bucket)| {
+                bucket
+                    .telegram
+                    .as_ref()
+                    .map(|storage| (name.as_str(), storage))
+            }))
+    }
+
+    pub fn require_telegram(&self) -> Result<()> {
+        for (name, storage) in self.storages() {
+            storage
+                .require_telegram()
+                .with_context(|| format!("Telegram storage {name:?}"))?;
         }
-        let region = self.region.trim().to_string();
-        if region.is_empty() {
-            bail!("TG2S3_REGION must not be empty");
+        Ok(())
+    }
+
+    fn has_public_reads(&self) -> bool {
+        self.buckets
+            .values()
+            .any(|b| b.public_read || !b.public_prefixes.is_empty())
+    }
+
+    pub fn require_access(&self) -> Result<()> {
+        if !self.auth.has_keys() && !self.allow_anonymous && !self.has_public_reads() {
+            bail!("configure S3 credentials or an explicit anonymous access policy");
         }
-        if telegram_backend == TelegramBackend::BotApi
-            && !self.local_bot_api
-            && chunk_size > 20 * 1024 * 1024
-        {
-            bail!(
-                "public Bot API mode requires chunk size <= 20 MiB; enable TG2S3_LOCAL_BOT_API for larger chunks"
-            );
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.telegram.validate()?;
+        if self.auth.region.is_empty() {
+            bail!("s3.region must not be empty");
         }
         if self.upload_concurrency == 0
             || self.download_concurrency == 0
@@ -236,14 +121,8 @@ impl ConfigArgs {
                 "upload and download concurrency must be between 1 and {MAX_TELEGRAM_CONCURRENCY}"
             );
         }
-        if !(1..=MAX_TIMEOUT_SECS).contains(&self.telegram_timeout_secs) {
-            bail!("TG2S3_TELEGRAM_TIMEOUT_SECS must be between 1 and {MAX_TIMEOUT_SECS}");
-        }
         if !(1..=MAX_TIMEOUT_SECS).contains(&self.upload_idle_timeout_secs) {
-            bail!("TG2S3_UPLOAD_IDLE_TIMEOUT_SECS must be between 1 and {MAX_TIMEOUT_SECS}");
-        }
-        if self.grammers_max_flood_wait_secs > MAX_TIMEOUT_SECS {
-            bail!("TG2S3_GRAMMERS_MAX_FLOOD_WAIT_SECS is too large");
+            bail!("limits.upload_idle_timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}");
         }
         if self.gc_interval == 0
             || self.gc_interval > MAX_GC_INTERVAL_SECS
@@ -254,131 +133,48 @@ impl ConfigArgs {
                 "GC interval must be between 1 and {MAX_GC_INTERVAL_SECS} seconds and GC limit between 1 and {MAX_GC_LIMIT}"
             );
         }
-        let bot_token = self
-            .bot_token
-            .map(|value| value.trim().to_string())
-            .unwrap_or_default();
-        let chat_id = self.chat_id.unwrap_or_default();
-        if require_telegram && bot_token.is_empty() {
-            bail!("TG2S3_BOT_TOKEN is required for this command");
-        }
-        if require_telegram && chat_id == 0 {
-            bail!("TG2S3_CHAT_ID is required for this command");
-        }
-        let grammers_api_hash = self
-            .grammers_api_hash
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let grammers_chat_username = self
-            .grammers_chat_username
-            .map(|value| value.trim().trim_start_matches('@').to_string())
-            .filter(|value| !value.is_empty());
-        if require_telegram && telegram_backend == TelegramBackend::Grammers {
-            if self.grammers_api_id.is_none_or(|value| value <= 0) {
-                bail!("TG2S3_TELEGRAM_API_ID is required and must be positive for grammers");
-            }
-            if grammers_api_hash.is_none() {
-                bail!("TG2S3_TELEGRAM_API_HASH is required for grammers");
-            }
-            if grammers_chat_username.is_some() == self.grammers_chat_access_hash.is_some() {
-                bail!(
-                    "configure exactly one of TG2S3_GRAMMERS_CHAT_USERNAME and TG2S3_GRAMMERS_CHAT_ACCESS_HASH"
-                );
-            }
-        }
-        if self.max_object_size == 0 || self.max_object_size > MAX_OBJECT_SIZE {
-            bail!("TG2S3_MAX_OBJECT_SIZE must be between 1 and {MAX_OBJECT_SIZE} bytes");
+        if !(1..=MAX_OBJECT_SIZE as i64).contains(&self.max_object_size) {
+            bail!("limits.max_object_size must be between 1 and {MAX_OBJECT_SIZE} bytes");
         }
         if self.max_spool_bytes > MAX_OBJECT_SIZE {
-            bail!("TG2S3_MAX_SPOOL_BYTES exceeds {MAX_OBJECT_SIZE}");
+            bail!("limits.max_spool_bytes exceeds {MAX_OBJECT_SIZE}");
         }
         if self.max_active_transfers == 0 || self.max_active_transfers > MAX_ACTIVE_TRANSFERS {
-            bail!("TG2S3_MAX_ACTIVE_TRANSFERS must be between 1 and {MAX_ACTIVE_TRANSFERS}");
+            bail!("limits.max_active_transfers must be between 1 and {MAX_ACTIVE_TRANSFERS}");
         }
         if self.limit_wait_secs > MAX_LIMIT_WAIT_SECS {
-            bail!("TG2S3_LIMIT_WAIT_SECS must be at most {MAX_LIMIT_WAIT_SECS}");
+            bail!("limits.limit_wait_secs must be at most {MAX_LIMIT_WAIT_SECS}");
         }
         for (name, value) in [
-            ("TG2S3_UPLOAD_RATE_BPS", self.upload_rate_bps),
-            ("TG2S3_DOWNLOAD_RATE_BPS", self.download_rate_bps),
+            ("limits.upload_rate_bps", self.upload_rate_bps),
+            ("limits.download_rate_bps", self.download_rate_bps),
         ] {
             if value > MAX_RATE_BPS {
                 bail!("{name} must be at most {MAX_RATE_BPS} bytes per second");
             }
         }
-        match (&self.access_key, &self.secret_key) {
-            (Some(access_key), Some(secret_key))
-                if !access_key.is_empty() && !secret_key.is_empty() => {}
-            (None, None) => {}
-            _ => bail!("TG2S3_ACCESS_KEY and TG2S3_SECRET_KEY must be configured together"),
+        for (name, bucket) in &self.buckets {
+            if bucket.public_prefixes.iter().any(|p| p.is_empty()) {
+                bail!("empty public prefix for {name}, use public_read = true for a whole bucket");
+            }
+            if let Some(telegram) = &bucket.telegram {
+                telegram
+                    .validate()
+                    .with_context(|| format!("bucket {name}"))?;
+            }
         }
-        if require_auth
-            && !self.allow_anonymous
-            && (self.access_key.is_none() || self.secret_key.is_none())
-        {
-            bail!("configure SigV4 credentials or explicitly set TG2S3_ALLOW_ANONYMOUS=true");
+        let mut sessions = HashSet::new();
+        for (_, storage) in self.storages() {
+            if !sessions.insert(&storage.grammers_session_path) {
+                bail!("independent Telegram storages need distinct grammers session paths");
+            }
         }
-        let init_buckets = split_list(&self.init_buckets);
-        for bucket in &init_buckets {
-            validate_bucket_name(bucket)?;
+        if self.allow_anonymous && (self.auth.has_keys() || self.has_public_reads()) {
+            bail!(
+                "s3.allow_anonymous grants full access and cannot be combined with credentials or scoped public reads"
+            );
         }
-        let rule = CorsRule {
-            id: None,
-            allowed_origins: split_list(&self.cors_allowed_origins),
-            allowed_methods: split_list(&self.cors_allowed_methods)
-                .into_iter()
-                .map(|value| value.to_ascii_uppercase())
-                .collect(),
-            allowed_headers: split_list(&self.cors_allowed_headers),
-            expose_headers: split_list(&self.cors_expose_headers),
-            max_age_seconds: Some(self.cors_max_age),
-        };
-        validate_cors(&rule)?;
-        let cors = CorsConfiguration { rules: vec![rule] };
-        let telegram_api_url = normalize_telegram_api_url(&self.telegram_api_url)?;
-        let public_host = normalize_public_host(self.public_host)?;
-        let grammers_session_path = self
-            .grammers_session_path
-            .unwrap_or_else(|| self.data_dir.join("grammers.session.sqlite3"));
-        Ok(Config {
-            data_dir: self.data_dir,
-            db_path,
-            listen: self.listen,
-            bot_token,
-            chat_id,
-            adopt_legacy_storage: self.adopt_legacy_storage,
-            telegram_backend,
-            telegram_api_url,
-            local_bot_api: self.local_bot_api,
-            local_bot_api_files_root: self.local_bot_api_files_root,
-            chunk_size,
-            upload_concurrency: self.upload_concurrency,
-            download_concurrency: self.download_concurrency,
-            telegram_timeout_secs: self.telegram_timeout_secs,
-            upload_idle_timeout_secs: self.upload_idle_timeout_secs,
-            grammers_api_id: self.grammers_api_id,
-            grammers_api_hash,
-            grammers_session_path,
-            grammers_chat_username,
-            grammers_chat_access_hash: self.grammers_chat_access_hash,
-            grammers_max_flood_wait_secs: self.grammers_max_flood_wait_secs,
-            access_key: self.access_key,
-            secret_key: self.secret_key,
-            allow_anonymous: self.allow_anonymous,
-            region,
-            public_host,
-            init_buckets,
-            cors,
-            gc_interval: self.gc_interval,
-            gc_limit: self.gc_limit,
-            max_object_size: i64::try_from(self.max_object_size)
-                .context("TG2S3_MAX_OBJECT_SIZE does not fit SQLite integer range")?,
-            max_spool_bytes: self.max_spool_bytes,
-            max_active_transfers: self.max_active_transfers,
-            limit_wait_secs: self.limit_wait_secs,
-            upload_rate_bps: self.upload_rate_bps,
-            download_rate_bps: self.download_rate_bps,
-        })
+        validate_cors(&self.cors.rules[0])
     }
 }
 
@@ -392,13 +188,13 @@ fn normalize_public_host(value: Option<String>) -> Result<Option<String>> {
     } else {
         format!("http://{trimmed}")
     };
-    let url = Url::parse(&url_value).context("parse TG2S3_PUBLIC_HOST")?;
+    let url = Url::parse(&url_value).context("parse s3.public_host")?;
     if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-        bail!("TG2S3_PUBLIC_HOST must be a host or URL without a path");
+        bail!("s3.public_host must be a host or URL without a path");
     }
     let host = url
         .host_str()
-        .ok_or_else(|| anyhow::anyhow!("TG2S3_PUBLIC_HOST has no host"))?;
+        .ok_or_else(|| anyhow::anyhow!("s3.public_host has no host"))?;
     Ok(Some(match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -407,24 +203,15 @@ fn normalize_public_host(value: Option<String>) -> Result<Option<String>> {
 
 fn normalize_telegram_api_url(value: &str) -> Result<String> {
     let trimmed = value.trim().trim_end_matches('/');
-    let url = Url::parse(trimmed).context("parse TG2S3_TELEGRAM_API_URL")?;
+    let url = Url::parse(trimmed).context("parse telegram.api_url")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("TG2S3_TELEGRAM_API_URL must be an HTTP(S) URL without a query or fragment");
+        bail!("telegram.api_url must be an HTTP(S) URL without a query or fragment");
     }
     Ok(trimmed.to_string())
-}
-
-pub fn split_list(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
 }
 
 pub fn validate_bucket_name(bucket: &str) -> Result<()> {
@@ -463,72 +250,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_init_buckets_and_open_cors() -> Result<()> {
-        let args = ConfigArgs {
-            data_dir: PathBuf::from("./data"),
-            db_path: None,
-            listen: "127.0.0.1:9000".parse().unwrap(),
-            bot_token: None,
-            chat_id: None,
-            adopt_legacy_storage: false,
-            telegram_backend: "bot_api".to_string(),
-            telegram_api_url: "https://api.telegram.org".to_string(),
-            local_bot_api: false,
-            local_bot_api_files_root: PathBuf::from("/var/lib/telegram-bot-api"),
-            chunk_size: Some(16 * 1024 * 1024),
-            upload_concurrency: 1,
-            download_concurrency: 1,
-            telegram_timeout_secs: 300,
-            upload_idle_timeout_secs: 300,
-            grammers_api_id: None,
-            grammers_api_hash: None,
-            grammers_session_path: None,
-            grammers_chat_username: None,
-            grammers_chat_access_hash: None,
-            grammers_max_flood_wait_secs: 30,
-            access_key: None,
-            secret_key: None,
-            allow_anonymous: true,
-            region: " us-east-1 ".to_string(),
-            public_host: None,
-            init_buckets: "A, cloudreve".to_string(),
-            cors_allowed_origins: "*".to_string(),
-            cors_allowed_methods: "GET,PUT".to_string(),
-            cors_allowed_headers: "*".to_string(),
-            cors_expose_headers: "ETag".to_string(),
-            cors_max_age: 3600,
-            gc_interval: 300,
-            gc_limit: 100,
-            max_object_size: DEFAULT_MAX_OBJECT_SIZE as u64,
-            max_spool_bytes: DEFAULT_MAX_SPOOL_BYTES,
-            max_active_transfers: 16,
-            limit_wait_secs: 5,
-            upload_rate_bps: 0,
-            download_rate_bps: 0,
-        };
-        let config = args.clone().into_config(false, false)?;
-        assert_eq!(config.init_buckets, ["A", "cloudreve"]);
-        assert_eq!(config.cors.rules[0].allowed_origins, ["*"]);
-        assert_eq!(config.region, "us-east-1");
-        let mut grammers = args.clone();
-        grammers.telegram_backend = "grammers".to_string();
-        grammers.chunk_size = None;
-        let grammers_config = grammers.into_config(false, false)?;
-        assert_eq!(grammers_config.chunk_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
-        let mut large = args.clone();
-        large.chunk_size = Some(3 * 1024 * 1024 * 1024);
-        assert!(large.clone().into_config(false, false).is_err());
-        large.telegram_backend = "grammers".into();
+    fn resolves_paths_and_scoped_public_access() -> Result<()> {
+        let config = Config::parse(
+            r#"
+            data_dir = "storage"
+            [telegram]
+            bot_token = "test"
+            chat_id = -100
+            [buckets.A]
+            public_read = true
+            [buckets.cloudreve]
+            public_prefixes = ["share/"]
+            telegram.chat_id = -200
+            [cors]
+            allowed_methods = ["get", "head"]
+        "#,
+            Path::new("/srv"),
+        )?;
+        assert_eq!(config.db_path, Path::new("/srv/storage/tg2s3.sqlite3"));
+        let chat = config.buckets["cloudreve"].telegram.as_ref().unwrap();
         assert_eq!(
-            large.into_config(false, false)?.chunk_size,
+            (&chat.bot_token, chat.chat_id),
+            (&config.telegram.bot_token, -200)
+        );
+        assert!(config.buckets["A"].telegram.is_none());
+        assert_eq!(config.cors.rules[0].allowed_methods, ["GET", "HEAD"]);
+        assert_eq!(config.cors.rules[0].allowed_origins, ["*"]);
+        config.require_access()?;
+        assert!(config.buckets["A"].allows_public_read("any"));
+        assert!(config.buckets["cloudreve"].allows_public_read("share/a"));
+        assert!(!config.buckets["cloudreve"].allows_public_read("share-private/a"));
+        config.require_telegram()?;
+        Ok(())
+    }
+
+    #[test]
+    fn validates_file_settings_and_backend_defaults() -> Result<()> {
+        let parse = |s: &str| Config::parse(s, Path::new("."));
+        let grammers = parse("telegram.backend = 'grammers'")?;
+        assert_eq!(grammers.telegram.chunk_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
+        let large = "telegram.chunk_size = 3221225472";
+        assert_eq!(
+            parse(&format!("{large}\ntelegram.backend = 'grammers'"))?
+                .telegram
+                .chunk_size,
             3 * 1024 * 1024 * 1024
         );
-        let mut invalid_region = args.clone();
-        invalid_region.region = " ".to_string();
-        assert!(invalid_region.into_config(false, false).is_err());
-        let mut invalid = args;
-        invalid.telegram_timeout_secs = 0;
-        assert!(invalid.into_config(false, false).is_err());
+        for invalid in [
+            large,
+            "telegram.timeout_secs = 0",
+            "s3.region = ' '",
+            "s3.public_reed = []",
+            "buckets.A.public_prefixes = ['']",
+            "s3.allow_anonymous = true\nbuckets.A.public_read = true",
+            "s3.access_key = 'missing-secret'",
+            "s3.access_key = 'x'\ns3.secret_key = 'y'\n[buckets.A]\naccess_key = 'x'\nsecret_key = 'z'",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 

@@ -1,9 +1,7 @@
 use super::object::validate_object_layout;
 use super::*;
 use crate::config::Config;
-use crate::db::Db;
 use crate::model::{BlockRef, ObjectCondition, ObjectMetadata, ObjectRecord, TelegramBackend};
-use crate::telegram::TelegramClient;
 use anyhow::{Context, Result, anyhow};
 use axum::body::Body;
 use axum::extract::State;
@@ -34,9 +32,13 @@ async fn mock_telegram(State(state): State<MockState>, request: Request<Body>) -
         return json_response(r#"{"ok":true,"result":{"id":1}}"#);
     }
     if path.ends_with("/getChat") {
-        return json_response(
-            r#"{"ok":true,"result":{"id":-100,"type":"supergroup","title":"test","message_auto_delete_time":0}}"#,
-        );
+        let chat = url::form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
+            .find(|(key, _)| key == "chat_id")
+            .unwrap()
+            .1;
+        return json_response(&format!(
+            r#"{{"ok":true,"result":{{"id":{chat},"type":"supergroup","title":"test"}}}}"#
+        ));
     }
     if path.ends_with("/getChatMember") {
         return json_response(
@@ -216,6 +218,7 @@ fn validates_object_block_layout() {
             size: 3,
             document_size: 3,
             document_offset: 0,
+            storage_id: 0,
             chat_id: -100,
             message_id: 1,
             backend: TelegramBackend::BotApi,
@@ -241,8 +244,7 @@ fn validates_object_block_layout() {
     assert!(validate_object_layout(&invalid).is_err());
 }
 
-#[tokio::test]
-async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
+async fn mock_server() -> Result<(SocketAddr, MockState)> {
     let state = MockState {
         files: Arc::new(Mutex::new(HashMap::new())),
         next_id: Arc::new(std::sync::atomic::AtomicI64::new(1)),
@@ -250,12 +252,9 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         upload_started: Arc::new(Notify::new()),
         wrong_range: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
-    let wrong_range = state.wrong_range.clone();
-    let delete_count = state.delete_count.clone();
-    let upload_started = state.upload_started.clone();
     let app = axum::Router::new()
         .fallback(mock_telegram)
-        .with_state(state);
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind Telegram mock listener")?;
@@ -265,49 +264,104 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
+    Ok((address, state))
+}
+
+#[tokio::test]
+async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<()> {
+    let (source, _) = mock_server().await?;
+    let (target, remote) = mock_server().await?;
+    let dir = tempdir()?;
+    let config = Config::parse(
+        &format!(
+            r#"
+        limits.max_active_transfers = 1
+        limits.limit_wait_secs = 0
+        [telegram]
+        bot_token = "test"
+        chat_id = -100
+        api_url = "http://{source}"
+        [buckets.source]
+        [buckets.images.telegram]
+        chat_id = -200
+        api_url = "http://{target}"
+        chunk_size = 3
+    "#
+        ),
+        dir.path(),
+    )?;
+    let engine = crate::bootstrap::prepare(config).await?;
+    let scoped = engine.list_buckets(Some("images")).await?;
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].name, "images");
+    let bytes = Bytes::from_static(b"photo");
+    let body = UploadInput::new(write_bytes(bytes.clone()), Some(5));
+    engine
+        .put_object(
+            "source",
+            "img",
+            body,
+            Default::default(),
+            Default::default(),
+        )
+        .await?;
+    let original = engine.head_object("source", "img", None).await?;
+    engine
+        .copy_object(
+            ("source", "img", &original),
+            "images",
+            "copy",
+            Default::default(),
+            &Default::default(),
+        )
+        .await?;
+    let copy = engine.get_object("images", "copy").await?;
+    assert_eq!(remote.files.lock().unwrap().len(), 2);
+    assert!(
+        copy.blocks
+            .iter()
+            .all(|b| b.chat_id == -200 && b.storage_id != 0)
+    );
+    engine
+        .delete_object("source", "img", &Default::default())
+        .await?;
+    engine.run_gc(10).await?;
+    let read = engine
+        .open_read("images", "copy", None, |head| Ok(0..head.size))
+        .await?;
+    let chunks: Vec<_> = engine.range_stream(read).try_collect().await?;
+    assert_eq!(chunks.concat(), bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
+    let (address, state) = mock_server().await?;
+    let wrong_range = state.wrong_range.clone();
+    let delete_count = state.delete_count.clone();
+    let upload_started = state.upload_started.clone();
     let directory = tempdir()?;
-    let config = Config {
-        data_dir: directory.path().to_path_buf(),
-        db_path: directory.path().join("db.sqlite3"),
-        listen: "127.0.0.1:0".parse().unwrap(),
-        bot_token: "token".to_string(),
-        chat_id: -100,
-        adopt_legacy_storage: false,
-        telegram_backend: TelegramBackend::BotApi,
-        telegram_api_url: format!("http://{address}"),
-        local_bot_api: false,
-        local_bot_api_files_root: directory.path().join("bot-api"),
-        chunk_size: 8,
-        upload_concurrency: 2,
-        download_concurrency: 2,
-        telegram_timeout_secs: 300,
-        upload_idle_timeout_secs: 300,
-        grammers_api_id: None,
-        grammers_api_hash: None,
-        grammers_session_path: directory.path().join("grammers.session.sqlite3"),
-        grammers_chat_username: None,
-        grammers_chat_access_hash: None,
-        grammers_max_flood_wait_secs: 30,
-        access_key: None,
-        secret_key: None,
-        allow_anonymous: true,
-        region: "us-east-1".to_string(),
-        public_host: None,
-        init_buckets: Vec::new(),
-        cors: crate::model::CorsConfiguration::default(),
-        gc_interval: 300,
-        gc_limit: 100,
-        max_object_size: crate::config::DEFAULT_MAX_OBJECT_SIZE,
-        max_spool_bytes: 64,
-        max_active_transfers: 16,
-        limit_wait_secs: 5,
-        upload_rate_bps: 0,
-        download_rate_bps: 0,
-    };
-    let db = Db::open(&config.db_path).await?;
-    db.create_bucket("bucket").await?;
-    let telegram = TelegramClient::new(&config)?;
-    let engine = Engine::new(config, db, Arc::new(telegram), 0);
+    let config = Config::parse(
+        &format!(
+            r#"
+        data_dir = "."
+        [buckets.bucket]
+        [s3]
+        allow_anonymous = true
+        [telegram]
+        bot_token = "token"
+        chat_id = -100
+        api_url = "http://{address}"
+        chunk_size = 8
+        [limits]
+        upload_concurrency = 2
+        download_concurrency = 2
+        max_spool_bytes = 64
+    "#
+        ),
+        directory.path(),
+    )?;
+    let engine = crate::bootstrap::prepare(config).await?;
     let gc = tokio::spawn(engine.clone().run_background_gc());
 
     let source_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -397,17 +451,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     }
     assert_eq!(result, b"telegram");
 
-    let s3_app = crate::s3::router(crate::s3::AppState {
-        engine: engine.clone(),
-        auth: crate::auth::SigV4 {
-            access_key: None,
-            secret_key: None,
-            region: "us-east-1".to_string(),
-            allow_anonymous: true,
-        },
-        public_host: None,
-        cors: crate::model::CorsConfiguration::default(),
-    });
+    let s3_app = crate::s3::router(engine.clone());
     let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind S3 test listener")?;
@@ -418,6 +462,13 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         axum::serve(s3_listener, s3_app).await.unwrap();
     });
     let client = reqwest::Client::new();
+    let buckets = client
+        .get(format!("http://{s3_address}/"))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(buckets.contains("<Buckets><Bucket><Name>bucket</Name>"));
     let excessive = format!("http://{s3_address}/bucket/spool-too-large");
     let chunked = || {
         reqwest::Body::wrap_stream(stream::iter([Ok::<_, std::io::Error>(Bytes::from(
@@ -500,8 +551,33 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .get(format!("{endpoint}?response-content-type=text%2Fplain"))
         .send()
         .await?;
-    assert_eq!(kept.headers()["content-type"], "text/plain");
-    assert_eq!(kept.bytes().await?, "abcdef");
+    assert_eq!(kept.status(), StatusCode::FORBIDDEN);
+    let current = client
+        .get(format!("{endpoint}?v=2"))
+        .header("range", "bytes=9-")
+        .header("if-range", "\"old\"")
+        .send()
+        .await?;
+    assert_eq!(current.status(), StatusCode::OK);
+    let tag = current.headers()["etag"].clone();
+    assert_eq!(current.bytes().await?, "abcdef");
+    let cached = client
+        .get(&endpoint)
+        .header("if-none-match", &tag)
+        .send()
+        .await?;
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(cached.headers()["etag"], tag);
+    assert_eq!(cached.headers()["vary"], "Origin");
+    assert!(cached.bytes().await?.is_empty());
+    let invalid = client
+        .get(&endpoint)
+        .header("range", "bytes=9-")
+        .header("if-range", tag)
+        .send()
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(invalid.headers()["content-range"], "bytes */6");
 
     // Signed chunks require an authenticated seed, even on an anonymous server.
     let streaming = client
@@ -1044,6 +1120,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         size: 1,
         document_size: 1,
         document_offset: 0,
+        storage_id: 0,
         chat_id: -200,
         message_id: 1,
         backend: TelegramBackend::BotApi,
@@ -1056,7 +1133,8 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert_eq!(engine.db.queue_stale_blocks(now() + 1, 1).await?, 1);
     assert!(
         engine
-            .telegram
+            .stores
+            .client(foreign.storage_id)?
             .download_stream(&foreign, 0, 0)
             .await
             .is_err()
@@ -1136,6 +1214,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let older = engine
         .db
         .add_staged_block(&BlockRef {
+            storage_id: 0,
             chat_id: -100,
             message_id: 901,
             ..foreign.clone()
@@ -1144,6 +1223,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let newer = engine
         .db
         .add_staged_block(&BlockRef {
+            storage_id: 0,
             chat_id: -100,
             message_id: 902,
             ..foreign

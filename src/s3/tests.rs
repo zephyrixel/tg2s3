@@ -1,6 +1,9 @@
+use super::read::{modified, parse_range};
 use super::target::Target;
 use super::xml::{BucketLocation, CompleteMultipartResult, InitiateMultipartUpload};
 use super::*;
+use crate::model::ObjectHead;
+use anyhow::anyhow;
 
 #[test]
 fn parses_full_suffix_and_open_ranges() -> Result<()> {
@@ -33,9 +36,14 @@ fn etag_conditions_take_precedence_over_date_conditions() -> Result<()> {
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(200),
         ))?,
     );
-    check_conditions(&object, &headers)?;
+    assert!(modified(&object, &headers)?);
+
+    headers.append(header::IF_NONE_MATCH, r#"W/"current""#.parse()?);
+    assert!(!modified(&object, &headers)?);
 
     let mut headers = HeaderMap::new();
+    headers.insert(header::IF_MATCH, r#"W/"current""#.parse()?);
+    assert!(modified(&object, &headers).is_err());
     headers.insert(header::IF_MATCH, HeaderValue::from_static("\"current\""));
     headers.insert(
         header::IF_UNMODIFIED_SINCE,
@@ -43,7 +51,7 @@ fn etag_conditions_take_precedence_over_date_conditions() -> Result<()> {
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(50),
         ))?,
     );
-    check_conditions(&object, &headers)?;
+    assert!(modified(&object, &headers)?);
     Ok(())
 }
 
@@ -135,22 +143,6 @@ fn maps_typed_s3_errors_without_exposing_untrusted_diagnostics() {
 }
 
 #[tokio::test]
-async fn not_modified_responses_have_no_body() -> Result<()> {
-    let uri: Uri = "/bucket/key".parse()?;
-    let response = error_response(
-        StatusCode::NOT_MODIFIED,
-        "NotModified".to_string(),
-        "not modified",
-        &uri,
-        "request-1",
-    );
-    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
-    let body = to_bytes(response.into_body(), 1024).await?;
-    assert!(body.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
 async fn verifies_fragmented_aws_chunks_through_the_end_of_the_trailer() -> Result<()> {
     use futures_util::{TryStreamExt, stream};
     let mut headers = HeaderMap::new();
@@ -223,5 +215,50 @@ fn rejects_invalid_utf8_paths_as_client_errors() -> Result<()> {
         .err()
         .ok_or_else(|| anyhow!("expected invalid copy source error"))?;
     assert_eq!(status_for(&error), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_revalidation_respects_prefixes_and_never_retries_bad_signatures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = crate::config::Config::parse(
+        "buckets.photos.public_prefixes = ['img/']\nbuckets.photos.public_max_age = 60",
+        dir.path(),
+    )?;
+    let db = crate::db::Db::open(&config.db_path).await?;
+    db.create_bucket("photos").await?;
+    db.create_upload(&crate::model::UploadRecord {
+        upload_id: "seed".into(),
+        bucket: "photos".into(),
+        key: "img/a".into(),
+        kind: "put".into(),
+        metadata: Default::default(),
+        created_at: 1,
+    })
+    .await?;
+    db.commit_upload("seed", 0, "tag", vec![], &Default::default())
+        .await?;
+    let engine = Arc::new(Engine::new(config, db, Default::default(), 0));
+    let send = |request: http::request::Builder| {
+        handle(State(engine.clone()), request.body(Body::empty()).unwrap())
+    };
+    let response =
+        send(Request::get("/photos/img/a?v=1").header(header::IF_NONE_MATCH, "\"tag\"")).await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "public, max-age=60"
+    );
+    assert_eq!(response.headers()[header::ETAG], "\"tag\"");
+    assert!(to_bytes(response.into_body(), 0).await?.is_empty());
+    for request in [
+        Request::get("/photos/"),
+        Request::head("/photos/img-old/a"),
+        Request::put("/photos/img/a"),
+        Request::get("/photos/img/a?X-Amz-Signature=invalid"),
+        Request::get("/photos/img/a").header(header::AUTHORIZATION, "invalid"),
+    ] {
+        assert_eq!(send(request).await.status(), StatusCode::FORBIDDEN);
+    }
     Ok(())
 }

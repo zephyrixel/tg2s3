@@ -54,7 +54,7 @@ impl Engine {
         body.checksums.prepare(algorithm)?;
         check_size(body.length, self.config.max_object_size)?;
         let _permit = self.limits.admission.acquire().await?;
-        self.store_part(upload_id, part_number, body).await
+        self.store_part(bucket, upload_id, part_number, body).await
     }
 
     pub(crate) async fn list_parts(

@@ -45,6 +45,18 @@ impl Engine {
             bail!(RequestError::PreconditionFailed);
         }
         let _permit = self.limits.admission.acquire().await?;
+        self.put_admitted(bucket, key, body, metadata, &condition)
+            .await
+    }
+
+    pub(super) async fn put_admitted(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: UploadInput,
+        metadata: ObjectMetadata,
+        condition: &ObjectCondition,
+    ) -> Result<ObjectRecord> {
         let upload_id = format!("put-{}", Uuid::new_v4());
         let mut pending = PendingPut {
             db: self.db.clone(),
@@ -61,10 +73,10 @@ impl Engine {
             })
             .await?;
         let result = async {
-            let part = self.store_part(&upload_id, 0, body).await?;
+            let part = self.store_part(bucket, &upload_id, 0, body).await?;
             let etag = part.etag.clone();
             self.db
-                .commit_upload(&upload_id, part.size, &etag, vec![part], &condition)
+                .commit_upload(&upload_id, part.size, &etag, vec![part], condition)
                 .await?
                 .ok_or_else(|| anyhow!("upload disappeared"))
         }

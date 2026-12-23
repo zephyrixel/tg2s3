@@ -115,6 +115,18 @@ impl Db {
         Ok(Some(released))
     }
 
+    pub(crate) async fn has_foreign_blocks(&self, object_id: i64, storage_id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM object_blocks ob
+             JOIN telegram_blocks b ON b.id = ob.block_id
+             WHERE ob.object_id = ?1 AND b.storage_id <> ?2)",
+        )
+        .bind(object_id)
+        .bind(storage_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub(crate) async fn copy_object(
         &self,
         source: &ObjectHead,

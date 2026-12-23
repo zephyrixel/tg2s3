@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
 pub enum TelegramBackend {
     #[default]
     BotApi,
@@ -24,6 +25,14 @@ impl TelegramBackend {
 impl fmt::Display for TelegramBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl TryFrom<String> for TelegramBackend {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
@@ -48,12 +57,12 @@ pub struct ObjectCondition {
 impl ObjectCondition {
     pub fn allows(&self, etag: Option<&str>) -> bool {
         if let Some(value) = &self.if_match
-            && !etag_matches(value, etag)
+            && !etag_matches(value, etag, false)
         {
             return false;
         }
         if let Some(value) = &self.if_none_match
-            && etag_matches(value, etag)
+            && etag_matches(value, etag, true)
         {
             return false;
         }
@@ -85,14 +94,19 @@ pub fn key_successor(value: &str) -> Option<String> {
     None
 }
 
-fn etag_matches(value: &str, etag: Option<&str>) -> bool {
+pub(crate) fn etag_matches(value: &str, etag: Option<&str>, weak: bool) -> bool {
     let Some(etag) = etag else {
         return false;
     };
-    value == "*"
-        || value
-            .split(',')
-            .any(|candidate| normalize_etag(candidate) == etag)
+    value.trim() == "*"
+        || value.split(',').map(str::trim).any(|candidate| {
+            let tag = if weak {
+                candidate.strip_prefix("W/").unwrap_or(candidate)
+            } else {
+                candidate
+            };
+            tag == etag || tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) == Some(etag)
+        })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -152,7 +166,15 @@ impl Default for CorsConfiguration {
                     .map(str::to_owned)
                     .collect(),
                 allowed_headers: vec!["*".to_string()],
-                expose_headers: vec!["ETag".to_string()],
+                expose_headers: [
+                    "ETag",
+                    "Content-Disposition",
+                    "Content-Range",
+                    "Accept-Ranges",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
                 max_age_seconds: Some(3600),
             }],
         }
@@ -187,6 +209,7 @@ pub struct BlockRef {
     pub ordinal: i64,
     pub offset: i64,
     pub size: i64,
+    pub storage_id: i64,
     pub chat_id: i64,
     pub message_id: i64,
     pub backend: TelegramBackend,
@@ -347,7 +370,7 @@ pub(crate) fn common_prefix(key: &str, prefix: &str, delimiter: &str) -> Option<
         .map(|index| format!("{}{}", prefix, &tail[..index + delimiter.len()]))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct BucketRecord {
     pub name: String,
     pub created_at: i64,
@@ -407,6 +430,7 @@ mod tests {
 #[derive(Clone, Debug)]
 pub struct GarbageRecord {
     pub block_id: i64,
+    pub storage_id: i64,
     pub chat_id: i64,
     pub message_id: i64,
     pub backend: TelegramBackend,
@@ -428,6 +452,7 @@ impl GarbageRecord {
             ordinal: 0,
             offset: 0,
             size: 0,
+            storage_id: self.storage_id,
             chat_id: self.chat_id,
             message_id: self.message_id,
             backend: self.backend,

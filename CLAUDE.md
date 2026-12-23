@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-tg2s3 is a single-process, S3-compatible object storage service that stores object bytes as Telegram documents. SQLite (under `TG2S3_DATA_DIR`, default `./data`) holds all metadata: buckets, objects, block→Telegram message references, multipart state, CORS overrides, and GC state. Rust edition 2024, minimum Rust 1.89.
+tg2s3 is a single-process, S3-compatible object storage service that stores object bytes as Telegram documents. SQLite (under `data_dir`, default `./data`) holds all metadata: buckets, objects, block→Telegram message references, multipart state, CORS overrides, and GC state. Rust edition 2024, minimum Rust 1.89.
 
 ## Commands
 
@@ -16,16 +16,16 @@ cargo test test_name              # one test by name substring
 cargo fmt
 cargo clippy
 
-# Local run (config comes from TG2S3_* env vars):
-set -a; . ./.env; set +a
-cargo run -- serve                # also: init, check (alias of doctor), inspect, gc [--limit N]
+# Local run with config.toml
+cargo run -- serve
+cargo run -- -c /etc/tg2s3/config.toml doctor
 
 # Docker:
 docker compose up -d --build
 docker compose -f compose.yaml -f compose.local-bot-api.yaml up -d --build   # with local Bot API server
 ```
 
-`inspect` is the only subcommand that skips Telegram connection/verification; `serve` additionally requires S3 credentials. All configuration is env-driven via clap's `env` feature in `src/config.rs` (see `.env.example` for the full list).
+`inspect` skips Telegram verification. `serve` requires credentials or an explicit access policy. `src/config/file.rs` resolves TOML and per-bucket inheritance. See `config.example.toml` for the full list. Relative paths resolve from the file's directory.
 
 ## Architecture
 
@@ -35,18 +35,18 @@ Layering (each layer only calls downward):
 main.rs (CLI) → bootstrap::prepare() → s3/ (HTTP) → engine/ → { db/, telegram/, transfer/, limits }
 ```
 
-- **`src/s3.rs` + `src/s3/`** — axum HTTP layer. `target.rs` parses the key and subresource. `route.rs` dispatches each supported method and resource pair. SigV4 verification lives in `src/auth.rs`, CORS in `s3/cors.rs` and XML in `s3/xml.rs`.
+- **`src/s3.rs` + `src/s3/`** — axum HTTP layer. `target.rs` parses the key and subresource. `route.rs` dispatches each supported method and resource pair. Access checks live in `s3/access.rs`, conditional reads in `s3/read.rs`. SigV4 verification lives in `src/auth.rs`, CORS in `s3/cors.rs` and XML in `s3/xml.rs`.
 - **`src/engine.rs` + `src/engine/`** — object operations and transfer admission. A plain PUT uses an internal upload with part number 0. The next catalog owner aborts incomplete plain PUTs and preserves resumable multipart uploads.
 - **`src/transfer/`** — bounded streaming. `upload/body.rs` validates, throttles and hashes request frames. Known-length uploads use 1 MiB pipes. Unknown-length uploads use anonymous, quota-reserved files per in-flight document. `db/read.rs` selects and pins only the required blocks. The S3 handler obtains the first nonempty chunk before emitting success headers.
-- **`src/telegram/`** — `TelegramClient` wraps two backends: `BotApiClient` (default, `bot_api.rs`) and grammers MTProto (`grammers.rs` + `session.rs`). The backend is recorded per stored block (`TelegramBackend` in `model.rs`), so switching backends must not break reads of existing blocks. `bootstrap` enables grammers when it is the configured backend *or* when the database already contains grammers blocks.
+- **`src/telegram/`** — `TelegramClient` wraps two backends: `BotApiClient` (default, `bot_api.rs`) and grammers MTProto (`grammers.rs` + `session.rs`). Storage IDs and backends are recorded per block (`TelegramBackend` in `model.rs`), so switching backends must not break reads of existing blocks. `bootstrap` enables grammers when it is the configured backend *or* when the database already contains grammers blocks.
 - **`src/db.rs` + `src/db/`** — sqlx/SQLite (WAL mode). Migrations live in `migrations/` and are embedded via `sqlx::migrate!`; they are forward-only, and the baseline migration must adopt databases from older versions without data loss.
-- **`src/limits.rs`** — global transfer admission (`TG2S3_MAX_ACTIVE_TRANSFERS` → `503 SlowDown` + `Retry-After`), max object size (`413 EntityTooLarge`), and global upload/download byte-rate throttling.
+- **`src/limits.rs`** — global transfer admission (`limits.max_active_transfers` → `503 SlowDown` + `Retry-After`), max object size (`413 EntityTooLarge`), and global upload/download byte-rate throttling.
 
 Use `RequestError` for S3 failures. The HTTP layer maps typed errors to status codes and XML.
 
 ### Cleanup / GC flow
 
-Catalog transactions decrement references and insert pending deletions into `gc_queue` atomically. A coalescing notification wakes one worker in `serve`. The worker skips live read leases, batches deletes per backend, retries failures and marks expired Bot API blocks as orphans. Periodic maintenance bounds cleanup by `TG2S3_GC_LIMIT`. A transfer retains its staged block guard until the catalog adopts the part. Unconfirmed sends remain in `telegram_upload_attempts`.
+Catalog transactions decrement references and insert pending deletions into `gc_queue` atomically. A coalescing notification wakes one worker in `serve`. The worker skips live read leases, batches deletes by storage ID and backend, retries failures and marks expired Bot API blocks as orphans. Periodic maintenance bounds cleanup by `gc.limit`. A transfer retains its staged block guard until the catalog adopts the part. Unconfirmed sends remain in `telegram_upload_attempts`.
 
 ## Tests
 

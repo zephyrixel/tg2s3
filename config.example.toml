@@ -1,0 +1,74 @@
+# Copy to config.toml. Relative paths start at the directory of this file.
+# For Docker, change listen to "0.0.0.0:9000".
+listen = "127.0.0.1:9000"
+log = "info"
+data_dir = "data"
+# db_path = "data/tg2s3.sqlite3"
+
+[telegram]
+bot_token = ""                     # BotFather
+chat_id = -1001234567890           # Private supergroup or channel
+backend = "bot_api"
+# api_url = "http://telegram-bot-api:8081"   # Local Bot API Compose overlay
+# local_bot_api = true
+# proxy_url = "http://127.0.0.1:8080"       # Optional HTTP proxy for the Bot API
+# local_files_root = "/var/lib/telegram-bot-api"
+# chunk_size = 16_777_216          # Defaults to 16 MiB for Bot API or 64 MiB for grammers
+timeout_secs = 300
+
+# With backend = "grammers", use one channel selector and credentials from my.telegram.org.
+# [telegram.grammers]
+# api_id = 123456
+# api_hash = ""
+# chat_username = "storage_channel"
+# chat_access_hash = 1234567890123456789
+# session_path = "data/grammers.session.sqlite3"
+# max_flood_wait_secs = 30
+
+[s3]
+# This key pair administers all buckets. Omit both for scoped credentials only.
+access_key = ""
+secret_key = ""
+region = "us-east-1"
+# public_host = "s3.example.com"  # For bucket.s3.example.com
+public_max_age = 300               # Seconds for public reads with no object cache metadata
+# allow_anonymous = true           # Unrestricted access, including deletes, for isolated testing only
+
+# Each table creates a bucket at startup. Empty tables inherit the shared storage.
+[buckets.A]
+
+# [buckets.photos]
+# access_key = "photos-client"      # Optional credential restricted to this bucket
+# secret_key = ""
+# public_read = true                # Only unsigned GET and HEAD of objects
+# public_max_age = 3600
+# telegram.chat_id = -1002222222222 # Inherit the global Bot
+
+# [buckets.cloudreve]
+# public_prefixes = ["images/", "public/"]
+# [buckets.cloudreve.telegram]
+# bot_token = ""
+# chat_id = -1003333333333
+
+[cors]
+allowed_origins = ["*"]
+allowed_methods = ["GET", "POST", "PUT", "DELETE", "HEAD"]
+allowed_headers = ["*"]
+expose_headers = ["ETag", "Content-Disposition", "Content-Range", "Accept-Ranges"]
+max_age_seconds = 3600
+
+[limits]
+# Shared by all buckets and clients. Sizes in bytes, rates in bytes per second.
+upload_concurrency = 4
+download_concurrency = 4
+max_object_size = 53_687_091_200
+max_spool_bytes = 8_589_934_592    # Zero disables spooling of unknown-length uploads
+max_active_transfers = 16
+limit_wait_secs = 5
+upload_idle_timeout_secs = 300
+upload_rate_bps = 0                # Zero disables the rate limit
+download_rate_bps = 0
+
+[gc]
+interval_secs = 300
+limit = 100

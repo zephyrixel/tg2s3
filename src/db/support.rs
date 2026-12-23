@@ -59,7 +59,7 @@ pub(super) async fn load_object_blocks_tx(
     let mut rows = sqlx::query(
         "SELECT b.id, ob.ordinal, ob.byte_offset, ob.size, b.chat_id, b.message_id,
                 b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
-                ob.document_offset, b.size AS document_size
+                ob.document_offset, b.size AS document_size, b.storage_id
          FROM object_blocks ob JOIN telegram_blocks b ON b.id = ob.block_id
          WHERE ob.object_id = ?1 ORDER BY ob.ordinal",
     )
@@ -79,6 +79,7 @@ pub(super) fn block_from_row(row: SqliteRow) -> Result<BlockRef> {
         ordinal: row.get(1),
         offset: row.get(2),
         size: row.get(3),
+        storage_id: row.get("storage_id"),
         chat_id: row.get(4),
         message_id: row.get(5),
         backend,

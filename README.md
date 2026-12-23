@@ -1,7 +1,7 @@
 # tg2s3
 
-S3-compatible object storage backed by a Telegram supergroup or channel.
-Object bytes are stored as Telegram documents; SQLite under `./data` stores
+S3-compatible object storage backed by Telegram supergroups or channels.
+Object bytes are stored as Telegram documents. SQLite under `./data` stores
 metadata, Telegram message references, multipart state, CORS overrides, and
 garbage-collection state.
 
@@ -13,12 +13,12 @@ remain readable when new objects use grammers.
 Uploads with a known `Content-Length` (or `x-amz-decoded-content-length` for
 `aws-chunked`) stream into Telegram through bounded 1 MiB pipes. Without a
 decoded length, tg2s3 buffers one document at a time in an
-anonymous file under `TG2S3_DATA_DIR/upload-spool` to determine its exact size.
-Up to `TG2S3_UPLOAD_CONCURRENCY` documents per request can be in flight. The
+anonymous file under `data_dir/upload-spool` to determine its exact size.
+Up to `limits.upload_concurrency` documents per request can be in flight. The
 file and its quota reservation are released when its reader closes, including
 on cancellation. Startup removes old `.part` files left by previous releases.
 
-`TG2S3_MAX_SPOOL_BYTES` limits **concurrent disk use** across uploads (8 GiB
+`limits.max_spool_bytes` limits **concurrent disk use** across uploads (8 GiB
 by default). A file may be much larger than this quota. Allow room for at
 least one chunk per concurrent upload. An exhausted quota returns
 `503 SlowDown` without publishing a partial object. Setting the quota to
@@ -38,25 +38,104 @@ database ownership lock (`<database>.tg2s3.lock`); stop the server before
 running a separate `inspect`, `doctor`, or `gc` command on the same volume.
 Do not move or replace the database or lock file while it is open. Do not
 share one data directory between instances using different catalog paths.
-Telegram is not a replicated object store: back up `./data` and preserve the same Bot identity. Objects are stored
-in plaintext in the configured Telegram chat.
+Back up your data directory and preserve each bot identity. Objects are stored
+in plaintext in the configured Telegram chats.
+
+## Configuration and startup
+
+Copy [config.example.toml](config.example.toml) to `config.toml`, then fill
+in the Telegram bot token, numeric chat ID and S3 credentials. Keep this file
+readable only by the operator and the service account.
+
+```sh
+cp -n config.example.toml config.toml
+# Edit config.toml before starting the service
+cargo run -- serve
+# Or select another file
+cargo run -- --config /etc/tg2s3/server.toml serve
+```
+
+All commands read the same TOML file. Relative paths start in its directory.
+Unknown settings cause a startup error. Restart the process after changes.
+`init`, `doctor`, `inspect` and `gc --limit 100` also accept `-c PATH`.
+`inspect` works offline with just the catalog paths.
+
+**Upgrading from environment variables** — Stop the old service and back up
+the catalog and session files before the first start. Move your settings
+into TOML. tg2s3 ignores the old `.env`, `TG2S3_*` and `RUST_LOG` settings.
+For a Bot API proxy, set `telegram.proxy_url` explicitly. Use the original
+bot, chat and data paths for the global storage. For
+example, this configuration initializes two private buckets on one chat.
+
+```toml
+[telegram]
+bot_token = "replace-with-bot-token"
+chat_id = -1001234567890
+
+[s3]
+access_key = "replace-with-admin-key"
+secret_key = "replace-with-admin-secret"
+
+[buckets.A]
+[buckets.cloudreve]
+```
+
+### Multiple buckets
+
+Each table under `buckets` creates a bucket on startup if needed. Quote a
+name containing dots, for example `[buckets."my.images"]`. Existing buckets
+remain in SQLite. A bucket created through the S3 API uses the global
+Telegram storage and starts private. Removing a table leaves its data intact.
+
+```toml
+[buckets.photos]
+access_key = "photos-client"
+secret_key = "replace-with-photos-secret"
+public_read = true
+public_max_age = 3600
+telegram.chat_id = -1002222222222
+
+[buckets.files]
+public_prefixes = ["images/", "shared/"]
+
+[buckets.files.telegram]
+bot_token = "replace-with-second-bot-token"
+chat_id = -1003333333333
+```
+
+- The global S3 key administers every bucket. A bucket key sees only its
+  own bucket, including in `ListBuckets` and copy requests. Access keys must
+  be unique. Omit the global pair to serve only scoped keys or public reads.
+- A bucket without Telegram overrides shares the global client. A bucket
+  with overrides inherits missing options and has a dedicated storage
+  binding. Switching backend selects that backend's default chunk size.
+  Provide a matching grammers channel selector when changing chats.
+  Independent stores have separate session files by default.
+- All buckets share the catalog, transfer limits, bandwidth, spool budget
+  and GC worker. Each block retains its original store and backend. Changes
+  to write routing leave existing documents in place. Keep the original
+  storage settings available for reads and cleanup. Startup rejects missing
+  referenced stores and changes to the verified bot or chat of a binding.
+- If all buckets specify their own storage, the global token and chat can
+  be omitted on a new deployment. Creating arbitrary additional buckets
+  through S3 requires global Telegram storage.
+- `s3.allow_anonymous = true` grants full control including deletion. It
+  is for isolated testing and cannot be combined with keys or scoped public
+  reads.
 
 ## Docker
 
-Copy `.env.example` to `.env`, set the Bot token, chat id, S3 credentials, and
-the external endpoint settings, then start the service:
+Set `listen = "0.0.0.0:9000"` at the top of `config.toml`. Compose mounts the
+file read-only at `/app/config.toml`. Ensure the container's unprivileged
+`tg2s3` account can read it. Keep `data_dir = "data"` for the persistent
+`tg2s3-data` volume at `/app/data`.
 
 ```sh
-cp .env.example .env
-# edit .env
 docker compose up -d --build
 ```
 
-The container stores its SQLite database in the `tg2s3-data` volume. The
-`serve` command automatically creates the directory, applies all SQLx
-migrations, checks SQLite integrity, verifies Telegram permissions, creates
-the buckets in `TG2S3_INIT_BUCKETS`, and starts the S3 endpoint. No AWS CLI,
-rclone, Cloudreve, or `sqlx-cli` is required at runtime.
+The `serve` command applies SQLx migrations, checks SQLite integrity,
+verifies Telegram permissions and initializes the configured buckets.
 
 ### Local Telegram Bot API with Compose
 
@@ -64,24 +143,25 @@ The optional `compose.local-bot-api.yaml` overlay builds the Bot API server
 from the upstream Telegram source and runs it only on the Compose network. It
 mounts the Bot API working directory at the same absolute path in both
 containers because local `getFile` responses contain absolute file paths.
-Absolute paths must resolve inside `TG2S3_LOCAL_BOT_API_FILES_ROOT`
+Absolute paths must resolve inside `telegram.local_files_root`
 (default `/var/lib/telegram-bot-api`); point this at your read-only mount
 when using a custom location.
 
-Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in `.env`, log the bot out from
-the public Bot API once, then start the overlay:
+Store the API ID and hash from `my.telegram.org` in two local files named
+`telegram-api-id` and `telegram-api-hash`, one value per file. Compose mounts
+these as secrets only in the Bot API container. Make both readable by its
+service user (UID 101). In the relevant Telegram table, set
+`local_bot_api = true` and `api_url = "http://telegram-bot-api:8081"`. Log
+each affected bot out of the public Bot API once, then start the overlay.
 
 ```sh
 docker compose -f compose.yaml -f compose.local-bot-api.yaml up -d --build
 docker compose -f compose.yaml -f compose.local-bot-api.yaml logs -f telegram-bot-api tg2s3
 ```
 
-The overlay sets `TG2S3_LOCAL_BOT_API=true` and uses
-`http://telegram-bot-api:8081`. Port 8081 is intentionally not published to
-the host or Cloudflare. Its health check calls `getMe`, so tg2s3 waits for the
-Bot API server to accept authenticated requests. `TELEGRAM_BOT_API_REF` pins
-the upstream source ref; update it deliberately and rebuild the image when
-upgrading.
+Port 8081 stays on the Compose network. The health check waits for HTTP,
+then tg2s3 verifies each bot and chat. The Dockerfile pins the upstream
+source revision.
 
 The `telegram-bot-api-data` volume is a separate disk budget from
 `tg2s3-data`. Local `getFile` may prepare complete files there, so size it for
@@ -96,8 +176,8 @@ the requested range from that path. A Cloudreve range request can therefore
 consume one complete tg2s3 block on the Bot API volume even when the client
 requested only a few bytes.
 
-Let `D` be `TG2S3_DOWNLOAD_CONCURRENCY` and `U` be
-`TG2S3_UPLOAD_CONCURRENCY`:
+Let `D` be `limits.download_concurrency` and `U` be
+`limits.upload_concurrency`:
 
 ```text
 tg2s3 process working set ~= 1 MiB * (D + U) + Telegram SDK overhead
@@ -129,37 +209,28 @@ reclaim all local copies, stop the stack and remove/recreate only the
 `telegram-bot-api-data` volume after accepting that subsequent reads will
 download the blocks again.
 
-For a local Rust run:
-
-```sh
-set -a
-. ./.env
-set +a
-cargo run -- serve
-```
-
-Useful commands are `cargo run -- init`, `cargo run -- doctor`,
-`cargo run -- inspect`, and `cargo run -- gc`.
-
 ### grammers MTProto backend
 
 Use this backend when Bot API `getFile` behavior or its public file-size limit
 is unsuitable. It uses the same BotFather bot account, but also requires an
 API ID and API hash from `my.telegram.org`:
 
-```dotenv
-TG2S3_TELEGRAM_BACKEND=grammers
-TG2S3_TELEGRAM_API_ID=123456
-TG2S3_TELEGRAM_API_HASH=replace-with-api-hash
-TG2S3_GRAMMERS_CHAT_USERNAME=storage_channel
-# Or use the numeric channel access hash instead of the username:
-# TG2S3_GRAMMERS_CHAT_ACCESS_HASH=1234567890123456789
-TG2S3_GRAMMERS_SESSION_PATH=./data/grammers.session.sqlite3
+```toml
+[telegram]
+backend = "grammers"
+# Keep bot_token and chat_id in this table.
+
+[telegram.grammers]
+api_id = 123456
+api_hash = "replace-with-api-hash"
+chat_username = "storage_channel"
+# chat_access_hash = 1234567890123456789
+# session_path = "data/grammers.session.sqlite3"
 ```
 
-Configure exactly one of `TG2S3_GRAMMERS_CHAT_USERNAME` and
-`TG2S3_GRAMMERS_CHAT_ACCESS_HASH`. The resolved channel must match
-`TG2S3_CHAT_ID`. On the first start, tg2s3 signs the bot into MTProto and
+Configure exactly one of `chat_username` and `chat_access_hash` under
+`telegram.grammers`. The resolved channel must match
+`telegram.chat_id`. On the first start, tg2s3 signs the bot into MTProto and
 persists the authorization session separately from `tg2s3.sqlite3`; back up
 both files together and restrict the session file permissions. The bot must
 be an administrator of the channel or supergroup, with message posting and
@@ -168,73 +239,128 @@ deletion available.
 In grammers mode each upload block is sent as a Telegram document and reads
 use MTProto range downloads. No Bot API `getFile` call or local Bot API file
 cache is involved. The default chunk size is 64 MiB when
-`TG2S3_CHUNK_SIZE` is omitted; set it explicitly to tune memory and Telegram
+`telegram.chunk_size` is omitted; set it explicitly to tune memory and Telegram
 request behavior. Switching the backend does not move old messages. Existing
 blocks continue to use the backend stored in their metadata, so keep the
 grammers credentials available while a database contains grammers blocks.
 
-## Cloudreve
+## Cloudreve and CDN delivery
 
-Use the public reverse-proxy URL as the Endpoint, keep the Bucket name equal
-to one of `TG2S3_INIT_BUCKETS`, enable forced path-style Endpoint, and use the
-same region, Access Key, and Secret Key configured for tg2s3. For example:
+Set Cloudreve's S3 endpoint to `https://s3.example.com`, enable forced
+path-style addressing and use the configured bucket, region and key pair.
+For private shares, use a private bucket and let Cloudreve generate
+presigned URLs. A URL without its signature will work for any object you
+mark public, including after a share expires. Keep private shares outside
+public prefixes.
 
-```text
-Endpoint: https://s3.example.com
-Bucket: A
-Force path-style: enabled
-Region: us-east-1
+### Public images and private downloads
+
+- Public access is opt-in. Set `public_read = true` on an image bucket or
+  `public_prefixes = ["images/"]` for a literal, case-sensitive key prefix.
+  The trailing slash distinguishes `images/a.png` from `images-old/a.png`.
+  Only object GET and HEAD are public. Listing, writes and management
+  still require a signature. Invalid signatures fail even on public paths.
+- An unsigned public object defaults to `Cache-Control: public, max-age=300`.
+  Set `s3.public_max_age` or override it per bucket. Stored `Cache-Control`
+  and `Expires` take precedence. Use the correct `Content-Type` and a long
+  immutable cache lifetime only for content-addressed keys. For reusable
+  names, use a short lifetime, purge on changes or change `?v=...` in the
+  public URL. A previously cached object can outlive a deletion or a policy
+  change. Purge the CDN when revoking public access.
+- Private downloads default to `private, no-store`. Header-authenticated
+  clients can read explicit cache metadata. Presigned URLs default to
+  `private, no-store` even when the object has public cache metadata.
+  Explicit signed response overrides apply on a full 200 response.
+  Errors, uploads, health checks and management responses use `no-store`.
+- Conditional GET and HEAD return validators and cache metadata on 304.
+  A matching strong ETag in `If-Range` allows a 206 resume. A stale tag,
+  weak tag or date requests the full object because writes can share a
+  timestamp. Unsatisfiable ranges return `416` with `Content-Range: bytes */size`.
+  See [HTTP conditional requests](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5).
+
+### Reverse proxies
+
+Preserve the signed HTTP method, original `Host` including port, encoded
+path and query. Generate separate links for GET and HEAD. Keep caching off
+on the S3 API and private download hosts. Some caches convert HEAD to GET
+on a miss, which invalidates SigV4. See
+[Nginx proxy_cache_convert_head](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_convert_head)
+and [Cloudflare cache behavior](https://developers.cloudflare.com/cache/concepts/cache-behavior/).
+
+On a separate public image host, cache only unsigned full reads. The
+following Nginx example keeps the bucket in the path, includes the method
+and query in the cache key, and sends range requests to the origin.
+Place the first two directives under `http` and the location inside the
+public host's `server` block. Restrict other paths on that host.
+
+```nginx
+# http block
+proxy_cache_path /var/cache/nginx/tg2s3 keys_zone=images:10m max_size=2g;
+map "$request_method|$http_authorization|$http_range|$args" $skip_images {
+    default 1;
+    "~^(GET|HEAD)\\|\\|\\|(v=[A-Za-z0-9._-]+)?$" 0;
+}
+
+# Inside the public image server, with a path-style bucket named images
+location /images/ {
+    proxy_pass http://127.0.0.1:9000;
+    proxy_set_header Host $http_host;
+    proxy_cache images;
+    proxy_cache_convert_head off;
+    proxy_cache_key "$scheme|$request_method|$http_host|$request_uri";
+    proxy_cache_bypass $skip_images $http_x_amz_date $http_x_amz_security_token;
+    proxy_no_cache $skip_images $http_x_amz_date $http_x_amz_security_token;
+    proxy_set_header Range $http_range;
+    proxy_set_header If-Range $http_if_range;
+}
 ```
 
-The default CORS policy is intentionally open for browser uploads:
+### Browser uploads
 
-- origins: `*`
-- methods: `GET, POST, PUT, DELETE, HEAD`
-- request headers: `*`
-- exposed headers: `ETag`
-- preflight: `OPTIONS`
-- max age: `3600`
+The default CORS rule allows all origins and headers for GET, POST, PUT,
+DELETE and HEAD. It exposes `ETag`, `Content-Disposition`, `Content-Range`
+and `Accept-Ranges`. OPTIONS preflight results have a 3600 second lifetime.
+Responses vary by `Origin`. Narrow `cors.allowed_origins` to your own sites
+when appropriate.
 
 `PutBucketCors` stores an ordered bucket override in SQLite. The first rule
 matching the origin, method and all requested headers applies. An unmatched
 preflight returns 403. Origins and allowed headers support one wildcard per
-pattern. Deleting the override restores the environment defaults.
+pattern. Deleting the override restores the TOML defaults.
 
-Set `RUST_LOG=info` to see S3 request and response status logs. Authentication
-failures include the request path, Host, signed-header list, and payload hash
-diagnostics without logging credentials or presigned query strings. If a
-reverse proxy is used, it must preserve the original `Host` header used by
-Cloudreve for SigV4 signing; do not mount tg2s3 under a URL path prefix.
+The top-level `log = "info"` setting enables request and status logs.
+Authentication failures include the path, host, signed header list and
+payload hash diagnostics. Query values and credentials are omitted.
 
-### Transfer limits
+## Transfer limits
 
-`TG2S3_MAX_OBJECT_SIZE` sets the maximum size of a complete object (50 GiB by
+`limits.max_object_size` sets the maximum size of a complete object (50 GiB by
 default, configurable up to 5 TiB). Larger single PUTs and multipart objects
 return `413 EntityTooLarge`. Each object is split automatically into documents
-of up to `TG2S3_CHUNK_SIZE` bytes. Local Bot API and grammers configurations
+of up to `telegram.chunk_size` bytes. Local Bot API and grammers configurations
 accept chunk sizes above 2 GB. Choose a size your backend accepts for a single
 document. Public Bot API mode requires chunks of at most 20 MiB for downloads.
 
-`TG2S3_MAX_ACTIVE_TRANSFERS` is the global
-in-flight transfer limit, shared by all clients. `TG2S3_LIMIT_WAIT_SECS`
+`limits.max_active_transfers` is the global
+in-flight transfer limit, shared by all clients. `limits.limit_wait_secs`
 bounds admission waiting. When the global limit is reached, the service
 returns `503 SlowDown` with `Retry-After: 5`.
 
-`TG2S3_UPLOAD_IDLE_TIMEOUT_SECS` (300 by default) limits how long PUT and
+`limits.upload_idle_timeout_secs` (300 by default) limits how long PUT and
 UploadPart wait for the next bytes from the S3 client. An idle request
 returns `408 RequestTimeout` and releases its transfer slot. Rate limiting,
 spooling, and backend writes do not count toward this wait.
 
-`TG2S3_TELEGRAM_TIMEOUT_SECS` (300 by default) bounds inactivity during
+`telegram.timeout_secs` (300 by default) bounds inactivity during
 Bot API file transfers. Each upload frame consumed by the HTTP client resets
 the wait for progress. Downloads time out while waiting for headers or the
 next chunk. Time spent serving a slow S3 reader is excluded. Bot API control
 requests keep a total deadline per attempt.
 
-`TG2S3_UPLOAD_RATE_BPS` and `TG2S3_DOWNLOAD_RATE_BPS` apply global
+`limits.upload_rate_bps` and `limits.download_rate_bps` apply global
 byte-per-second backpressure. A value of `0` disables that rate. Upload
 throttling can return `SlowDown` if the next bounded wait exceeds
-`TG2S3_LIMIT_WAIT_SECS`; download throttling applies backpressure while the
+`limits.limit_wait_secs`; download throttling applies backpressure while the
 response stream is being produced.
 
 Increasing the chunk size changes the number and size of documents while
@@ -252,8 +378,10 @@ routing. `healthz` is a liveness endpoint and `readyz` verifies SQLite
 readiness. Both `/bucket` and `/bucket/` address the bucket. Additional
 slashes in object keys are preserved.
 
-Object and multipart listings support `encoding-type=url`. GET accepts the
-six standard `response-*` header overrides. DeleteObjects checks each
+Object and multipart listings support `encoding-type=url`. Signed GET and HEAD
+accept the [six response header overrides](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
+The inert `v` query parameter participates in signing. Include it before
+generating a presigned URL. DeleteObjects checks each
 supplied ETag independently and reports mismatches in the response XML.
 
 PUT and UploadPart verify `Content-MD5`, signed SHA-256 payloads and one
@@ -275,11 +403,13 @@ GET and HEAD accept
 `x-amz-checksum-mode: ENABLED` and `partNumber`. Use `GetObjectAttributes`
 for the stored checksum, size, ETag, storage class and paginated part details.
 
-`CopyObject` shares the source documents and preserves the recorded checksum
-and part boundaries. Selecting a different checksum algorithm for that
-operation is unsupported. `UploadPartCopy` can share byte ranges across
-document boundaries. It reads the selected bytes to compute digests when
-there is no matching stored part. Neither operation re-uploads the data.
+Within a storage binding, `CopyObject` shares the source documents and
+preserves the checksum and part boundaries. `UploadPartCopy` can share
+byte ranges across document boundaries. It reads bytes to compute digests
+when no matching source part exists. Between stores, both operations stream
+through tg2s3 to the destination bot and chat using one transfer slot.
+A physical whole-object copy becomes a single part with a new checksum and
+ETag. Selecting a different checksum algorithm in `CopyObject` is unsupported.
 
 Versioning, ACLs, tags, server-side encryption, lifecycle, Object Lock,
 notifications, replication, website hosting and Select return
@@ -298,10 +428,10 @@ access grants, tagging, retention or non-`STANDARD` storage are rejected.
 The bot needs permission to post and delete messages. Public Bot API mode
 defaults to 16 MiB chunks because of the public `getFile` download limit. A
 colocated local Bot API Server can be selected with
-`TG2S3_LOCAL_BOT_API=true` and a custom `TG2S3_TELEGRAM_API_URL`.
+`telegram.local_bot_api=true` and a custom `telegram.api_url`.
 
 The grammers backend additionally needs an API ID/API hash and a persistent
-session file. It defaults to 64 MiB chunks when `TG2S3_CHUNK_SIZE` is omitted
+session file. It defaults to 64 MiB chunks when `telegram.chunk_size` is omitted
 and does not use the local Bot API cache.
 
 ## Storage boundaries and Multipart listing
@@ -375,10 +505,11 @@ succeeded. The service does not replay that Telegram send automatically.
 attempt ID (document name `tg2s3-<attempt-id>.part`) and the recorded chat/backend
 to investigate. Retain the catalog and Telegram identity together.
 
-A catalog binds to the verified numeric bot and chat identities; rotating a
-token for the same bot is allowed. Before adopting a legacy catalog with
+The multi-bucket migration retains the original bot and chat as storage ID
+zero. Each dedicated storage binds its verified numeric bot and chat IDs.
+Rotating a token for the same bot is allowed. Before adopting a legacy catalog with
 stored blocks, independently confirm its original bot and chat, then run
-once with `--adopt-legacy-storage` (or `TG2S3_ADOPT_LEGACY_STORAGE=true`).
+once with `--adopt-legacy-storage`.
 tg2s3 refuses mixed-chat legacy data and will not rebind an owned catalog.
 
 The storage-core migrations are forward-only. Test them on a copy. Before

@@ -15,6 +15,7 @@ fn block(message_id: i64, size: i64) -> BlockRef {
         size,
         document_size: size,
         document_offset: 0,
+        storage_id: 0,
         chat_id: -100,
         message_id,
         backend: TelegramBackend::BotApi,
@@ -662,6 +663,7 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
         part_number: 1,
         ordinal,
         backend: TelegramBackend::BotApi,
+        storage_id: 0,
         chat_id: -100,
         size: 4,
     };
@@ -718,14 +720,28 @@ async fn legacy_storage_adoption_never_rebinds_a_catalog() -> Result<()> {
     let path = directory.path().join("storage.sqlite3");
     let db = Db::open(&path).await?;
     db.add_staged_block(&block(1, 4)).await?;
-    assert!(db.bind_storage(1, -100, false).await.is_err());
-    assert!(db.bind_storage(1, -200, true).await.is_err());
-    db.bind_storage(1, -100, true).await?;
+    assert!(db.bind_stores(&[("", 1, -100)], false).await.is_err());
+    assert!(db.bind_stores(&[("", 1, -200)], true).await.is_err());
+    db.bind_stores(&[("", 1, -100)], true).await?;
     drop(db);
 
     let db = Db::open(&path).await?;
-    db.bind_storage(1, -100, false).await?;
-    assert!(db.bind_storage(2, -100, true).await.is_err());
-    assert!(db.bind_storage(1, -200, true).await.is_err());
+    let stores = [("", 1, -100), ("photos", 2, -200)];
+    let ids = db.bind_stores(&stores, false).await?;
+    assert_eq!(ids[0], 0);
+    let mut other = block(1, 4);
+    other.chat_id = -200;
+    other.storage_id = ids[1];
+    other.backend = TelegramBackend::Grammers;
+    db.add_staged_block(&other).await?;
+    assert!(
+        db.required_stores()
+            .await?
+            .contains(&("photos".into(), true))
+    );
+    assert_eq!(db.bind_stores(&[stores[1]], false).await?, [ids[1]]);
+    assert!(db.bind_stores(&[("photos", 1, -200)], true).await.is_err());
+    assert!(db.bind_stores(&[("", 2, -100)], true).await.is_err());
+    assert!(db.bind_stores(&[("", 1, -200)], true).await.is_err());
     Ok(())
 }

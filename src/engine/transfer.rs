@@ -6,6 +6,7 @@ use anyhow::Result;
 impl Engine {
     pub(super) async fn store_part(
         &self,
+        bucket: &str,
         upload_id: &str,
         part_number: i32,
         body: UploadInput,
@@ -13,7 +14,7 @@ impl Engine {
         let context = crate::transfer::UploadContext::new(
             &self.db,
             upload_id,
-            &self.telegram,
+            self.stores.for_bucket(bucket)?,
             self.config.clone(),
             self.limits.clone(),
             self.upload_slots.clone(),

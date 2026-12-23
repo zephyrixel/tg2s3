@@ -19,9 +19,6 @@ COPY --from=builder /build/target/release/tg2s3 /usr/local/bin/tg2s3
 
 WORKDIR /app
 USER tg2s3
-ENV TG2S3_DATA_DIR=/app/data \
-    TG2S3_DB_PATH=/app/data/tg2s3.sqlite3 \
-    TG2S3_LISTEN=0.0.0.0:9000
 VOLUME ["/app/data"]
 EXPOSE 9000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

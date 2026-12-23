@@ -1,15 +1,16 @@
+use super::access::Authorized;
 use super::cors::{delete_bucket_cors, get_bucket_cors, put_bucket_cors};
 use super::list::{list_buckets, list_objects};
 use super::multipart::{complete_multipart, list_multipart_uploads, list_parts, multi_delete};
-use super::object::{copy_object, copy_part, get_object};
-use super::target::{Resource, Target, response_header};
+use super::object::{copy_object, copy_part};
+use super::read::ReadRequest;
+use super::target::Resource;
 use super::xml::{BucketLocation, InitiateMultipartUpload, xml_response};
 use super::{
-    AppState, body, empty_response, metadata_from_headers, object_condition, query_value, quoted,
+    Engine, body, empty_response, metadata_from_headers, object_condition, query_value, quoted,
     validate_bucket,
 };
 use super::{attributes, headers};
-use crate::auth::ChunkVerifier;
 use crate::checksum::Checksum;
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
@@ -18,28 +19,37 @@ use axum::http::{HeaderValue, Method, StatusCode, header, request::Parts};
 use axum::response::Response;
 
 pub(super) async fn dispatch(
-    state: &AppState,
+    engine: &Engine,
     request: &Parts,
     query: &[(String, String)],
     body: Body,
     request_id: &str,
-    verifier: Option<ChunkVerifier>,
+    authorized: Authorized<'_>,
 ) -> Result<Response> {
     let Parts {
-        method,
-        uri,
-        headers,
-        ..
+        method, headers, ..
     } = request;
     if method == Method::OPTIONS {
         return Ok(empty_response(StatusCode::NO_CONTENT));
     }
-    let target = Target::parse(uri, headers, state.public_host.as_deref())?;
+    let Authorized {
+        target,
+        access,
+        scope,
+        verifier,
+    } = authorized;
     let resource = Resource::parse(method, query)?;
     let resolved = headers::request_headers(headers, query)?;
     let headers = resolved.as_ref();
     headers::check_features(headers)?;
-    let copy_source = headers::single(headers, "x-amz-copy-source")?;
+    let copy_source = headers::single(headers, "x-amz-copy-source")?
+        .map(super::parse_copy_source)
+        .transpose()?;
+    if let Some((source, _)) = &copy_source
+        && scope.is_some_and(|bucket| bucket != source)
+    {
+        bail!(RequestError::AccessDenied);
+    }
     let completion = *method == Method::POST && matches!(resource, Resource::Upload(_));
     let init = *method == Method::POST && resource == Resource::Uploads;
     let streamed = *method == Method::PUT && target.key.is_some() && copy_source.is_none();
@@ -58,22 +68,21 @@ pub(super) async fn dispatch(
     } else {
         body
     };
-    let engine = &state.engine;
     let Some(bucket) = target.bucket.as_deref() else {
         return match (resource, method) {
-            (Resource::Base, &Method::GET) => list_buckets(engine).await,
+            (Resource::Base, &Method::GET) => list_buckets(engine, scope).await,
             _ => Err(anyhow!(RequestError::MethodNotAllowed)),
         };
     };
     let Some(key) = target.key.as_deref() else {
-        return dispatch_bucket(state, method, bucket, resource, query, body).await;
+        return dispatch_bucket(engine, method, bucket, resource, query, body).await;
     };
 
     match (resource, method) {
         (Resource::Base, &Method::PUT) => {
             let condition = object_condition(headers);
             if let Some(source) = copy_source {
-                return copy_object(state, bucket, key, source, headers, &condition).await;
+                return copy_object(engine, bucket, key, source, headers, &condition).await;
             }
             let object = engine
                 .put_object(
@@ -92,26 +101,9 @@ pub(super) async fn dispatch(
                 Resource::ReadPart(number) => Some(number),
                 _ => None,
             };
-            let mut overrides = axum::http::HeaderMap::new();
-            for (name, value) in query {
-                if let Some(header) = response_header(name) {
-                    let value = HeaderValue::from_str(value)
-                        .map_err(|_| anyhow!(RequestError::InvalidArgument))?;
-                    overrides.insert(header, value);
-                }
-            }
-            let mut response = get_object(
-                engine,
-                bucket,
-                key,
-                headers,
-                method == Method::HEAD,
-                part,
-                request_id,
-            )
-            .await?;
-            response.headers_mut().extend(overrides);
-            Ok(response)
+            ReadRequest::new(headers, query, access, method == Method::HEAD, part)?
+                .respond(engine, bucket, key, request_id)
+                .await
         }
         (Resource::Base, &Method::DELETE) => {
             engine
@@ -188,7 +180,7 @@ fn etag_response(etag: &str, checksum: Option<&Checksum>) -> Result<Response> {
 }
 
 async fn dispatch_bucket(
-    state: &AppState,
+    engine: &Engine,
     method: &Method,
     bucket: &str,
     resource: Resource<'_>,
@@ -196,22 +188,20 @@ async fn dispatch_bucket(
     body: Body,
 ) -> Result<Response> {
     match (resource, method) {
-        (Resource::Cors, &Method::GET) => get_bucket_cors(state, bucket).await,
-        (Resource::Cors, &Method::PUT) => put_bucket_cors(state, bucket, body).await,
-        (Resource::Cors, &Method::DELETE) => delete_bucket_cors(state, bucket).await,
-        (Resource::Uploads, &Method::GET) => {
-            list_multipart_uploads(&state.engine, bucket, query).await
-        }
+        (Resource::Cors, &Method::GET) => get_bucket_cors(engine, bucket).await,
+        (Resource::Cors, &Method::PUT) => put_bucket_cors(engine, bucket, body).await,
+        (Resource::Cors, &Method::DELETE) => delete_bucket_cors(engine, bucket).await,
+        (Resource::Uploads, &Method::GET) => list_multipart_uploads(engine, bucket, query).await,
         (Resource::Location, &Method::GET) => {
-            state.engine.require_bucket(bucket).await?;
+            engine.require_bucket(bucket).await?;
             xml_response(BucketLocation {
-                location: state.engine.bucket_location().to_string(),
+                location: engine.bucket_location().to_string(),
             })
         }
-        (Resource::Delete, &Method::POST) => multi_delete(&state.engine, bucket, body).await,
+        (Resource::Delete, &Method::POST) => multi_delete(engine, bucket, body).await,
         (Resource::Base, &Method::PUT) => {
             validate_bucket(bucket)?;
-            state.engine.create_bucket(bucket).await?;
+            engine.create_bucket(bucket).await?;
             let mut response = empty_response(StatusCode::OK);
             response.headers_mut().insert(
                 header::LOCATION,
@@ -220,19 +210,19 @@ async fn dispatch_bucket(
             Ok(response)
         }
         (Resource::Base, &Method::HEAD) => {
-            state.engine.require_bucket(bucket).await?;
+            engine.require_bucket(bucket).await?;
             let mut response = empty_response(StatusCode::OK);
             response.headers_mut().insert(
                 "x-amz-bucket-region",
-                HeaderValue::from_str(state.engine.region())?,
+                HeaderValue::from_str(engine.region())?,
             );
             Ok(response)
         }
         (Resource::Base, &Method::DELETE) => {
-            state.engine.delete_bucket(bucket).await?;
+            engine.delete_bucket(bucket).await?;
             Ok(empty_response(StatusCode::NO_CONTENT))
         }
-        (Resource::Base, &Method::GET) => list_objects(&state.engine, bucket, query).await,
+        (Resource::Base, &Method::GET) => list_objects(engine, bucket, query).await,
         _ => Err(anyhow!(RequestError::MethodNotAllowed)),
     }
 }

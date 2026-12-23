@@ -20,9 +20,9 @@ impl Drop for UnconfirmedMessage<'_> {
             return;
         }
         let attempt = self.attempt.to_owned();
-        let telegram = self.context.telegram.clone();
+        let telegram = self.context.store.client.clone();
         let db = self.context.db.clone();
-        let chat_id = self.context.config.chat_id;
+        let chat_id = self.context.store.chat_id;
         let backend = self.backend;
         let message_id = self.message_id;
         tokio::spawn(async move {
@@ -54,14 +54,16 @@ pub(super) async fn upload_one(
             upload_id: &spec.upload_id,
             part_number: spec.part_number,
             ordinal: spec.ordinal,
-            backend: context.telegram.active_backend(),
-            chat_id: context.config.chat_id,
+            backend: context.store.client.active_backend(),
+            storage_id: context.store.id,
+            chat_id: context.store.chat_id,
             size: i64::try_from(spec.size)?,
         })
         .await?;
     let filename = format!("tg2s3-{attempt}.part");
     let document = context
-        .telegram
+        .store
+        .client
         .upload_stream(reader, spec.size, &filename)
         .await
         .context("Telegram upload outcome could not be confirmed")?;
@@ -86,7 +88,8 @@ pub(super) async fn upload_one(
         size: spec.size as i64,
         document_size: spec.size as i64,
         document_offset: 0,
-        chat_id: context.config.chat_id,
+        storage_id: context.store.id,
+        chat_id: context.store.chat_id,
         message_id: document.message_id,
         backend: document.backend,
         document_id: document.document_id,

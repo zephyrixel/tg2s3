@@ -89,6 +89,7 @@ impl<'a> Resource<'a> {
                     continue;
                 }
                 "x-id" => continue,
+                "v" if matches!(*method, Method::GET | Method::HEAD) => continue,
                 name if name
                     .get(..6)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-amz-")) =>

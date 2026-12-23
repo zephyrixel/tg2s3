@@ -11,14 +11,58 @@ use url::form_urlencoded;
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone)]
+struct Credential {
+    secret: String,
+    bucket: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct SigV4 {
-    pub access_key: Option<String>,
-    pub secret_key: Option<String>,
+    keys: BTreeMap<String, Credential>,
     pub region: String,
-    pub allow_anonymous: bool,
+}
+
+pub(crate) struct Verified<'a> {
+    pub bucket: Option<&'a str>,
+    pub presigned: bool,
+    pub verifier: Option<ChunkVerifier>,
 }
 
 impl SigV4 {
+    pub(crate) fn new(region: String) -> Self {
+        Self {
+            keys: BTreeMap::new(),
+            region,
+        }
+    }
+
+    pub(crate) fn add_key(
+        &mut self,
+        access: Option<String>,
+        secret: Option<String>,
+        bucket: Option<&str>,
+    ) -> Result<()> {
+        let (access, secret) = match (access, secret) {
+            (None, None) => return Ok(()),
+            (Some(key), Some(secret)) if !key.trim().is_empty() && !secret.trim().is_empty() => {
+                (key, secret)
+            }
+            _ => bail!("access_key and secret_key must be configured together"),
+        };
+        let credential = Credential {
+            secret,
+            bucket: bucket.map(str::to_owned),
+        };
+        if self.keys.insert(access, credential).is_some() {
+            bail!("S3 access keys must be unique");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     pub fn verify(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<()> {
         self.verify_with_payload_hash(method, uri, headers, None)
     }
@@ -30,7 +74,10 @@ impl SigV4 {
         headers: &HeaderMap,
         payload_hash_override: Option<&str>,
     ) -> Result<()> {
-        self.authenticate(method, uri, headers, payload_hash_override)
+        let query = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect::<Vec<_>>();
+        self.authenticate(method, uri, headers, &query, payload_hash_override)
             .map(drop)
     }
 
@@ -39,22 +86,9 @@ impl SigV4 {
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
+        query: &[(String, String)],
         payload_hash_override: Option<&str>,
-    ) -> Result<Option<ChunkVerifier>> {
-        let Some(access_key) = &self.access_key else {
-            if self.allow_anonymous {
-                return Ok(None);
-            }
-            bail!(RequestError::AccessDenied);
-        };
-        let secret_key = self
-            .secret_key
-            .as_ref()
-            .ok_or_else(|| anyhow!(RequestError::AccessDenied))?;
-        let query: Vec<(String, String)> =
-            form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-                .into_owned()
-                .collect();
+    ) -> Result<Verified<'_>> {
         let presigned = query
             .iter()
             .any(|(key, _)| key.eq_ignore_ascii_case("X-Amz-Signature"));
@@ -128,26 +162,28 @@ impl SigV4 {
             (credential, signed_headers, signature, amz_date, None)
         };
 
-        // A presigned PUT only grants access to its destination. A copy
-        // source must also be covered by the signature. Query parameters
-        // are authenticated separately in the canonical query string.
-        if headers.contains_key("x-amz-copy-source")
-            && !signed_headers
-                .split(';')
-                .any(|name| name == "x-amz-copy-source")
+        // Host determines the bucket for virtual-hosted requests. A copy
+        // additionally grants access to the source named by its header.
+        // Hoisted parameters are covered by the canonical query string.
+        let signed = |name| signed_headers.split(';').any(|field| field == name);
+        if !signed("host")
+            || headers.contains_key("x-amz-copy-source") && !signed("x-amz-copy-source")
         {
             bail!(RequestError::AccessDenied);
         }
 
         let credential_parts: Vec<&str> = credential.split('/').collect();
         if credential_parts.len() != 5
-            || credential_parts[0] != access_key
             || credential_parts[2] != self.region
             || credential_parts[3] != "s3"
             || credential_parts[4] != "aws4_request"
         {
             bail!(RequestError::AccessDenied);
         }
+        let key = self
+            .keys
+            .get(credential_parts[0])
+            .ok_or(RequestError::AccessDenied)?;
         let date = credential_parts[1];
         if date.len() != 8
             || !date.bytes().all(|byte| byte.is_ascii_digit())
@@ -181,13 +217,13 @@ impl SigV4 {
                 }
             });
         let scope = format!("{}/{}/{}/aws4_request", date, self.region, "s3");
-        let signing_key = signing_key(secret_key, date, &self.region, "s3")?;
+        let signing_key = signing_key(&key.secret, date, &self.region, "s3")?;
         let signature_matches = |payload_hash: &str| -> Result<bool> {
             let canonical_request = format!(
                 "{}\n{}\n{}\n{}\n\n{}\n{}",
                 method,
                 canonical_uri(uri.path()),
-                canonical_query(&query, presigned),
+                canonical_query(query, presigned),
                 canonical_headers(headers, &signed_headers)?,
                 signed_headers,
                 payload_hash,
@@ -210,14 +246,19 @@ impl SigV4 {
         if !matches && !matches_unsigned {
             bail!(RequestError::SignatureDoesNotMatch);
         }
-        Ok(payload_hash
+        let verifier = payload_hash
             .starts_with("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
             .then_some(ChunkVerifier {
                 signing_key,
                 scope,
                 date: amz_date,
                 previous: signature,
-            }))
+            });
+        Ok(Verified {
+            bucket: key.bucket.as_deref(),
+            presigned,
+            verifier,
+        })
     }
 }
 
@@ -402,12 +443,8 @@ mod tests {
         let signature = hex::encode(hmac_bytes(&key, string_to_sign.as_bytes())?);
         request.headers_mut().insert("authorization", HeaderValue::from_str(&format!("AWS4-HMAC-SHA256 Credential={credential}, SignedHeaders={signed_headers}, Signature={signature}"))?);
 
-        let verifier = SigV4 {
-            access_key: Some("AKIDEXAMPLE".to_string()),
-            secret_key: Some("secret".to_string()),
-            region: "us-east-1".to_string(),
-            allow_anonymous: false,
-        };
+        let mut verifier = SigV4::new("us-east-1".into());
+        verifier.add_key(Some("AKIDEXAMPLE".into()), Some("secret".into()), None)?;
         verifier.verify(request.method(), request.uri(), request.headers())?;
         request
             .headers_mut()
@@ -468,12 +505,8 @@ mod tests {
             ))?,
         );
 
-        let verifier = SigV4 {
-            access_key: Some("AKIDEXAMPLE".to_string()),
-            secret_key: Some("secret".to_string()),
-            region: "us-east-1".to_string(),
-            allow_anonymous: false,
-        };
+        let mut verifier = SigV4::new("us-east-1".into());
+        verifier.add_key(Some("AKIDEXAMPLE".into()), Some("secret".into()), None)?;
         verifier.verify_with_payload_hash(
             request.method(),
             request.uri(),
@@ -537,12 +570,8 @@ mod tests {
         .parse()?;
         let mut headers = HeaderMap::new();
         headers.insert("host", HeaderValue::from_static("localhost:9000"));
-        let verifier = SigV4 {
-            access_key: Some("AKIDEXAMPLE".to_string()),
-            secret_key: Some("secret".to_string()),
-            region: "us-east-1".to_string(),
-            allow_anonymous: false,
-        };
+        let mut verifier = SigV4::new("us-east-1".into());
+        verifier.add_key(Some("AKIDEXAMPLE".into()), Some("secret".into()), None)?;
         let query: Vec<(String, String)> =
             form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
                 .into_owned()

@@ -14,13 +14,14 @@ mod object;
 mod parts;
 #[path = "db/read.rs"]
 mod read;
+mod storage;
 #[path = "db/support.rs"]
 mod support;
 #[cfg(test)]
 #[path = "db/tests.rs"]
 mod tests;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::fs::{File, OpenOptions};
@@ -86,58 +87,6 @@ impl Db {
         db.recover_interrupted_puts().await?;
         db.recover_interrupted_parts().await?;
         Ok(db)
-    }
-
-    pub(crate) async fn bind_storage(
-        &self,
-        bot_id: i64,
-        chat_id: i64,
-        adopt_legacy: bool,
-    ) -> Result<()> {
-        // WAL cannot upgrade a stale read snapshot to a writer. Take the
-        // write transaction before the existence/condition lookup.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(binding) = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT bot_id, chat_id FROM telegram_storage_binding WHERE singleton = 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            if binding != (bot_id, chat_id) {
-                bail!("verified Telegram bot or chat does not match the catalog storage binding");
-            }
-            return Ok(());
-        }
-        let foreign: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM telegram_blocks WHERE chat_id != ?1)
-                 OR EXISTS(SELECT 1 FROM telegram_upload_attempts WHERE chat_id != ?1)",
-        )
-        .bind(chat_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if foreign {
-            bail!("legacy catalog contains blocks or upload attempts from another Telegram chat");
-        }
-        let legacy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM telegram_blocks)
-                 OR EXISTS(SELECT 1 FROM telegram_upload_attempts)",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if legacy && !adopt_legacy {
-            bail!(
-                "legacy catalog has no bot binding; verify the original bot and chat, then use --adopt-legacy-storage once"
-            );
-        }
-        sqlx::query(
-            "INSERT INTO telegram_storage_binding(singleton,bot_id,chat_id) VALUES(1,?1,?2)",
-        )
-        .bind(bot_id)
-        .bind(chat_id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     #[cfg(test)]

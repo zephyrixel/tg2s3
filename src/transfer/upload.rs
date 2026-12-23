@@ -4,7 +4,7 @@ mod task;
 #[cfg(test)]
 mod tests;
 
-use crate::block_store::SharedBlockStore;
+use crate::block_store::Store;
 use crate::config::Config;
 use crate::db::Db;
 use crate::engine::UploadInput;
@@ -25,7 +25,7 @@ pub(crate) use spool::{cleanup_stale_spools, spool_bytes};
 #[derive(Clone)]
 pub(crate) struct UploadContext {
     db: Db,
-    telegram: SharedBlockStore,
+    store: Store,
     config: Arc<Config>,
     limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
@@ -40,14 +40,14 @@ impl UploadContext {
     pub(crate) fn new(
         db: &Db,
         upload_id: &str,
-        telegram: &SharedBlockStore,
+        store: &Store,
         config: Arc<Config>,
         limits: Arc<TransferLimits>,
         upload_slots: Arc<Semaphore>,
     ) -> Self {
         Self {
             db: db.clone(),
-            telegram: telegram.clone(),
+            store: store.clone(),
             config,
             limits,
             upload_slots,
@@ -79,7 +79,7 @@ pub(crate) async fn upload(
     // completed upload before starting another file that would exceed it.
     let concurrency = match expected_length {
         Some(_) => config.upload_concurrency,
-        None => (config.max_spool_bytes / config.chunk_size as u64)
+        None => (config.max_spool_bytes / context.store.chunk_size as u64)
             .clamp(1, config.upload_concurrency as u64) as usize,
     };
 
@@ -89,7 +89,7 @@ pub(crate) async fn upload(
         }
         let offset = input.position;
         let size = block_size(
-            config.chunk_size,
+            context.store.chunk_size,
             offset,
             expected_length.unwrap_or(config.max_object_size),
         )?;

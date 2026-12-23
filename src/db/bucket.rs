@@ -1,4 +1,4 @@
-use crate::model::{BucketRecord, CorsConfiguration, TelegramBackend};
+use crate::model::{BucketRecord, CorsConfiguration};
 use crate::request_error::RequestError;
 use anyhow::{Context, Result, bail};
 use sqlx::{Row, Sqlite, Transaction};
@@ -40,27 +40,14 @@ impl Db {
         Ok(tx)
     }
 
-    pub async fn has_backend(&self, backend: TelegramBackend) -> Result<bool> {
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM telegram_blocks WHERE backend = ?1)",
-        )
-        .bind(backend.as_str())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(exists != 0)
-    }
-
-    pub async fn list_buckets(&self) -> Result<Vec<BucketRecord>> {
-        let rows = sqlx::query("SELECT name, created_at FROM buckets ORDER BY name")
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| BucketRecord {
-                name: row.get("name"),
-                created_at: row.get("created_at"),
-            })
-            .collect())
+    pub async fn list_buckets(&self, scope: Option<&str>) -> Result<Vec<BucketRecord>> {
+        let query = match scope {
+            Some(name) => {
+                sqlx::query_as("SELECT name, created_at FROM buckets WHERE name = ?1").bind(name)
+            }
+            None => sqlx::query_as("SELECT name, created_at FROM buckets ORDER BY name"),
+        };
+        Ok(query.fetch_all(&self.pool).await?)
     }
 
     pub async fn delete_bucket(&self, name: &str) -> Result<()> {

@@ -1,4 +1,4 @@
-use crate::block_store::SharedBlockStore;
+use crate::block_store::Stores;
 use crate::config::Config;
 use crate::db::{CatalogStats, Db};
 use crate::limits::TransferLimits;
@@ -51,8 +51,8 @@ pub struct StorageInspection {
 #[derive(Clone)]
 pub struct Engine {
     db: Db,
-    telegram: SharedBlockStore,
-    config: Arc<Config>,
+    stores: Arc<Stores>,
+    pub(crate) config: Arc<Config>,
     limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
     download_slots: Arc<Semaphore>,
@@ -60,18 +60,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub(crate) fn new(
-        config: Config,
-        db: Db,
-        telegram: SharedBlockStore,
-        retained_spool_bytes: u64,
-    ) -> Self {
+    pub(crate) fn new(config: Config, db: Db, stores: Stores, retained_spool_bytes: u64) -> Self {
         let limits = Arc::new(TransferLimits::new(&config, retained_spool_bytes));
         let slots = Arc::new(Semaphore::new(config.upload_concurrency));
         let download_slots = Arc::new(Semaphore::new(config.download_concurrency));
         Self {
             db,
-            telegram,
+            stores: Arc::new(stores),
             config: Arc::new(config),
             limits,
             upload_slots: slots,

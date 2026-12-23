@@ -1,6 +1,6 @@
 use super::download::exact_range_stream;
 use super::{DownloadStream, UploadReader};
-use crate::config::Config;
+use crate::config::TelegramConfig;
 use crate::model::{BlockRef, TelegramBackend};
 use anyhow::{Result, anyhow};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -132,22 +132,24 @@ struct FileInfo {
 }
 
 impl BotApiClient {
-    pub fn new(config: &Config) -> Result<Self> {
-        let client = Client::builder()
-            .pool_max_idle_per_host(
-                (config.upload_concurrency + config.download_concurrency).max(8),
-            )
-            .connect_timeout(Duration::from_secs(20))
-            .build()?;
+    pub fn new(config: &TelegramConfig) -> Result<Self> {
+        let mut builder = Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(config.pool_size)
+            .connect_timeout(Duration::from_secs(20));
+        if let Some(proxy) = &config.proxy_url {
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+        }
+        let client = builder.build()?;
         Ok(Self {
             token: config.bot_token.clone(),
             chat_id: config.chat_id,
-            api_url: config.telegram_api_url.clone(),
+            api_url: config.api_url.clone(),
             local_files_root: config
                 .local_bot_api
-                .then(|| config.local_bot_api_files_root.clone()),
+                .then(|| config.local_files_root.clone()),
             client,
-            timeout: Duration::from_secs(config.telegram_timeout_secs),
+            timeout: Duration::from_secs(config.timeout_secs),
         })
     }
 
@@ -566,6 +568,7 @@ impl From<UploadedDocument> for BlockRef {
             size: document.file_size,
             document_size: document.file_size,
             document_offset: 0,
+            storage_id: 0,
             chat_id: 0,
             message_id: document.message_id,
             backend: TelegramBackend::BotApi,

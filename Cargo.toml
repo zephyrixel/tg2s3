@@ -9,7 +9,7 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 futures-util = "0.3"
 grammers-client = { version = "0.10.0", default-features = false }
@@ -36,3 +36,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "fast-rng", "serde"] }
 url = "2"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

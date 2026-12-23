@@ -3,3 +3,6 @@
 .env
 /tmp
 /.claude
+config.toml
+telegram-api-id
+telegram-api-hash

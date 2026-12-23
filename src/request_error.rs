@@ -10,7 +10,6 @@ pub(crate) enum RequestError {
     EntityTooLarge,
     SlowDown,
     PreconditionFailed,
-    NotModified,
     BucketNotEmpty,
     EntityTooSmall,
     IncompleteBody,
@@ -21,7 +20,7 @@ pub(crate) enum RequestError {
     InvalidPartOrder,
     InvalidPart,
     InvalidRequest,
-    InvalidRange,
+    InvalidRange(i64),
     InvalidArgument,
     InvalidBucketName,
     MalformedXML,
@@ -34,7 +33,10 @@ pub(crate) enum RequestError {
 
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::InvalidRange(_) => f.write_str("InvalidRange"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 

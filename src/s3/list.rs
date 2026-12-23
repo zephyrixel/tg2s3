@@ -41,8 +41,8 @@ impl ListEncoding {
     }
 }
 
-pub(super) async fn list_buckets(engine: &Engine) -> Result<Response> {
-    let buckets = engine.list_buckets().await?;
+pub(super) async fn list_buckets(engine: &Engine, scope: Option<&str>) -> Result<Response> {
+    let buckets = engine.list_buckets(scope).await?;
     let response = ListAllMyBuckets {
         buckets: Buckets {
             bucket: buckets

@@ -1,8 +1,9 @@
+use crate::config::TelegramConfig;
 use crate::model::{BlockRef, TelegramBackend};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use futures_util::{Stream, future::BoxFuture};
-use std::{pin::Pin, sync::Arc};
+use std::{collections::HashMap, pin::Pin, sync::Arc};
 use tokio::io::AsyncRead;
 
 pub type UploadReader = Pin<Box<dyn AsyncRead + Send + Unpin + 'static>>;
@@ -58,4 +59,59 @@ pub(crate) trait BlockStore: Send + Sync {
         chat_id: i64,
         message_ids: &'a [i64],
     ) -> BoxFuture<'a, Result<()>>;
+}
+
+/// Writes follow the configured bucket. Reads and deletion follow the
+/// immutable store ID recorded on each block, even after a routing change.
+#[derive(Default)]
+pub(crate) struct Stores {
+    buckets: HashMap<String, i64>,
+    by_id: HashMap<i64, Store>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Store {
+    pub id: i64,
+    pub chat_id: i64,
+    pub chunk_size: usize,
+    pub client: SharedBlockStore,
+}
+
+impl Stores {
+    pub fn insert(
+        &mut self,
+        name: &str,
+        id: i64,
+        config: &TelegramConfig,
+        client: SharedBlockStore,
+    ) {
+        self.buckets.insert(name.to_owned(), id);
+        self.by_id.insert(
+            id,
+            Store {
+                id,
+                client,
+                chat_id: config.chat_id,
+                chunk_size: config.chunk_size,
+            },
+        );
+    }
+
+    pub fn is_single(&self) -> bool {
+        self.by_id.len() == 1
+    }
+
+    pub fn for_bucket(&self, bucket: &str) -> Result<&Store> {
+        let id = self.buckets.get(bucket).copied().unwrap_or(0);
+        self.by_id
+            .get(&id)
+            .ok_or_else(|| crate::request_error::RequestError::AccessDenied.into())
+    }
+
+    pub fn client(&self, id: i64) -> Result<&SharedBlockStore> {
+        self.by_id
+            .get(&id)
+            .map(|store| &store.client)
+            .ok_or_else(|| anyhow!("unknown Telegram storage ID {id}"))
+    }
 }

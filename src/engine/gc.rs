@@ -2,6 +2,7 @@ use super::{Engine, now};
 use crate::config::MAX_GC_LIMIT;
 use crate::model::{GarbageRecord, TelegramBackend};
 use anyhow::{Result, bail};
+use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -80,9 +81,13 @@ impl Engine {
         timestamp: i64,
     ) -> Result<usize> {
         let mut processed = 0;
-        let mut groups: Vec<(TelegramBackend, Vec<GarbageRecord>)> = Vec::new();
+        let mut groups = HashMap::<_, Vec<GarbageRecord>>::new();
         for candidate in candidates {
-            if let Err(error) = self.telegram.ensure_storage_chat(candidate.chat_id) {
+            if let Err(error) = self
+                .stores
+                .client(candidate.storage_id)?
+                .ensure_storage_chat(candidate.chat_id)
+            {
                 self.db
                     .gc_failure(candidate.block_id, &error.to_string(), timestamp + 300)
                     .await?;
@@ -96,17 +101,14 @@ impl Engine {
                 processed += 1;
                 continue;
             }
-            match groups
-                .iter_mut()
-                .find(|(backend, _)| *backend == candidate.backend)
-            {
-                Some((_, group)) => group.push(candidate),
-                None => groups.push((candidate.backend, vec![candidate])),
-            }
+            groups
+                .entry((candidate.storage_id, candidate.backend))
+                .or_default()
+                .push(candidate);
         }
-        for (backend, group) in groups {
+        for ((storage, backend), group) in groups {
             processed += self
-                .delete_candidate_group(backend, group, timestamp)
+                .delete_candidate_group(storage, backend, group, timestamp)
                 .await?;
         }
         Ok(processed)
@@ -114,6 +116,7 @@ impl Engine {
 
     async fn delete_candidate_group(
         &self,
+        storage: i64,
         backend: TelegramBackend,
         group: Vec<GarbageRecord>,
         timestamp: i64,
@@ -122,7 +125,8 @@ impl Engine {
             let message_ids: Vec<i64> = group.iter().map(|record| record.message_id).collect();
             // All candidates have been checked against the configured chat.
             match self
-                .telegram
+                .stores
+                .client(storage)?
                 .delete_messages(backend, group[0].chat_id, &message_ids)
                 .await
             {
@@ -150,7 +154,12 @@ impl Engine {
 
     async fn process_gc_candidate(&self, candidate: GarbageRecord, timestamp: i64) -> Result<()> {
         let block = candidate.as_block_ref();
-        match self.telegram.delete_message(&block).await {
+        match self
+            .stores
+            .client(block.storage_id)?
+            .delete_message(&block)
+            .await
+        {
             Ok(()) => self.db.gc_success(candidate.block_id).await?,
             Err(error) => {
                 self.db

@@ -1,6 +1,6 @@
 use super::target::Target;
 use super::xml::xml_response;
-use super::{AppState, empty_response, insert_header};
+use super::{Engine, empty_response, insert_header};
 use crate::model::{CorsConfiguration, CorsRule};
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
@@ -40,15 +40,23 @@ fn select_rule<'a>(
 }
 
 pub(super) async fn apply_cors(
-    state: &AppState,
+    state: &Engine,
     request: &Parts,
     mut response: Response,
 ) -> Response {
+    let preflight = request.method == Method::OPTIONS;
+    let vary = if preflight {
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+    } else {
+        "Origin"
+    };
+    response
+        .headers_mut()
+        .append(header::VARY, axum::http::HeaderValue::from_static(vary));
     let headers = &request.headers;
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return response;
     };
-    let preflight = request.method == Method::OPTIONS;
     let method = if preflight {
         headers
             .get(header::ACCESS_CONTROL_REQUEST_METHOD)
@@ -71,23 +79,18 @@ pub(super) async fn apply_cors(
             }
         }
     }
-    let Ok(target) = Target::parse(&request.uri, headers, state.public_host.as_deref()) else {
+    let Ok(target) = Target::parse(&request.uri, headers, state.config.public_host.as_deref())
+    else {
         return response;
     };
     let config = match target.bucket {
-        Some(bucket) => match state.engine.cors_override(&bucket).await {
+        Some(bucket) => match state.cors_override(&bucket).await {
             Ok(config) => config,
             Err(_) => return response,
         },
         None => None,
     };
-    let rules = &config.as_ref().unwrap_or(&state.cors).rules;
-    let vary = if preflight {
-        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
-    } else {
-        "Origin"
-    };
-    insert_header(response.headers_mut(), header::VARY, vary);
+    let rules = &config.as_ref().unwrap_or(&state.config.cors).rules;
     let Some(rule) = select_rule(rules, origin, method, &requested) else {
         if preflight {
             *response.status_mut() = StatusCode::FORBIDDEN;
@@ -128,17 +131,13 @@ pub(super) async fn apply_cors(
     response
 }
 
-pub(super) async fn get_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
-    state.engine.require_bucket(bucket).await?;
-    let configuration = state.engine.cors_override(bucket).await?;
-    xml_response(configuration.as_ref().unwrap_or(&state.cors))
+pub(super) async fn get_bucket_cors(state: &Engine, bucket: &str) -> Result<Response> {
+    state.require_bucket(bucket).await?;
+    let configuration = state.cors_override(bucket).await?;
+    xml_response(configuration.as_ref().unwrap_or(&state.config.cors))
 }
 
-pub(super) async fn put_bucket_cors(
-    state: &AppState,
-    bucket: &str,
-    body: Body,
-) -> Result<Response> {
+pub(super) async fn put_bucket_cors(state: &Engine, bucket: &str, body: Body) -> Result<Response> {
     let bytes = to_bytes(body, 1024 * 1024)
         .await
         .map_err(|_| RequestError::InvalidRequest)?;
@@ -167,11 +166,11 @@ pub(super) async fn put_bucket_cors(
             );
         }
     }
-    state.engine.set_cors(bucket, Some(&configuration)).await?;
+    state.set_cors(bucket, Some(&configuration)).await?;
     Ok(empty_response(StatusCode::OK))
 }
 
-pub(super) async fn delete_bucket_cors(state: &AppState, bucket: &str) -> Result<Response> {
-    state.engine.set_cors(bucket, None).await?;
+pub(super) async fn delete_bucket_cors(state: &Engine, bucket: &str) -> Result<Response> {
+    state.set_cors(bucket, None).await?;
     Ok(empty_response(StatusCode::NO_CONTENT))
 }

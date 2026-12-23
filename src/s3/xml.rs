@@ -35,6 +35,7 @@ pub(super) fn with_namespace(xml: &str) -> String {
 #[derive(Serialize)]
 #[serde(rename = "ListAllMyBucketsResult")]
 pub(super) struct ListAllMyBuckets {
+    #[serde(rename = "Buckets")]
     pub(super) buckets: Buckets,
 }
 

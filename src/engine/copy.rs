@@ -1,7 +1,8 @@
-use super::Engine;
+use super::{Engine, UploadInput, download::OpenRead};
 use crate::checksum::Checksums;
 use crate::limits::check_size;
 use crate::model::{ObjectCondition, ObjectHead, ObjectMetadata, PartRecord};
+use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
 use md5::{Digest, Md5};
@@ -10,15 +11,66 @@ use std::ops::Range;
 impl Engine {
     pub(crate) async fn copy_object(
         &self,
-        source: &ObjectHead,
+        (source_bucket, source_key, source): (&str, &str, &ObjectHead),
         bucket: &str,
         key: &str,
-        metadata: &ObjectMetadata,
+        mut metadata: ObjectMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectHead> {
-        self.db
-            .copy_object(source, bucket, key, metadata, condition)
-            .await
+        let destination = self.stores.for_bucket(bucket)?;
+        if source_bucket == bucket && source_key == key
+            || self.stores.is_single()
+            || !self
+                .db
+                .has_foreign_blocks(source.id, destination.id)
+                .await?
+        {
+            return self
+                .db
+                .copy_object(source, bucket, key, &metadata, condition)
+                .await;
+        }
+        self.require_bucket(bucket).await?;
+        check_size(Some(source.size), self.config.max_object_size)?;
+        ensure!(
+            condition.allows(self.db.etag(bucket, key).await?.as_deref()),
+            RequestError::PreconditionFailed
+        );
+        let read = self
+            .open_read(source_bucket, source_key, None, |head| {
+                ensure!(
+                    head.generation == source.generation,
+                    RequestError::PreconditionFailed
+                );
+                Ok(0..head.size)
+            })
+            .await?;
+        let algorithm = source.metadata.checksum.as_ref().map(|c| c.spec.algorithm);
+        let mut body = self.copy_input(read);
+        body.checksums.prepare(algorithm)?;
+        // A physical copy writes a new single-part representation.
+        metadata.part_count = None;
+        let object = self
+            .put_admitted(bucket, key, body, metadata, condition)
+            .await?;
+        Ok(ObjectHead {
+            id: object.id,
+            generation: object.generation,
+            size: object.size,
+            etag: object.etag,
+            metadata: object.metadata,
+            modified_at: object.modified_at,
+            part: None,
+        })
+    }
+
+    // The source stream owns the transfer permit. Never acquire another
+    // slot for the destination, even if only one active transfer is allowed.
+    fn copy_input(&self, read: OpenRead) -> UploadInput {
+        let range = &read.snapshot.range;
+        let size = range.end - range.start;
+        let stream = self.range_stream(read).map_err(anyhow::Error::from);
+        UploadInput::new(Box::pin(stream), Some(size))
     }
 
     pub(crate) async fn copy_part(
@@ -43,6 +95,18 @@ impl Engine {
         // even when only some ranges align with cached source parts.
         let algorithm =
             algorithm.or_else(|| head.metadata.checksum.as_ref().map(|c| c.spec.algorithm));
+
+        let destination = self.stores.for_bucket(bucket)?;
+        if read
+            .snapshot
+            .blocks
+            .iter()
+            .any(|block| block.storage_id != destination.id)
+        {
+            let mut body = self.copy_input(read);
+            body.checksums.prepare(algorithm)?;
+            return self.store_part(bucket, upload_id, part_number, body).await;
+        }
 
         // A matching source part already has the exact MD5 and checksum.
         // Arbitrary cuts need a bounded read to hash the bytes, never a send.

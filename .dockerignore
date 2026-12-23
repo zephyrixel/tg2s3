@@ -2,7 +2,6 @@
 .gitignore
 .env
 .env.*
-!.env.example
 Dockerfile*
 docker-compose*
 data/
@@ -12,3 +11,6 @@ target/
 *.sqlite3-wal
 telegram-bot-api-data/
 docker-compose.override.yml
+config.toml
+telegram-api-id
+telegram-api-hash

@@ -4,7 +4,7 @@ mod grammers;
 mod session;
 
 use crate::block_store::BlockStore;
-use crate::config::Config;
+use crate::config::TelegramConfig;
 use crate::model::{BlockRef, TelegramBackend};
 use anyhow::{Result, anyhow, bail};
 use futures_util::future::BoxFuture;
@@ -23,26 +23,17 @@ pub struct TelegramClient {
 }
 
 impl TelegramClient {
-    pub fn new(config: &Config) -> Result<Self> {
-        Ok(Self {
-            active_backend: config.telegram_backend,
-            chat_id: config.chat_id,
-            bot_api: BotApiClient::new(config)?,
-            grammers: None,
-        })
-    }
-
-    pub async fn connect(config: &Config, enable_grammers: bool) -> Result<Self> {
+    pub async fn connect(config: &TelegramConfig, enable_grammers: bool) -> Result<Self> {
         let grammers = if enable_grammers {
             Some(Arc::new(grammers::GrammersClient::connect(config).await?))
         } else {
             None
         };
-        if config.telegram_backend == TelegramBackend::Grammers && grammers.is_none() {
+        if config.backend == TelegramBackend::Grammers && grammers.is_none() {
             bail!("grammers backend was selected but could not be initialized");
         }
         Ok(Self {
-            active_backend: config.telegram_backend,
+            active_backend: config.backend,
             chat_id: config.chat_id,
             bot_api: BotApiClient::new(config)?,
             grammers,

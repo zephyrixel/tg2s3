@@ -1,9 +1,12 @@
+use crate::block_store::Stores;
 use crate::config::Config;
 use crate::db::Db;
 use crate::engine::{Engine, StorageInspection};
 use crate::model::TelegramBackend;
 use crate::telegram::TelegramClient;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub async fn inspect(config: &Config) -> Result<StorageInspection> {
     Ok(StorageInspection {
@@ -16,10 +19,7 @@ pub async fn prepare(config: Config) -> Result<Engine> {
     tracing::info!(
         data_dir = %config.data_dir.display(),
         database = %config.db_path.display(),
-        buckets = ?config.init_buckets,
-        local_bot_api = config.local_bot_api,
-        telegram_backend = %config.telegram_backend,
-        chunk_size = config.chunk_size,
+        buckets = ?config.buckets.keys(),
         upload_concurrency = config.upload_concurrency,
         download_concurrency = config.download_concurrency,
         max_object_size = config.max_object_size,
@@ -37,20 +37,45 @@ pub async fn prepare(config: Config) -> Result<Engine> {
         );
     }
     db.verify_integrity().await?;
-    let enable_grammers = config.telegram_backend == TelegramBackend::Grammers
-        || db.has_backend(TelegramBackend::Grammers).await?;
-    let telegram = TelegramClient::connect(&config, enable_grammers).await?;
-    let check = telegram.verify().await?;
-    db.bind_storage(check.bot_id, config.chat_id, config.adopt_legacy_storage)
-        .await?;
-    tracing::info!(chat = %check.title, kind = %check.kind, "Telegram storage chat verified");
-    for bucket in &config.init_buckets {
+    let stores = connect_stores(&config, &db).await?;
+    for bucket in config.buckets.keys() {
         db.create_bucket(bucket).await?;
     }
-    Ok(Engine::new(
-        config,
-        db,
-        std::sync::Arc::new(telegram),
-        retained_spool_bytes,
-    ))
+    Ok(Engine::new(config, db, stores, retained_spool_bytes))
+}
+
+async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
+    let mut required: HashMap<_, _> = db.required_stores().await?.into_iter().collect();
+    let mut identities = Vec::new();
+    let mut clients = Vec::new();
+    for (name, settings) in config.storages() {
+        let has_grammers = required.remove(name).unwrap_or(false);
+        let client = TelegramClient::connect(
+            settings,
+            has_grammers || settings.backend == TelegramBackend::Grammers,
+        )
+        .await
+        .with_context(|| format!("connect Telegram storage {name:?}"))?;
+        let check = client
+            .verify()
+            .await
+            .with_context(|| format!("verify Telegram storage {name:?}"))?;
+        tracing::info!(storage = name, chat = %check.title, backend = %settings.backend,
+            chunk_size = settings.chunk_size, "Telegram storage verified");
+        identities.push((name, check.bot_id, settings.chat_id));
+        clients.push((name, settings, Arc::new(client)));
+    }
+    ensure!(
+        required.is_empty(),
+        "restore Telegram settings for referenced storages {:?} (empty name is global)",
+        required.keys()
+    );
+    let ids = db
+        .bind_stores(&identities, config.adopt_legacy_storage)
+        .await?;
+    let mut stores = Stores::default();
+    for ((name, settings, client), id) in clients.into_iter().zip(ids) {
+        stores.insert(name, id, settings, client);
+    }
+    Ok(stores)
 }

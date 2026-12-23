@@ -1,4 +1,4 @@
-use crate::block_store::{DownloadStream, SharedBlockStore};
+use crate::block_store::{DownloadStream, Stores};
 use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
 use crate::model::BlockRef;
 use bytes::Bytes;
@@ -18,7 +18,7 @@ struct ActiveBlock {
 }
 
 struct Download {
-    telegram: SharedBlockStore,
+    stores: Arc<Stores>,
     slots: Arc<Semaphore>,
     range: Range<i64>,
     limits: Arc<TransferLimits>,
@@ -32,7 +32,7 @@ struct Download {
 /// Only intersecting blocks are passed in. Each backend stream owns one slot
 /// and releases it on EOF, failure, or cancellation by the HTTP client.
 pub(crate) fn range_stream(
-    telegram: SharedBlockStore,
+    stores: Arc<Stores>,
     slots: Arc<Semaphore>,
     blocks: Vec<BlockRef>,
     pin: Arc<HashSet<i64>>,
@@ -41,7 +41,7 @@ pub(crate) fn range_stream(
     limits: Arc<TransferLimits>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let state = Download {
-        telegram,
+        stores,
         slots,
         range,
         limits,
@@ -93,7 +93,7 @@ impl Download {
             .acquire_owned()
             .await
             .map_err(io::Error::other)?;
-        open_block(self.telegram.clone(), block, self.range.clone(), slot)
+        open_block(self.stores.clone(), block, self.range.clone(), slot)
             .await
             .map(Some)
     }
@@ -108,20 +108,22 @@ impl Download {
             return;
         };
         let block = self.blocks.next().expect("next block exists");
-        let open = open_block(self.telegram.clone(), block, self.range.clone(), slot);
+        let open = open_block(self.stores.clone(), block, self.range.clone(), slot);
         self.ahead = Some(AbortOnDropHandle::new(tokio::spawn(open)));
     }
 }
 
 async fn open_block(
-    telegram: SharedBlockStore,
+    stores: Arc<Stores>,
     block: BlockRef,
     range: Range<i64>,
     slot: OwnedSemaphorePermit,
 ) -> io::Result<ActiveBlock> {
     let start = range.start.max(block.offset) - block.offset;
     let end = range.end.min(block.offset + block.size) - block.offset;
-    let stream = telegram
+    let stream = stores
+        .client(block.storage_id)
+        .map_err(io::Error::other)?
         .download_stream(
             &block,
             block.document_offset + start,

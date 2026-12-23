@@ -1,8 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use tg2s3::auth::SigV4;
+use std::path::PathBuf;
 use tg2s3::bootstrap;
-use tg2s3::config::{Config, ConfigArgs};
+use tg2s3::config::Config;
 use tg2s3::s3;
 use tracing_subscriber::EnvFilter;
 
@@ -12,8 +12,12 @@ use tracing_subscriber::EnvFilter;
     about = "S3-compatible object storage backed by Telegram"
 )]
 struct Cli {
-    #[command(flatten)]
-    config: ConfigArgs,
+    /// Path to the TOML configuration.
+    #[arg(short, long, global = true, default_value = "config.toml")]
+    config: PathBuf,
+    /// Bind a legacy catalog after verifying its original bot and chat.
+    #[arg(long, global = true)]
+    adopt_legacy_storage: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -33,14 +37,19 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut config = Config::load(&cli.config)?;
+    config.adopt_legacy_storage = cli.adopt_legacy_storage;
+    if !matches!(cli.command, Command::Inspect) {
+        config.require_telegram()?;
+    }
+    if matches!(cli.command, Command::Serve) {
+        config.require_access()?;
+    }
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(EnvFilter::try_new(&config.log)?)
         .with_target(false)
         .init();
-    let cli = Cli::parse();
-    let requires_telegram = !matches!(cli.command, Command::Inspect);
-    let requires_auth = matches!(cli.command, Command::Serve);
-    let config = cli.config.into_config(requires_telegram, requires_auth)?;
     match cli.command {
         Command::Serve => serve(config).await,
         Command::Init | Command::Doctor | Command::Inspect => {
@@ -76,19 +85,8 @@ async fn main() -> Result<()> {
 
 async fn serve(config: Config) -> Result<()> {
     let listen = config.listen;
-    let engine = bootstrap::prepare(config.clone()).await?;
-    let auth = SigV4 {
-        access_key: config.access_key,
-        secret_key: config.secret_key,
-        region: config.region,
-        allow_anonymous: config.allow_anonymous,
-    };
-    let app = s3::router(s3::AppState {
-        engine: engine.clone(),
-        auth,
-        public_host: config.public_host,
-        cors: config.cors,
-    });
+    let engine = bootstrap::prepare(config).await?;
+    let app = s3::router(engine.clone());
     tokio::spawn(engine.run_background_gc());
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "S3 endpoint listening");

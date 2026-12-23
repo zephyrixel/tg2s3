@@ -1,7 +1,7 @@
 use super::download::exact_range_stream;
 use super::{ChatCheck, StoredDocument};
 use super::{DownloadStream, UploadReader};
-use crate::config::Config;
+use crate::config::TelegramConfig;
 use crate::model::TelegramBackend;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
@@ -27,15 +27,15 @@ pub struct GrammersClient {
 }
 
 impl GrammersClient {
-    pub async fn connect(config: &Config) -> Result<Self> {
+    pub async fn connect(config: &TelegramConfig) -> Result<Self> {
         let expected_bot_id = bot_id_from_token(&config.bot_token)?;
         let api_id = config
             .grammers_api_id
-            .ok_or_else(|| anyhow!("TG2S3_TELEGRAM_API_ID is required for grammers"))?;
+            .ok_or_else(|| anyhow!("grammers.api_id is required for grammers"))?;
         let api_hash = config
             .grammers_api_hash
             .as_deref()
-            .ok_or_else(|| anyhow!("TG2S3_TELEGRAM_API_HASH is required for grammers"))?;
+            .ok_or_else(|| anyhow!("grammers.api_hash is required for grammers"))?;
         let session = Arc::new(
             SqlxSession::open(&config.grammers_session_path)
                 .await
@@ -94,7 +94,7 @@ impl GrammersClient {
             bail!("grammers storage peer must be a channel or supergroup");
         };
         if channel.id().bot_api_dialog_id() != Some(self.chat_id) {
-            bail!("grammers storage peer does not match TG2S3_CHAT_ID");
+            bail!("grammers storage peer does not match telegram.chat_id");
         }
         let me = self.client.get_me().await.map_err(invocation_error)?;
         let permissions = self
@@ -278,7 +278,7 @@ impl GrammersClient {
     }
 }
 
-async fn resolve_storage_peer(client: &Client, config: &Config) -> Result<PeerRef> {
+async fn resolve_storage_peer(client: &Client, config: &TelegramConfig) -> Result<PeerRef> {
     let peer = if let Some(username) = &config.grammers_chat_username {
         client
             .resolve_username(username)
@@ -306,7 +306,7 @@ async fn resolve_storage_peer(client: &Client, config: &Config) -> Result<PeerRe
         bail!("grammers storage peer must be a channel or supergroup");
     };
     if channel.id().bot_api_dialog_id() != Some(config.chat_id) {
-        bail!("grammers storage peer does not match TG2S3_CHAT_ID");
+        bail!("grammers storage peer does not match telegram.chat_id");
     }
     channel
         .to_ref()
@@ -324,5 +324,5 @@ fn bot_id_from_token(token: &str) -> Result<i64> {
         .split_once(':')
         .and_then(|(id, _)| id.parse().ok())
         .filter(|id: &i64| *id > 0)
-        .ok_or_else(|| anyhow!("TG2S3_BOT_TOKEN must start with a numeric bot id"))
+        .ok_or_else(|| anyhow!("telegram.bot_token must start with a numeric bot id"))
 }

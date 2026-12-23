@@ -55,7 +55,7 @@ impl Engine {
             blocks, pin, range, ..
         } = read.snapshot;
         crate::transfer::range_stream(
-            self.telegram.clone(),
+            self.stores.clone(),
             self.download_slots.clone(),
             blocks,
             pin,

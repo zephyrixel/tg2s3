@@ -4,22 +4,23 @@ use anyhow::Result;
 
 impl Engine {
     pub(crate) fn region(&self) -> &str {
-        &self.config.region
+        &self.config.auth.region
     }
 
     pub(crate) fn bucket_location(&self) -> &str {
-        if self.config.region == "us-east-1" {
+        if self.config.auth.region == "us-east-1" {
             ""
         } else {
-            &self.config.region
+            &self.config.auth.region
         }
     }
 
-    pub(crate) async fn list_buckets(&self) -> Result<Vec<BucketRecord>> {
-        self.db.list_buckets().await
+    pub(crate) async fn list_buckets(&self, scope: Option<&str>) -> Result<Vec<BucketRecord>> {
+        self.db.list_buckets(scope).await
     }
 
     pub(crate) async fn create_bucket(&self, bucket: &str) -> Result<()> {
+        self.stores.for_bucket(bucket)?;
         self.db.create_bucket(bucket).await?;
         Ok(())
     }

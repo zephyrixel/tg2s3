@@ -153,7 +153,7 @@ impl Db {
         let mut rows = sqlx::query(
             "SELECT b.id, pb.ordinal, pb.byte_offset, pb.size, b.chat_id, b.message_id,
                     b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
-                    pb.part_number, pb.document_offset, b.size AS document_size
+                    pb.part_number, pb.document_offset, b.size AS document_size, b.storage_id
              FROM multipart_part_blocks pb JOIN telegram_blocks b ON b.id = pb.block_id
              WHERE pb.upload_id = ?1 AND pb.part_number IN (SELECT value FROM json_each(?2))
              ORDER BY pb.part_number, pb.ordinal",
