@@ -374,8 +374,11 @@ direct/DNS-only S3 endpoint.
 The implemented surface includes bucket/object CRUD, ListObjects and
 ListObjectsV2, metadata, conditional requests, Range GET, CopyObject,
 DeleteObjects, multipart upload, SigV4, presigned URLs, CORS, and path-style
-routing. `healthz` is a liveness endpoint and `readyz` verifies SQLite
-readiness. Both `/bucket` and `/bucket/` address the bucket. Additional
+routing. Set `s3.public_host = "s3.example.com"` for virtual-hosted requests
+to `bucket.s3.example.com`. Include any configured non-default port in the Host header.
+Plain GET and HEAD requests to `/healthz` and `/readyz` on the service host
+check liveness and SQLite readiness. On bucket hosts these paths refer to
+objects. Both `/bucket` and `/bucket/` address the bucket. Additional
 slashes in object keys are preserved.
 
 Object and multipart listings support `encoding-type=url`. Signed GET and HEAD

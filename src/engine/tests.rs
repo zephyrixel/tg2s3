@@ -586,7 +586,13 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .await?;
     assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(cached.headers()["etag"], tag);
-    assert_eq!(cached.headers()["vary"], "Origin");
+    let vary = cached
+        .headers()
+        .get_all("vary")
+        .iter()
+        .flat_map(|v| v.to_str().unwrap().split(',').map(str::trim))
+        .collect::<Vec<_>>();
+    assert!(vary.contains(&"Origin") && vary.contains(&"X-Amz-Checksum-Mode"));
     assert!(cached.bytes().await?.is_empty());
     let invalid = client
         .get(&endpoint)

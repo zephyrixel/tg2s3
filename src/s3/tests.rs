@@ -222,7 +222,12 @@ fn rejects_invalid_utf8_paths_as_client_errors() -> Result<()> {
 async fn public_revalidation_respects_prefixes_and_never_retries_bad_signatures() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = crate::config::Config::parse(
-        "buckets.photos.public_prefixes = ['img/']\nbuckets.photos.public_max_age = 60",
+        r#"
+        s3.public_host = "s3.example.com"
+        [buckets.photos]
+        public_prefixes = ["img/"]
+        public_max_age = 60
+        "#,
         dir.path(),
     )?;
     let db = crate::db::Db::open(&config.db_path).await?;
@@ -242,6 +247,10 @@ async fn public_revalidation_respects_prefixes_and_never_retries_bad_signatures(
     let send = |request: http::request::Builder| {
         handle(State(engine.clone()), request.body(Body::empty()).unwrap())
     };
+    let hosted =
+        |path: &str| Request::head(path).header(header::HOST, "photos.S3.EXAMPLE.COM:9000");
+    assert_eq!(send(hosted("/img/a")).await.status(), StatusCode::OK);
+    assert_eq!(send(Request::get("/readyz")).await.status(), StatusCode::OK);
     let response =
         send(Request::get("/photos/img/a?v=1").header(header::IF_NONE_MATCH, "\"tag\"")).await;
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
@@ -252,6 +261,7 @@ async fn public_revalidation_respects_prefixes_and_never_retries_bad_signatures(
     assert_eq!(response.headers()[header::ETAG], "\"tag\"");
     assert!(to_bytes(response.into_body(), 0).await?.is_empty());
     for request in [
+        hosted("/readyz"),
         Request::get("/photos/"),
         Request::head("/photos/img-old/a"),
         Request::put("/photos/img/a"),

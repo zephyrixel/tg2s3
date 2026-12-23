@@ -9,7 +9,6 @@ use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::Response;
-use axum::routing::get;
 use quick_xml::se::to_string;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -36,8 +35,6 @@ mod xml;
 
 pub fn router(state: Engine) -> axum::Router {
     axum::Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
         .fallback(handle)
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {
@@ -51,11 +48,7 @@ pub fn router(state: Engine) -> axum::Router {
         .with_state(Arc::new(state))
 }
 
-async fn healthz() -> Response {
-    empty_response(StatusCode::OK)
-}
-
-async fn readyz(State(state): State<Arc<Engine>>) -> Response {
+async fn readyz(state: &Engine) -> Response {
     match state.ready().await {
         Ok(()) => empty_response(StatusCode::OK),
         Err(error) => {
@@ -67,6 +60,20 @@ async fn readyz(State(state): State<Arc<Engine>>) -> Response {
 
 async fn handle(State(state): State<Arc<Engine>>, request: Request<Body>) -> Response {
     let (parts, mut body) = request.into_parts();
+    // Probe paths can also be object keys on bucket hosts.
+    if matches!(parts.uri.path(), "/healthz" | "/readyz")
+        && matches!(parts.method, Method::GET | Method::HEAD)
+        && parts.uri.query().is_none()
+        && !parts.headers.contains_key(header::AUTHORIZATION)
+        && target::Target::virtual_bucket(&parts.headers, state.config.public_host.as_deref())
+            .is_none()
+    {
+        return if parts.uri.path() == "/readyz" {
+            readyz(&state).await
+        } else {
+            empty_response(StatusCode::OK)
+        };
+    }
     let request_id = Uuid::new_v4().simple().to_string();
     let request_uri = &parts.uri;
     let request_headers = &parts.headers;

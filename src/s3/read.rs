@@ -109,6 +109,10 @@ impl<'a> ReadRequest<'a> {
             header::LAST_MODIFIED,
             &httpdate::fmt_http_date(modified_at(object)),
         );
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static("Authorization, X-Amz-Checksum-Mode"),
+        );
         let metadata = &object.metadata;
         if let Some(value) = &metadata.expires {
             insert_header(&mut headers, header::EXPIRES, value);

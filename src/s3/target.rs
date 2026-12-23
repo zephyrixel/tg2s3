@@ -8,30 +8,30 @@ pub(super) struct Target {
 }
 
 impl Target {
+    // Match the DNS suffix without changing the bucket's spelling or the
+    // original Host header used when verifying the signature.
+    pub(super) fn virtual_bucket<'a>(
+        headers: &'a HeaderMap,
+        public_host: Option<&str>,
+    ) -> Option<&'a str> {
+        let suffix = public_host?;
+        let host = headers.get(header::HOST)?.to_str().ok()?;
+        let host = match host.rsplit_once(':') {
+            Some((name, port)) if !suffix.contains(':') && port.parse::<u16>().is_ok() => name,
+            _ => host,
+        };
+        let (prefix, domain) = host.split_at_checked(host.len().checked_sub(suffix.len())?)?;
+        let bucket = prefix.strip_suffix('.')?;
+        (!bucket.is_empty() && domain.eq_ignore_ascii_case(suffix)).then_some(bucket)
+    }
+
     pub(super) fn parse(uri: &Uri, headers: &HeaderMap, public_host: Option<&str>) -> Result<Self> {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
         let path = uri.path().strip_prefix('/').unwrap_or(uri.path());
-        if let Some(public_host) = public_host {
-            let public_host = public_host.trim_end_matches('/');
-            if host != public_host {
-                let bucket = host
-                    .strip_suffix(public_host)
-                    .and_then(|prefix| prefix.strip_suffix('.'))
-                    .unwrap_or_default();
-                if !bucket.is_empty() {
-                    return Ok(Self {
-                        bucket: Some(bucket.to_string()),
-                        key: if path.is_empty() {
-                            None
-                        } else {
-                            Some(decode_path(path)?)
-                        },
-                    });
-                }
-            }
+        if let Some(bucket) = Self::virtual_bucket(headers, public_host) {
+            return Ok(Self {
+                bucket: Some(bucket.to_string()),
+                key: (!path.is_empty()).then(|| decode_path(path)).transpose()?,
+            });
         }
         if path.is_empty() {
             return Ok(Self {
