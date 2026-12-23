@@ -45,8 +45,9 @@ pub(super) async fn dispatch(
     let streamed = *method == Method::PUT && target.key.is_some() && copy_source.is_none();
     let copy_object_request = copy_source.is_some() && resource == Resource::Base;
     if copy_source.is_some() && (*method != Method::PUT || target.key.is_none())
-        || headers.contains_key("x-amz-checksum-algorithm") && !init && !copy_object_request
-        || headers.contains_key("x-amz-checksum-type") && !init && !completion
+        || headers.contains_key("x-amz-checksum-algorithm")
+            && !(streamed || init || copy_object_request)
+        || headers.contains_key("x-amz-checksum-type") && !(streamed || init || completion)
         || headers.contains_key("x-amz-copy-source-range")
             && !(copy_source.is_some() && matches!(resource, Resource::Upload(_)))
     {

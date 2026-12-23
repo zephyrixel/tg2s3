@@ -370,14 +370,16 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert!(spools.next_entry().await?.is_none());
 
     let data = b"hello telegram storage";
+    let mut source = UploadInput::new(
+        write_bytes(Bytes::from_static(data)),
+        Some(data.len() as i64),
+    );
+    source.checksums.select(crate::checksum::Algorithm::Crc32)?;
     let object = engine
         .put_object(
             "bucket",
             "file",
-            UploadInput::new(
-                write_bytes(Bytes::copy_from_slice(data)),
-                Some(data.len() as i64),
-            ),
+            source,
             ObjectMetadata::default(),
             ObjectCondition::default(),
         )
@@ -834,19 +836,19 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .await?;
     let part_etag = format!("{:x}", <md5::Md5 as md5::Digest>::digest(b"telegram"));
     assert!(copy.contains(&part_etag));
+    assert!(copy.contains("<ChecksumCRC32>"));
     // Upload a second part that the completion below does not reference: S3
     // allows completing with a subset, and the unused part must be reclaimed.
-    assert_eq!(
-        client
-            .put(format!(
-                "{multipart_base}?partNumber=2&uploadId={upload_id}"
-            ))
-            .body("extra-part")
-            .send()
-            .await?
-            .status(),
-        reqwest::StatusCode::OK
-    );
+    let extra = client
+        .put(format!(
+            "{multipart_base}?partNumber=2&uploadId={upload_id}"
+        ))
+        .body("extra-part")
+        .send()
+        .await?
+        .error_for_status()?;
+    let extra_etag = extra.headers()["etag"].to_str()?;
+    let extra_crc = extra.headers()["x-amz-checksum-crc32"].to_str()?;
     assert_eq!(
         client
             .put(&multipart_base)
@@ -879,6 +881,17 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
     );
     let complete_url = format!("{multipart_base}?uploadId={upload_id}");
+    // An inferred composite checksum also requires consecutive part numbers.
+    let gap = client
+        .post(&complete_url)
+        .body(format!(
+            "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>{extra_etag}</ETag>\
+         <ChecksumCRC32>{extra_crc}</ChecksumCRC32></Part></CompleteMultipartUpload>"
+        ))
+        .send()
+        .await?;
+    assert_eq!(gap.status(), StatusCode::BAD_REQUEST);
+    assert!(gap.text().await?.contains("<Code>InvalidPartOrder</Code>"));
     for (header, value) in [("if-none-match", "*"), ("if-match", "\"stale\"")] {
         let response = client
             .post(&complete_url)

@@ -1,5 +1,5 @@
 use super::{Engine, MAX_MULTIPART_PARTS, UploadInput};
-use crate::checksum::ChecksumSpec;
+use crate::checksum::{Algorithm, ChecksumSpec};
 use crate::limits::check_size;
 use crate::model::{
     MultipartPage, MultipartSearch, ObjectMetadata, PartListing, PartRecord, UploadRecord,
@@ -48,9 +48,10 @@ impl Engine {
         part_number: i32,
         mut body: UploadInput,
     ) -> Result<PartRecord> {
-        check_part_number(part_number)?;
-        let spec = self.require_upload(bucket, key, upload_id).await?;
-        body.checksums.prepare(spec.map(|s| s.algorithm))?;
+        let algorithm = self
+            .part_algorithm(bucket, key, upload_id, part_number)
+            .await?;
+        body.checksums.prepare(algorithm)?;
         check_size(body.length, self.config.max_object_size)?;
         let _permit = self.limits.admission.acquire().await?;
         self.store_part(upload_id, part_number, body).await
@@ -175,6 +176,21 @@ impl Engine {
         Ok(page)
     }
 
+    pub(super) async fn part_algorithm(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload: &str,
+        number: i32,
+    ) -> Result<Option<Algorithm>> {
+        ensure!(
+            (1..=MAX_MULTIPART_PARTS as i32).contains(&number),
+            RequestError::InvalidArgument
+        );
+        self.require_bucket(bucket).await?;
+        self.db.part_algorithm(bucket, key, upload, number).await
+    }
+
     pub(super) async fn require_upload(
         &self,
         bucket: &str,
@@ -211,12 +227,4 @@ fn upload_id_timestamp(id: &str) -> Option<i64> {
         return None;
     }
     i64::from_str_radix(seconds, 16).ok()
-}
-
-pub(super) fn check_part_number(number: i32) -> Result<()> {
-    ensure!(
-        (1..=MAX_MULTIPART_PARTS as i32).contains(&number),
-        RequestError::InvalidArgument
-    );
-    Ok(())
 }

@@ -216,14 +216,20 @@ impl Checksums {
         self.extra.first().map(|item| item.0)
     }
 
-    pub fn prepare(&mut self, algorithm: Option<Algorithm>) -> Result<()> {
+    pub fn select(&mut self, algorithm: Algorithm) -> Result<()> {
         if let Some(requested) = self.algorithm() {
-            if algorithm.is_some_and(|a| a != requested) {
-                bail!(RequestError::InvalidRequest);
-            }
+            ensure!(requested == algorithm, RequestError::InvalidRequest);
         } else {
-            self.add(algorithm.unwrap_or(Algorithm::Crc64nvme), Expected::Compute);
+            self.add(algorithm, Expected::Compute);
         }
+        Ok(())
+    }
+
+    pub fn prepare(&mut self, algorithm: Option<Algorithm>) -> Result<()> {
+        let selected = algorithm
+            .or_else(|| self.algorithm())
+            .unwrap_or(Algorithm::Crc64nvme);
+        self.select(selected)?;
         self.prepare_signature();
         Ok(())
     }

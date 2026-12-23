@@ -1,4 +1,4 @@
-use super::{Engine, multipart::check_part_number};
+use super::Engine;
 use crate::checksum::Checksums;
 use crate::limits::check_size;
 use crate::model::{ObjectCondition, ObjectHead, ObjectMetadata, PartRecord};
@@ -30,15 +30,19 @@ impl Engine {
         source: (&str, &str),
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<PartRecord> {
-        check_part_number(part_number)?;
-        let spec = self.require_upload(bucket, key, upload_id).await?;
-        let algorithm = spec.map(|s| s.algorithm);
+        let algorithm = self
+            .part_algorithm(bucket, key, upload_id, part_number)
+            .await?;
         let mut read = self.open_read(source.0, source.1, None, select).await?;
         let range = read.snapshot.range.clone();
         let size = range.end - range.start;
         check_size(Some(size), self.config.max_object_size)?;
         let head = &read.snapshot.head;
         let generation = head.generation.clone();
+        // Concurrent copies of the same source must choose the same algorithm
+        // even when only some ranges align with cached source parts.
+        let algorithm =
+            algorithm.or_else(|| head.metadata.checksum.as_ref().map(|c| c.spec.algorithm));
 
         // A matching source part already has the exact MD5 and checksum.
         // Arbitrary cuts need a bounded read to hash the bytes, never a send.

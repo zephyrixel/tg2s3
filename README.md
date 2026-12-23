@@ -260,13 +260,18 @@ PUT and UploadPart verify `Content-MD5`, signed SHA-256 payloads and one
 additional checksum (CRC32, CRC32C, CRC64NVME, SHA-1 or SHA-256). Both signed
 SigV4 chunks and unsigned `aws-chunked` uploads with a checksum trailer are
 supported. Framing is removed as the body arrives. A bad digest, signature
-or decoded length prevents publication. New uploads default to CRC64NVME
-when the client supplies no checksum algorithm.
+or decoded length prevents publication. A PUT can also request a
+server-computed checksum with `x-amz-checksum-algorithm`. Ordinary uploads
+default to CRC64NVME.
 
 Multipart completion combines stored part digests without reading Telegram.
 `FULL_OBJECT` supports CRC32, CRC32C and CRC64NVME. `COMPOSITE` supports
-CRC32, CRC32C, SHA-1 and SHA-256. Use consecutive part numbers starting at
-1 when requesting a checksum at initiation. GET and HEAD accept
+CRC32, CRC32C, SHA-1 and SHA-256. All parts must use the same algorithm.
+Declare it at initiation when combining different sources in parallel.
+Otherwise, new parts reuse the algorithm of an existing part, and range
+copies can inherit the source object's algorithm. Use consecutive part
+numbers starting at 1 for composite or explicitly checksummed uploads.
+GET and HEAD accept
 `x-amz-checksum-mode: ENABLED` and `partNumber`. Use `GetObjectAttributes`
 for the stored checksum, size, ETag, storage class and paginated part details.
 

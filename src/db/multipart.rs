@@ -1,4 +1,4 @@
-use crate::checksum::{Checksum, ChecksumSpec};
+use crate::checksum::{Algorithm, Checksum, ChecksumSpec};
 use crate::model::{
     MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord, UploadListing,
     UploadRecord, key_successor,
@@ -47,6 +47,33 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         row.map(upload_from_row).transpose()
+    }
+
+    /// An initiation directive wins. Otherwise reuse an existing sibling's
+    /// algorithm, excluding the part being replaced and pre-migration rows.
+    pub(crate) async fn part_algorithm(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload: &str,
+        number: i32,
+    ) -> Result<Option<Algorithm>> {
+        let spec = sqlx::query_scalar::<_, Option<Json<ChecksumSpec>>>(
+            "SELECT coalesce(json_extract(u.metadata_json, '$.checksum_spec'), (
+                 SELECT json_extract(p.checksum_json, '$.spec') FROM multipart_parts p
+                 WHERE p.upload_id = u.upload_id AND p.part_number <> ?4
+                   AND p.checksum_json IS NOT NULL ORDER BY p.part_number LIMIT 1
+             )) FROM multipart_uploads u
+             WHERE u.upload_id = ?1 AND u.bucket = ?2 AND u.object_key = ?3 AND u.kind = 'multipart'",
+        )
+        .bind(upload)
+        .bind(bucket)
+        .bind(key)
+        .bind(number)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(RequestError::NoSuchUpload)?;
+        Ok(spec.map(|Json(s)| s.algorithm))
     }
 
     pub(crate) async fn part_page(

@@ -1,6 +1,9 @@
-use super::{chunked, headers::single};
+use super::{
+    chunked,
+    headers::{checksum_kind, single},
+};
 use crate::auth::ChunkVerifier;
-use crate::checksum::{Algorithm, Checksums, Expected};
+use crate::checksum::{Algorithm, Checksums, Expected, Kind};
 use crate::engine::{UploadInput, WriteStream};
 use crate::request_error::RequestError;
 use anyhow::{Result, bail, ensure};
@@ -55,7 +58,16 @@ pub(super) fn upload_input(
         );
         (stream, length(headers, "content-length")?)
     };
-    check_algorithm(headers, &checksums)?;
+    check_sdk_algorithm(headers, &checksums)?;
+    // Some clients request a server-computed checksum even on a single
+    // PUT. A supplied digest or trailer must still use that same algorithm.
+    if let Some(name) = single(headers, "x-amz-checksum-algorithm")? {
+        checksums.select(Algorithm::parse(name)?)?;
+    }
+    ensure!(
+        checksum_kind(headers)? != Some(Kind::Composite),
+        RequestError::InvalidRequest
+    );
     Ok(UploadInput {
         stream,
         length,
@@ -75,7 +87,7 @@ pub(super) async fn verify_control(
     }
     let checks = checksums(headers, completion)?;
     if !completion {
-        check_algorithm(headers, &checks)?;
+        check_sdk_algorithm(headers, &checks)?;
     }
     if checks.md5.is_none() && checks.signed.is_none() && checks.algorithm().is_none() {
         return Ok(body);
@@ -87,7 +99,7 @@ pub(super) async fn verify_control(
     Ok(Body::from(bytes))
 }
 
-fn check_algorithm(headers: &HeaderMap, checks: &Checksums) -> Result<()> {
+fn check_sdk_algorithm(headers: &HeaderMap, checks: &Checksums) -> Result<()> {
     if let Some(name) = single(headers, "x-amz-sdk-checksum-algorithm")? {
         ensure!(
             Some(Algorithm::parse(name)?) == checks.algorithm(),

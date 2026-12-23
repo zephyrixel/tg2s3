@@ -1,5 +1,5 @@
 use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART};
-use crate::checksum::{Checksum, ChecksumSpec};
+use crate::checksum::{Checksum, ChecksumSpec, Kind};
 use crate::model::{
     CompletionRequest, MultipartCompletion, ObjectCondition, PartRecord, normalize_etag,
 };
@@ -7,6 +7,14 @@ use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use md5::{Digest, Md5};
 use sha2::Sha256;
+
+impl CompletionRequest {
+    fn has_checksums(&self) -> bool {
+        self.checksum.is_some()
+            || self.kind.is_some()
+            || self.parts.iter().any(|part| part.checksum.is_some())
+    }
+}
 
 impl Engine {
     pub async fn complete_multipart(
@@ -29,11 +37,7 @@ impl Engine {
             bail!(RequestError::InvalidPartOrder);
         }
         // Keep existing receipt fingerprints for pre-checksum completions.
-        let fingerprint = if request.checksum.is_none()
-            && request.kind.is_none()
-            && request.size.is_none()
-            && requested.iter().all(|part| part.checksum.is_none())
-        {
+        let fingerprint = if request.size.is_none() && !request.has_checksums() {
             let simple: Vec<_> = requested.iter().map(|p| (p.number, &p.etag)).collect();
             serde_json::to_vec(&(simple, &condition.if_match, &condition.if_none_match))?
         } else {
@@ -86,9 +90,6 @@ impl Engine {
         let mut total_size = 0_i64;
         let mut composite = Md5::new();
         for (index, item) in requested.iter().enumerate() {
-            if spec.is_some() && item.number != index as i32 + 1 {
-                bail!(RequestError::InvalidPartOrder);
-            }
             let part = stored
                 .find(|part| part.part_number == item.number)
                 .ok_or_else(|| anyhow!(RequestError::InvalidPart))?;
@@ -151,28 +152,33 @@ fn completion_checksum(
     request: &CompletionRequest,
     parts: &[PartRecord],
 ) -> Result<Option<Checksum>> {
+    let explicit = spec.is_some() || request.has_checksums();
     let spec = match spec {
         Some(spec) => spec,
+        // A resumed legacy upload may lack digests. Mixed recorded algorithms
+        // must still fail validation in combine, never silently lose integrity.
+        None if parts.iter().any(|p| p.checksum.is_none()) => {
+            if request.checksum.is_some() || request.kind.is_some() {
+                bail!(RequestError::InvalidRequest);
+            }
+            return Ok(None);
+        }
         None => {
-            // Older uploads can contain parts with no recorded checksum.
-            let common = parts
-                .first()
-                .and_then(|p| p.checksum.as_ref())
-                .map(|c| c.spec.algorithm)
-                .filter(|a| {
-                    parts
-                        .iter()
-                        .all(|p| p.checksum.as_ref().is_some_and(|c| c.spec.algorithm == *a))
-                });
-            let Some(algorithm) = common else {
-                if request.checksum.is_some() || request.kind.is_some() {
-                    bail!(RequestError::InvalidRequest);
-                }
-                return Ok(None);
-            };
-            ChecksumSpec::multipart(algorithm, request.kind)?
+            let first = parts[0]
+                .checksum
+                .as_ref()
+                .ok_or(RequestError::InvalidPart)?;
+            ChecksumSpec::multipart(first.spec.algorithm, request.kind)?
         }
     };
+    if (explicit || spec.kind == Kind::Composite)
+        && parts
+            .iter()
+            .enumerate()
+            .any(|(i, p)| p.part_number != i as i32 + 1)
+    {
+        bail!(RequestError::InvalidPartOrder);
+    }
     if request.kind.is_some_and(|kind| kind != spec.kind) {
         bail!(RequestError::BadDigest);
     }

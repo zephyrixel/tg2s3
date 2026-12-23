@@ -83,7 +83,7 @@ impl Decoder {
         Ok(true)
     }
 
-    async fn line(&mut self) -> Result<String> {
+    async fn read_to_lf(&mut self) -> Result<String> {
         let mut buf = Vec::new();
         loop {
             ensure!(self.fill().await?, RequestError::IncompleteBody);
@@ -95,11 +95,28 @@ impl Decoder {
             ensure!(buf.len() + n <= 1024, RequestError::InvalidRequest);
             buf.extend_from_slice(&self.pending.split_to(n));
             if buf.ends_with(b"\n") {
-                ensure!(buf.ends_with(b"\r\n"), RequestError::InvalidRequest);
-                buf.truncate(buf.len() - 2);
+                buf.pop();
                 return String::from_utf8(buf).map_err(|_| RequestError::InvalidRequest.into());
             }
         }
+    }
+
+    async fn line(&mut self) -> Result<String> {
+        let mut line = self.read_to_lf().await?;
+        ensure!(line.pop() == Some('\r'), RequestError::InvalidRequest);
+        Ok(line)
+    }
+
+    async fn checksum_line(&mut self) -> Result<String> {
+        let mut field = self.read_to_lf().await?;
+        if field.ends_with('\r') {
+            field.pop();
+        } else {
+            // MinIO Go writes the canonical field (including its LF) before
+            // the CRLF delimiter. Keep chunk headers and signatures strict.
+            ensure!(self.line().await?.is_empty(), RequestError::InvalidRequest);
+        }
+        Ok(field)
     }
 
     async fn next(&mut self) -> Result<Option<Bytes>> {
@@ -150,7 +167,7 @@ impl Decoder {
 
     async fn finish(&mut self) -> Result<()> {
         if let Some((name, algorithm, result)) = self.trailer.take() {
-            let line = self.line().await?;
+            let line = self.checksum_line().await?;
             let (field, value) = line.split_once(':').ok_or(RequestError::InvalidRequest)?;
             ensure!(
                 name.eq_ignore_ascii_case(field),

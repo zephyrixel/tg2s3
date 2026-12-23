@@ -160,6 +160,7 @@ async fn verifies_fragmented_aws_chunks_through_the_end_of_the_trailer() -> Resu
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER".parse()?,
     );
     headers.insert("x-amz-trailer", "x-amz-checksum-crc32".parse()?);
+    headers.insert("x-amz-checksum-algorithm", "CRC32".parse()?);
     headers.insert("x-amz-decoded-content-length", "9".parse()?);
     assert_eq!(
         metadata_from_headers(&headers).content_encoding.as_deref(),
@@ -179,13 +180,18 @@ async fn verifies_fragmented_aws_chunks_through_the_end_of_the_trailer() -> Resu
         }
         input.checksums.verify(&[])
     };
-    assert_eq!(decode("y/Q5Jg==\r\n\r\n").await?.unwrap().value, "y/Q5Jg==");
+    for suffix in ["y/Q5Jg==\r\n\r\n", "y/Q5Jg==\n\r\n\r\n"] {
+        assert_eq!(decode(suffix).await?.unwrap().value, "y/Q5Jg==");
+    }
     assert_eq!(
         classify(&decode("AAAAAA==\r\n\r\n").await.unwrap_err()),
         Some(RequestError::BadDigest)
     );
     assert!(decode("y/Q5Jg==\r\n").await.is_err());
+    assert!(decode("y/Q5Jg==\n\r\n").await.is_err());
     assert!(decode("y/Q5Jg==\r\n\r\nextra").await.is_err());
+    headers.insert("x-amz-checksum-algorithm", "CRC32C".parse()?);
+    assert!(body::upload_input(&headers, Body::empty(), None).is_err());
     Ok(())
 }
 
