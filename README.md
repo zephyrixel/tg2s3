@@ -17,9 +17,10 @@ for `aws-chunked`) stream through bounded 1 MiB pipes. Up to
 decoded length is unknown, the transport determines how a PUT or UploadPart
 reaches Telegram.
 
-- **grammers** streams full 512 KiB segments as they arrive and finalizes
-  each document at the chunk boundary or end of input. It needs no spool
-  space, even with `limits.max_spool_bytes = 0`.
+- **grammers** streams 512 KiB segments and holds the last segment until
+  more input arrives, the document reaches its chunk boundary or the
+  request ends. It needs no spool space, even with
+  `limits.max_spool_bytes = 0`.
 - **Bot API** determines each document's exact length with an anonymous
   file under `data_dir/upload-spool`. Closing the reader releases the file
   and its reservation, including on cancellation. Startup removes legacy
@@ -188,8 +189,8 @@ to serve if a required file is missing or short.
   for the bucket tail. Disconnects and validation failures roll back the
   append.
 - For an unknown-length grammers request, only a last document **under
-  512 KiB** is still available to pack. Once the first segment has been
-  sent, that document finishes directly. Bot API requests can pack any
+  512 KiB** is eligible for packing. A document of exactly 512 KiB
+  finishes directly. Bot API requests can pack any
   eligible final fragment after spooling.
 - `max_pending_bytes` covers all buckets, including reserved space,
   failed sends and files held by readers. At 90% the worker prioritizes
@@ -209,7 +210,9 @@ They now produce a warning and have no effect.
 
 The Bot API sends a sealed pack as one document. With grammers,
 [MTProto streamed uploads](https://core.telegram.org/api/files#streamed-uploads)
-pre-upload full 512 KiB segments as the writer flushes them to the local file.
+pre-upload a full 512 KiB segment once the writer has flushed at least one
+byte beyond it. At sealing, the last segment carries the final part count
+even when it is exactly 512 KiB. No empty part is sent.
 Up to four segments per document share the global upload slots. A rollback
 discards any temporary upload ID that saw the uncommitted bytes. Only a
 validated, committed and sealed pack can be finalized and sent.
@@ -452,7 +455,11 @@ default, configurable up to 5 TiB). Larger single PUTs and multipart objects
 return `413 EntityTooLarge`. Each object is split automatically into documents
 of up to `telegram.chunk_size` bytes. Local Bot API and grammers configurations
 accept chunk sizes above 2 GB. Choose a size your backend accepts for a single
-document. Public Bot API mode requires chunks of at most 20 MiB for downloads.
+document. For grammers, check Telegram's
+[file part limits](https://core.telegram.org/api/config#upload-max-fileparts-default).
+A 2 GiB document requires 4096 parts. With a limit of 4000 parts, set
+`telegram.chunk_size` to at most `2097152000` bytes (2000 MiB).
+Public Bot API mode requires chunks of at most 20 MiB for downloads.
 
 `limits.max_active_transfers` is the global
 in-flight transfer limit, shared by all clients. `limits.limit_wait_secs`
@@ -701,6 +708,9 @@ tg2s3 pack retry --id 123
 
 - `pack flush` connects to Telegram, seals open packs and sends eligible
   ones. It exits with an error if work is still blocked or awaiting retry.
+  The error identifies one blocked pack. For new grammers RPC failures,
+  both `pack flush` and `inspect --packs` include the RPC code and name
+  when available, for example `request_rejected/400/FILE_PART_INVALID`.
   `serve` automatically resumes eligible jobs after a cooldown.
 - For `failed`, fix the reported cause, then run `pack retry --id ID`.
   This offline command requeues one pack. Run `pack flush` or start `serve`

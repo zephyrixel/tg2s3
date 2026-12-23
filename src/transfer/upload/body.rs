@@ -3,6 +3,7 @@ use crate::engine::{UploadInput, WriteStream};
 use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
 use crate::model::{BlockRef, PartRecord};
 use crate::request_error::RequestError;
+use crate::transfer::segments::{SEGMENT, Segment, SegmentReader};
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream::Fuse};
@@ -117,11 +118,18 @@ impl UploadBody {
     }
 }
 
-impl crate::transfer::segments::SegmentReader for UploadBody {
-    async fn read_segment(&mut self, limit: usize) -> Result<Vec<u8>> {
+impl SegmentReader for UploadBody {
+    async fn read_segment(&mut self, remaining: u64) -> Result<Segment> {
+        let limit = remaining.min(SEGMENT) as usize;
         let mut bytes = Vec::with_capacity(limit);
         self.write_until(self.position + limit as i64, &mut bytes)
             .await?;
-        Ok(bytes)
+        // Peek without consuming the next frame or holding a Telegram slot.
+        // At a document boundary we already know the total, even before EOF.
+        if remaining > SEGMENT && bytes.len() == limit && self.has_data().await? {
+            Ok(Segment::More(bytes))
+        } else {
+            Ok(Segment::Last(bytes))
+        }
     }
 }

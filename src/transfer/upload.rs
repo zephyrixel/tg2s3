@@ -5,7 +5,7 @@ mod task;
 #[cfg(test)]
 mod tests;
 
-use super::segments::StreamUpload;
+use super::segments::{SEGMENT, StreamUpload};
 use crate::block_store::{Store, UploadReader};
 use crate::config::Config;
 use crate::db::Db;
@@ -121,8 +121,8 @@ pub(crate) async fn upload(
                 .await;
             let tail = context.check_flood(result).await?;
             spec.size = input.position.abs_diff(offset);
-            // Only an unsent tail can still share a pack without a second copy.
-            if stream.offset() != 0 || !config.pack_bucket(bucket) {
+            // A full last segment still belongs to the direct document.
+            if spec.size >= SEGMENT || !config.pack_bucket(bucket) {
                 uploads.tasks.spawn(task::upload_one(
                     context.clone(),
                     spec,

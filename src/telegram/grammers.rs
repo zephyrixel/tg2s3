@@ -147,16 +147,12 @@ impl GrammersClient {
         self.single_attempt
             .upload_stream(&mut reader, size, filename.to_owned())
             .await
-            .map_err(|error| {
-                if let Some(rpc) = error
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<grammers_client::InvocationError>())
-                    && let Some(failure) = rejection(rpc)
-                {
-                    return anyhow!(error).context(failure);
-                }
-                anyhow!(error).context("grammers upload failed")
-            })
+            .map_err(
+                |error| match error.downcast::<grammers_client::InvocationError>() {
+                    Ok(error) => upload_error(error),
+                    Err(error) => anyhow!(error).context("grammers upload failed"),
+                },
+            )
     }
 
     pub async fn save_part(&self, id: i64, part: i32, total: i32, bytes: Vec<u8>) -> Result<()> {
@@ -356,10 +352,42 @@ fn rejection(error: &grammers_client::InvocationError) -> Option<Rejection> {
     }
 }
 
-fn upload_error(error: grammers_client::InvocationError) -> anyhow::Error {
-    match rejection(&error) {
-        Some(failure) => invocation_error(error).context(failure),
-        None => invocation_error(error),
+/// Only the RPC identifier and numeric fields are safe to persist. Keep
+/// Rejection in the error chain for retry and send-uncertainty decisions.
+#[derive(Debug)]
+pub(crate) struct UploadRpc(pub String);
+
+impl std::fmt::Display for UploadRpc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Telegram upload RPC {}", self.0)
+    }
+}
+
+impl std::error::Error for UploadRpc {}
+
+pub(crate) fn upload_error(error: grammers_client::InvocationError) -> anyhow::Error {
+    let failure = rejection(&error);
+    let grammers_client::InvocationError::Rpc(rpc) = error else {
+        return invocation_error(error);
+    };
+    let name = if !rpc.name.is_empty()
+        && rpc.name.len() <= 96
+        && rpc
+            .name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+    {
+        rpc.name.as_str()
+    } else {
+        "UNKNOWN"
+    };
+    let detail = UploadRpc(match rpc.value {
+        Some(value) => format!("{}/{name}/{value}", rpc.code),
+        None => format!("{}/{name}", rpc.code),
+    });
+    match failure {
+        Some(failure) => anyhow!(failure).context(detail),
+        None => anyhow!(detail),
     }
 }
 
@@ -378,6 +406,34 @@ fn bot_id_from_token(token: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_diagnostics_preserve_rejection_and_only_print_rpc_identifiers() {
+        let rpc = |code, name: &str| {
+            upload_error(grammers_client::InvocationError::Rpc(
+                grammers_client::tl::types::RpcError {
+                    error_code: code,
+                    error_message: name.into(),
+                }
+                .into(),
+            ))
+        };
+        let missing = rpc(400, "FILE_PART_11_MISSING");
+        assert!(matches!(
+            missing.downcast_ref::<Rejection>(),
+            Some(Rejection::Missing(11))
+        ));
+        assert!(missing.to_string().contains("400/FILE_PART_MISSING/11"));
+        let refused = rpc(400, "FILE_PART_EMPTY");
+        assert!(matches!(
+            refused.downcast_ref::<Rejection>(),
+            Some(Rejection::Refused)
+        ));
+        assert!(refused.to_string().contains("400/FILE_PART_EMPTY"));
+        let unknown = rpc(500, "unexpected error containing private text");
+        assert!(!unknown.is::<Rejection>());
+        assert_eq!(format!("{unknown:#}"), "Telegram upload RPC 500/UNKNOWN");
+    }
 
     #[test]
     fn missing_part_keeps_the_zero_based_rpc_index() {

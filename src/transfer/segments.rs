@@ -10,8 +10,18 @@ use uuid::Uuid;
 
 pub(crate) const SEGMENT: u64 = 512 * 1024;
 
+/// Bytes that definitely precede the last part, even when the size is aligned.
+pub(crate) fn prefix_size(size: u64) -> u64 {
+    size.saturating_sub(1) / SEGMENT * SEGMENT
+}
+
+pub(crate) enum Segment {
+    More(Vec<u8>),
+    Last(Vec<u8>),
+}
+
 pub(crate) trait SegmentReader {
-    fn read_segment(&mut self, limit: usize) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    fn read_segment(&mut self, remaining: u64) -> impl Future<Output = Result<Segment>> + Send;
 }
 
 pub(crate) struct Sender<'a> {
@@ -50,8 +60,8 @@ impl StreamUpload {
         self.next as u64 * SEGMENT
     }
 
-    /// Stop at the first short segment. A pack can resume at this cursor
-    /// when more bytes arrive. Never hold an RPC slot waiting for a client.
+    /// Upload only proven non-final parts. The last part may itself be full.
+    /// A local pack can stage a prefix and resume at the acknowledged cursor.
     pub async fn full_segments(
         &mut self,
         sender: &Sender<'_>,
@@ -65,15 +75,13 @@ impl StreamUpload {
         while remaining > 0 {
             // Keep polling earlier RPCs even if the client stops writing
             // or we're waiting for a global slot. Advance only in order.
-            let limit = remaining.min(SEGMENT) as usize;
+            let read = reader.read_segment(remaining);
             let next = async {
-                let bytes = reader.read_segment(limit).await?;
-                let slot = if bytes.len() == SEGMENT as usize {
-                    Some(sender.slot().await?)
-                } else {
-                    None
+                let part = match read.await? {
+                    Segment::More(bytes) => (bytes, Some(sender.slot().await?)),
+                    Segment::Last(bytes) => (bytes, None),
                 };
-                Ok::<_, anyhow::Error>((bytes, slot))
+                Ok::<_, anyhow::Error>(part)
             };
             tokio::pin!(next);
             let (bytes, slot) = loop {
@@ -107,26 +115,24 @@ impl StreamUpload {
         Ok(tail)
     }
 
-    // https://core.telegram.org/api/files#streamed-uploads
-    // Exact multiples need an empty final segment excluded from the count.
-    pub async fn finish(&self, sender: &Sender<'_>, tail: Vec<u8>) -> Result<()> {
-        let total = self.next + i32::from(!tail.is_empty());
-        self.save(sender, self.next, total, tail).await
-    }
-
-    pub async fn save(
-        &self,
-        sender: &Sender<'_>,
-        index: i32,
-        total: i32,
-        bytes: Vec<u8>,
-    ) -> Result<()> {
+    /// Final writes and repairs share the same numbering. The cursor is the
+    /// index of the real last part, never an extra zero-length terminator.
+    pub async fn save(&self, sender: &Sender<'_>, index: i32, bytes: Vec<u8>) -> Result<()> {
+        ensure!(
+            !bytes.is_empty() && (0..=self.next).contains(&index),
+            "invalid streamed file part"
+        );
+        let total = if index == self.next { index + 1 } else { -1 };
         let _slot = sender.slot().await?;
         sender
             .store
             .client
             .save_stream_part(self.id, index, total, bytes)
             .await
+    }
+
+    pub async fn finish(&self, sender: &Sender<'_>, tail: Vec<u8>) -> Result<()> {
+        self.save(sender, self.next, tail).await
     }
 
     pub fn document(&self, size: u64, filename: &str) -> PreparedDocument {

@@ -1,6 +1,7 @@
 use super::{InFlight, PartRecord, UploadBody, UploadContext, UploadReader};
 use crate::model::TelegramBackend;
-use crate::packing::{APPEND_BUFFER, AppendFile, AppendPermit, Packs, SEGMENT};
+use crate::packing::{APPEND_BUFFER, AppendFile, AppendPermit, Packs};
+use crate::transfer::segments::prefix_size;
 use anyhow::{Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::sync::CancellationToken;
@@ -61,16 +62,16 @@ async fn write(
         for output in files {
             let end = input.position + output.size as i64;
             let mut writer = BufWriter::with_capacity(APPEND_BUFFER, &mut output.file);
-            let mut reported = output.offset / SEGMENT;
+            let mut reported = prefix_size(output.offset);
             while let Some(frame) = input.next_until(end).await? {
                 writer.write_all(&frame).await?;
                 let written = output.offset + output.size - (end - input.position) as u64;
                 if let Some(packs) = preview
-                    && written / SEGMENT > reported
+                    && prefix_size(written) > reported
                 {
                     writer.flush().await?;
-                    reported = written / SEGMENT;
-                    packs.preview(output.id, reported * SEGMENT).await;
+                    reported = prefix_size(written);
+                    packs.preview(output.id, written).await;
                 }
             }
             writer.flush().await?;

@@ -13,7 +13,7 @@ impl Db {
              LEFT JOIN gc_bot_limits l ON l.bot_id=s.bot_id
              WHERE ((p.status='ready' AND p.entries>0)
                  OR (p.status='open' AND b.backend='grammers'
-                     AND (b.size>=?1 OR p.block_id IN (SELECT value FROM json_each(?2)))))
+                     AND (b.size>?1 OR p.block_id IN (SELECT value FROM json_each(?2)))))
                AND p.retry_at<=unixepoch() AND coalesce(l.retry_at,0)<=unixepoch()
                AND NOT EXISTS(SELECT 1 FROM gc_queue q WHERE q.block_id=p.block_id)
              ORDER BY p.block_id",
@@ -103,7 +103,12 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) async fn pack_problem(&self, id: i64, problem: Problem) -> Result<()> {
+    pub(crate) async fn pack_problem(
+        &self,
+        id: i64,
+        problem: Problem,
+        rpc: Option<&str>,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         if !matches!(problem, Problem::Unknown) {
             sqlx::query(
@@ -127,11 +132,12 @@ impl Db {
                 status=CASE WHEN ?2='ready' AND status='open' THEN 'open'
                             WHEN ?3='session_expired' AND attempts>=3 THEN 'failed' ELSE ?2 END,
                 attempt_id=CASE WHEN ?2='unknown' THEN attempt_id END,
-                attempts=attempts+(?3 NOT IN ('missing_segment','rate_limited')), last_error=?3,
+                attempts=attempts+(?3 NOT IN ('missing_segment','rate_limited')),
+                last_error=?3 || coalesce('/' || ?4, ''),
                 retry_at=unixepoch()+CASE ?3 WHEN 'missing_segment' THEN 0 WHEN 'rate_limited' THEN 1
                                             ELSE min(300, 1 << min(attempts,9)) END
              WHERE block_id=?1 AND status IN ('open','ready','unknown')"
-        ).bind(id).bind(state).bind(reason).execute(&mut *tx).await?;
+        ).bind(id).bind(state).bind(reason).bind(rpc).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -3,7 +3,7 @@ use crate::block_store::{Store, Stores};
 use crate::db::Db;
 use crate::model::TelegramBackend;
 use crate::request_error::RequestError;
-use crate::telegram::{PreparedDocument, Rejection};
+use crate::telegram::{PreparedDocument, Rejection, UploadRpc};
 use crate::transfer::segments::Sender;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
@@ -109,10 +109,20 @@ impl Worker {
             }
             if flush && tasks.is_empty() {
                 let bytes = self.db.packs.bytes().await;
-                ensure!(
-                    bytes == 0,
-                    "{bytes} local bytes remain blocked or awaiting retry, see inspect --packs"
-                );
+                if bytes != 0 {
+                    let detail = self
+                        .db
+                        .pack_blocker()
+                        .await?
+                        .map(|(id, status, reason)| {
+                            let reason = reason.as_deref().unwrap_or("-");
+                            format!(" (block_id={id} status={status} reason={reason})")
+                        })
+                        .unwrap_or_default();
+                    anyhow::bail!(
+                        "{bytes} local bytes remain blocked or awaiting retry{detail}, see inspect --packs"
+                    );
+                }
                 return Ok(());
             }
             let next = self.db.next_pack_check(since).await?;
@@ -244,8 +254,10 @@ impl Worker {
             None if error.is::<RequestError>() => Problem::Limited,
             None => Problem::Temporary,
         };
-        tracing::warn!(id, ?problem, %error, "pack upload paused, retaining local bytes");
-        self.db.pack_problem(id, problem).await?;
+        let stage = if sending { "send" } else { "prepare" };
+        tracing::warn!(id, stage, ?problem, %error, "pack upload paused, retaining local bytes");
+        let rpc = error.downcast_ref::<UploadRpc>().map(|rpc| rpc.0.as_str());
+        self.db.pack_problem(id, problem, rpc).await?;
         let resume = pack.backend == TelegramBackend::Grammers
             && matches!(
                 problem,

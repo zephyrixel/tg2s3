@@ -10,6 +10,9 @@ use futures_util::future::BoxFuture;
 
 pub use crate::block_store::{DownloadStream, SentMessage, StoredDocument, UploadReader};
 pub use bot_api::{BotApiClient, ChatCheck};
+pub(crate) use grammers::UploadRpc;
+#[cfg(test)]
+pub(crate) use grammers::upload_error;
 
 pub(crate) enum PreparedDocument {
     BotApi(UploadReader, u64),

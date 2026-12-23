@@ -1,17 +1,22 @@
 use super::{Pack, Preview, SEGMENT};
 use crate::telegram::PreparedDocument;
-use crate::transfer::segments::{SegmentReader, Sender, StreamUpload};
+use crate::transfer::segments::{Segment, SegmentReader, Sender, StreamUpload, prefix_size};
 use anyhow::Result;
 use std::io::SeekFrom;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
+async fn read_part(file: &mut File, remaining: u64) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; remaining.min(SEGMENT) as usize];
+    file.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
 impl SegmentReader for File {
-    async fn read_segment(&mut self, limit: usize) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; limit];
-        self.read_exact(&mut bytes).await?;
-        Ok(bytes)
+    async fn read_segment(&mut self, remaining: u64) -> Result<Segment> {
+        // Only the aligned, non-final prefix is scheduled for pre-upload.
+        Ok(Segment::More(read_part(self, remaining).await?))
     }
 }
 
@@ -44,7 +49,7 @@ impl Session {
             pack.size = preview.end;
             self.rollback = Some(preview.rollback.clone());
         }
-        self.stream.offset() + SEGMENT <= pack.size
+        self.stream.offset() < prefix_size(pack.size)
     }
 
     pub fn request_repair(&mut self, index: i32, size: u64) -> bool {
@@ -68,36 +73,24 @@ impl Session {
         pack: &Pack,
         filename: &str,
     ) -> Result<Option<PreparedDocument>> {
-        if let Some(index) = self.missing {
-            let offset = index as u64 * SEGMENT;
-            file.seek(SeekFrom::Start(offset)).await?;
-            let bytes = file
-                .read_segment((pack.size - offset).min(SEGMENT) as usize)
-                .await?;
-            let total = if bytes.len() == SEGMENT as usize {
-                -1
-            } else {
-                index + 1
-            };
-            self.stream.save(sender, index, total, bytes).await?;
-            self.missing = None;
-        } else if !self.finalized {
-            let end = if pack.open {
-                pack.size / SEGMENT * SEGMENT
-            } else {
-                pack.size
-            };
+        if !self.finalized {
             let start = self.stream.offset();
             file.seek(SeekFrom::Start(start)).await?;
-            let tail = self
-                .stream
-                .full_segments(sender, &mut file, end - start)
+            self.stream
+                .full_segments(sender, &mut file, prefix_size(pack.size) - start)
                 .await?;
             if pack.open {
                 return Ok(None);
             }
+            let tail = read_part(&mut file, pack.size - self.stream.offset()).await?;
             self.stream.finish(sender, tail).await?;
             self.finalized = true;
+        } else if let Some(index) = self.missing {
+            let offset = index as u64 * SEGMENT;
+            file.seek(SeekFrom::Start(offset)).await?;
+            let bytes = read_part(&mut file, pack.size - offset).await?;
+            self.stream.save(sender, index, bytes).await?;
+            self.missing = None;
         }
         Ok(Some(self.stream.document(pack.size, filename)))
     }

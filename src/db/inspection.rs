@@ -221,6 +221,16 @@ impl CatalogSnapshot {
 }
 
 impl Db {
+    pub(crate) async fn pack_blocker(&self) -> Result<Option<(i64, String, Option<String>)>> {
+        Ok(sqlx::query_as(
+            "SELECT block_id, status, last_error
+             FROM local_packs
+             ORDER BY status IN ('failed','unknown') DESC, last_error IS NULL, block_id LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub(crate) async fn pack_stats(&self) -> Result<PackStats> {
         pack_stats(&self.pool).await
     }

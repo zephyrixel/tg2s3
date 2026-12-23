@@ -1,3 +1,5 @@
+mod round_trip;
+
 use super::*;
 use crate::block_store::{
     BlockStore, DeleteResult, DocumentReader, DownloadStream, SentMessage, StoredDocument,
@@ -14,8 +16,9 @@ type SavedPart = (i64, i32, i32, Vec<u8>);
 #[derive(Default)]
 struct Streamed {
     parts: Mutex<Vec<SavedPart>>,
+    documents: Mutex<HashMap<i64, Bytes>>,
     failures: Mutex<std::collections::VecDeque<Rejection>>,
-    flood_segment: Mutex<Option<i32>>,
+    segment_failure: Mutex<Option<(i32, anyhow::Error)>>,
     sends: Mutex<Vec<(i64, i32)>>,
     started: Notify,
     resume: Notify,
@@ -25,10 +28,16 @@ struct Streamed {
 impl DocumentReader for Streamed {
     fn read<'a>(
         &'a self,
-        _: crate::model::DocumentRef<'a>,
-        _: std::ops::Range<i64>,
+        doc: crate::model::DocumentRef<'a>,
+        range: std::ops::Range<i64>,
     ) -> BoxFuture<'a, Result<DownloadStream>> {
-        unreachable!()
+        Box::pin(async move {
+            let id = doc.document_id.context("missing document ID")?;
+            let data = self.documents.lock().unwrap()[&id].clone();
+            assert_eq!(data.len() as i64, doc.size);
+            let bytes = data.slice(range.start as usize..range.end as usize);
+            Ok(Box::pin(stream::iter([Ok(bytes)])) as DownloadStream)
+        })
     }
 }
 
@@ -45,19 +54,27 @@ impl BlockStore for Streamed {
         data: Vec<u8>,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            if data.is_empty() || index < 0 || (total != -1 && index >= total) {
+                return Err(Rejection::Refused.into());
+            }
+            assert!(data.len() <= SEGMENT as usize);
+            if total == -1 {
+                assert_eq!(data.len(), SEGMENT as usize);
+            } else {
+                assert_eq!(index + 1, total);
+            }
             let count = {
                 let mut parts = self.parts.lock().unwrap();
                 parts.push((id, index, total, data));
                 parts.len()
             };
-            if self
-                .flood_segment
+            if let Some((_, error)) = self
+                .segment_failure
                 .lock()
                 .unwrap()
-                .take_if(|n| *n == index)
-                .is_some()
+                .take_if(|(n, _)| *n == index)
             {
-                return Err(Rejection::RateLimited(1).into());
+                return Err(error);
             }
             // A second RPC must start while the first one is still in flight.
             match count {
@@ -82,6 +99,20 @@ impl BlockStore for Streamed {
             if let Some(error) = self.failures.lock().unwrap().pop_front() {
                 return Err(error.into());
             }
+            // Reassemble by index, independently of completion order or repairs.
+            let parts = self.parts.lock().unwrap();
+            let mut data = Vec::new();
+            for i in 0..file.parts {
+                let (_, _, total, bytes) = parts
+                    .iter()
+                    .rev()
+                    .find(|p| p.0 == file.id && p.1 == i)
+                    .context("missing streamed part")?;
+                assert_eq!(*total, if i + 1 == file.parts { file.parts } else { -1 });
+                data.extend_from_slice(bytes);
+            }
+            let size = data.len() as i64;
+            self.documents.lock().unwrap().insert(file.id, data.into());
             self.published.notify_one();
             Ok(SentMessage {
                 message_id: sends.len() as i64,
@@ -90,7 +121,7 @@ impl BlockStore for Streamed {
                     document_id: Some(file.id),
                     file_id: String::new(),
                     file_unique_id: file.id.to_string(),
-                    file_size: None,
+                    file_size: Some(size),
                 }),
             })
         })
@@ -128,8 +159,29 @@ async fn put(engine: &Engine, key: &str, bytes: Bytes) -> Result<ObjectRecord> {
 }
 
 async fn streamed_engine(dir: &tempfile::TempDir) -> Result<(Engine, Arc<Streamed>)> {
+    streamed_engine_with(dir, 3 * SEGMENT, 10).await
+}
+
+async fn streamed_engine_with(
+    dir: &tempfile::TempDir,
+    chunk_size: u64,
+    idle: u64,
+) -> Result<(Engine, Arc<Streamed>)> {
     let config = Config::parse(
-        "limits.max_spool_bytes=0\n[telegram]\nchat_id=-100\nbackend='grammers'\nchunk_size=1572864\n[buckets.bucket]\npacking=true",
+        &format!(
+            "limits.max_spool_bytes=0
+            s3.allow_anonymous=true
+            [telegram]
+            chat_id=-100
+            backend='grammers'
+            chunk_size={chunk_size}
+            [packing]
+            enabled=true
+            idle_secs={idle}
+            max_age_secs=300
+            max_pending_bytes=8589934592
+            [buckets.bucket]"
+        ),
         dir.path(),
     )?;
     let db = Db::open_with_packing(&config.db_path, true).await?;
@@ -164,12 +216,14 @@ async fn unknown_length_streams_before_eof_and_packs_a_short_last_document() -> 
     let frames = stream::iter([
         Ok(Bytes::from(vec![1; size - 2])),
         Ok(Bytes::from(vec![2; size + 2])),
+        // The next byte proves that segment 1 is not the end of the stream.
+        Ok(Bytes::from_static(&[3])),
     ])
     .chain(stream::once(async move {
         // No further input until two full segments reached Telegram.
         gate.started.notified().await;
         gate.resume.notify_one();
-        Ok(Bytes::from(vec![3; size + 7]))
+        Ok(Bytes::from(vec![3; size + 6]))
     }));
     let object = timeout(
         Duration::from_secs(3),
@@ -188,10 +242,9 @@ async fn unknown_length_streams_before_eof_and_packs_a_short_last_document() -> 
     assert_eq!(engine.db.packs.bytes().await, 7);
     let mut parts = client.parts.lock().unwrap();
     parts.sort_by_key(|part| part.1);
-    assert_eq!(parts.len(), 4);
+    assert_eq!(parts.len(), 3);
     assert_eq!(parts[0].3[size - 3..], [1, 2, 2]);
-    assert_eq!(parts[2].3, vec![3; size]);
-    assert_eq!(parts[3], (parts[0].0, 3, 3, vec![]));
+    assert_eq!(parts[2], (parts[0].0, 2, 3, vec![3; size]));
     Ok(())
 }
 
@@ -199,9 +252,9 @@ async fn unknown_length_streams_before_eof_and_packs_a_short_last_document() -> 
 async fn segment_flood_interrupts_a_stalled_unknown_length_body() -> Result<()> {
     let dir = tempdir()?;
     let (engine, client) = streamed_engine(&dir).await?;
-    *client.flood_segment.lock().unwrap() = Some(0);
+    *client.segment_failure.lock().unwrap() = Some((0, Rejection::RateLimited(1).into()));
     let frames =
-        stream::iter([Ok(Bytes::from(vec![1; SEGMENT as usize]))]).chain(stream::pending());
+        stream::iter([Ok(Bytes::from(vec![1; SEGMENT as usize + 1]))]).chain(stream::pending());
     let result = timeout(
         Duration::from_secs(3),
         engine.put_object(
@@ -232,7 +285,7 @@ async fn rollback_discards_preuploads_before_reusing_the_same_pack() -> Result<(
     let first = put(&engine, "prefix", Bytes::from_static(b"a")).await?;
     let size = SEGMENT as usize;
     let gate = client.clone();
-    let short = stream::once(async move { Ok(Bytes::from(vec![1; 2 * size - 1])) }).chain(
+    let short = stream::once(async move { Ok(Bytes::from(vec![1; 2 * size])) }).chain(
         stream::once(async move {
             gate.started.notified().await;
             Err(anyhow!("client disconnected"))
@@ -243,7 +296,7 @@ async fn rollback_discards_preuploads_before_reusing_the_same_pack() -> Result<(
         engine.put_object(
             "bucket",
             "aborted",
-            UploadInput::new(Box::pin(short), Some(2 * SEGMENT as i64)),
+            UploadInput::new(Box::pin(short), Some(2 * SEGMENT as i64 + 1)),
             ObjectMetadata::default(),
             ObjectCondition::default(),
         ),
@@ -260,7 +313,7 @@ async fn rollback_discards_preuploads_before_reusing_the_same_pack() -> Result<(
     let parts = client.parts.lock().unwrap();
     assert_eq!(sends.len(), 1);
     assert_ne!(sends[0].0, parts[0].0);
-    assert_eq!(parts.len(), 6);
+    assert_eq!(parts.len(), 5);
     assert!(
         parts[2..]
             .iter()
@@ -273,7 +326,7 @@ async fn rollback_discards_preuploads_before_reusing_the_same_pack() -> Result<(
 async fn streamed_pack_repairs_gaps_resumes_after_flood_and_rebuilds_on_repeat() -> Result<()> {
     let dir = tempdir()?;
     let (engine, client) = streamed_engine(&dir).await?;
-    *client.flood_segment.lock().unwrap() = Some(2);
+    *client.segment_failure.lock().unwrap() = Some((2, Rejection::RateLimited(1).into()));
     client.failures.lock().unwrap().extend([
         Rejection::Missing(1),
         Rejection::RateLimited(1),
@@ -312,28 +365,27 @@ async fn streamed_pack_repairs_gaps_resumes_after_flood_and_rebuilds_on_repeat()
 
     let sends = client.sends.lock().unwrap();
     let mut parts = client.parts.lock().unwrap();
-    assert_eq!((sends.len(), parts.len()), (5, 11));
+    assert_eq!((sends.len(), parts.len()), (5, 9));
     let refused = parts.remove(2);
     assert_eq!(refused.1, 2);
     assert_eq!(refused, parts[2]);
     assert_eq!(sends[..3], [sends[0]; 3]);
     assert_ne!(sends[0].0, sends[3].0);
-    assert_eq!(parts.remove(4), (sends[0].0, 1, -1, vec![1; size]));
+    assert_eq!(parts.remove(3), (sends[0].0, 1, -1, vec![1; size]));
     for ((id, total), segments) in [sends[0], sends[3]]
         .into_iter()
-        .zip(parts.as_chunks_mut::<4>().0)
+        .zip(parts.as_chunks_mut::<3>().0)
     {
         assert_eq!(total, 3);
-        assert_eq!(segments[3], (id, 3, 3, vec![]));
-        segments[..3].sort_by_key(|part| part.1);
+        segments.sort_by_key(|part| part.1);
         assert_eq!(segments[0], (id, 0, -1, vec![1; size]));
         assert_eq!(segments[1], (id, 1, -1, vec![1; size]));
         assert_eq!(
             segments[2],
-            (id, 2, -1, [vec![1; 3], vec![2; size - 3]].concat())
+            (id, 2, 3, [vec![1; 3], vec![2; size - 3]].concat())
         );
     }
-    assert_eq!(parts[8], (sends[4].0, 0, 1, b"abc".to_vec()));
+    assert_eq!(parts[6], (sends[4].0, 0, 1, b"abc".to_vec()));
     Ok(())
 }
 
