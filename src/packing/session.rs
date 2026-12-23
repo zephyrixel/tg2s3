@@ -1,8 +1,8 @@
-use super::Pack;
+use super::{Pack, Worker};
 use crate::block_store::Store;
-use crate::db::Db;
 use crate::telegram::PreparedDocument;
 use anyhow::Result;
+use futures_util::{TryStreamExt, stream};
 use std::io::SeekFrom;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -37,40 +37,46 @@ impl Session {
 
     pub async fn upload(
         &mut self,
-        db: &Db,
+        worker: &Worker,
         store: &Store,
         mut file: File,
         pack: &Pack,
         filename: &str,
     ) -> Result<Option<PreparedDocument>> {
         file.seek(SeekFrom::Start(self.offset())).await?;
-        // https://core.telegram.org/api/files#streamed-uploads
-        // Only read the snapshot's committed bytes, even during an append.
-        let total = i32::try_from(pack.size.div_ceil(SEGMENT))?;
-        loop {
-            let full = self.has_segment(pack.size);
-            if !full && pack.open {
-                return Ok(None);
+        let end = i32::try_from(pack.size / SEGMENT)?;
+        let id = self.id;
+        // Read the committed prefix in order, then let up to four RPCs
+        // overlap. A global slot covers the buffer as well as its RPC.
+        stream::try_unfold((&mut file, self.next), |(file, index)| async move {
+            if index == end {
+                return Ok::<_, anyhow::Error>(None);
             }
-            if db.bot_cooling(store.bot_id).await? {
-                anyhow::bail!(crate::request_error::RequestError::SlowDown);
-            }
-            // An exact multiple requires a final empty part. It does not
-            // increment the number of parts in InputFileBig.
-            let length = (pack.size - self.offset()).min(SEGMENT);
-            let mut bytes = vec![0; length as usize];
+            let slot = worker.segment_slot(store).await?;
+            let mut bytes = vec![0; SEGMENT as usize];
             file.read_exact(&mut bytes).await?;
-            store
-                .client
-                .save_stream_part(self.id, self.next, if full { -1 } else { total }, bytes)
-                .await?;
-            if !full {
-                break;
-            }
-            self.next += 1;
+            Ok(Some(((index, bytes, slot), (file, index + 1))))
+        })
+        .try_for_each_concurrent(4, |(index, bytes, slot)| async move {
+            let _slot = slot;
+            store.client.save_stream_part(id, index, -1, bytes).await
+        })
+        .await?;
+        self.next = end;
+        if pack.open {
+            return Ok(None);
         }
+
+        // https://core.telegram.org/api/files#streamed-uploads
+        // Finalize only after all full segments were acknowledged. An exact
+        // multiple needs an empty terminal part, excluded from the count.
+        let total = i32::try_from(pack.size.div_ceil(SEGMENT))?;
+        let _slot = worker.segment_slot(store).await?;
+        let mut tail = vec![0; (pack.size - self.offset()) as usize];
+        file.read_exact(&mut tail).await?;
+        store.client.save_stream_part(id, end, total, tail).await?;
         Ok(Some(PreparedDocument::streamed(
-            self.id,
+            id,
             total,
             filename.to_owned(),
         )))

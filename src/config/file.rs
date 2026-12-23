@@ -16,7 +16,7 @@ struct Settings {
     cors: Cors,
     limits: Limits,
     gc: Gc,
-    packing: PackingConfig,
+    packing: Packing,
 }
 
 #[derive(Default, Deserialize)]
@@ -68,6 +68,36 @@ struct Limits {
     upload_idle_timeout_secs: Option<u64>,
     upload_rate_bps: u64,
     download_rate_bps: u64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Packing {
+    enabled: bool,
+    idle_secs: Option<u64>,
+    #[serde(alias = "max_wait_secs")]
+    max_age_secs: Option<u64>,
+    max_pending_bytes: Option<u64>,
+    // Accept files based on the previous example during upgrades.
+    max_file_size: Option<u64>,
+    target_size: Option<u64>,
+    max_files: Option<u32>,
+}
+
+impl Packing {
+    fn resolve(self) -> PackingConfig {
+        if self.max_file_size.is_some() || self.target_size.is_some() || self.max_files.is_some() {
+            eprintln!(
+                "warning: remove max_file_size, target_size and max_files from [packing]. Packs now use telegram.chunk_size and max_pending_bytes."
+            );
+        }
+        PackingConfig {
+            enabled: self.enabled,
+            idle_secs: self.idle_secs.unwrap_or(10),
+            max_age_secs: self.max_age_secs.unwrap_or(60),
+            max_pending_bytes: self.max_pending_bytes.unwrap_or(1024 * 1024 * 1024),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -157,7 +187,7 @@ impl Settings {
             listen: self.listen.unwrap_or(([127, 0, 0, 1], 9000).into()),
             log: self.log.unwrap_or_else(|| "info".into()),
             adopt_legacy_storage: false,
-            packing: self.packing,
+            packing: self.packing.resolve(),
             telegram,
             upload_concurrency,
             download_concurrency,

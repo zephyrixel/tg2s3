@@ -1,12 +1,11 @@
 //! Local packs use the same staging, manifest and last-reference rules as
 //! ordinary documents. Only placement and the append cursor are pack-specific.
+mod append;
 mod dispatch;
 
 use super::Db;
-use crate::model::{BlockLocation, BlockRef, PartRecord};
-use crate::packing::{Append, Destination, now_ms};
-use crate::request_error::RequestError;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use sqlx::types::Json;
 use uuid::Uuid;
 
 impl Db {
@@ -80,126 +79,38 @@ impl Db {
         Ok(u64::try_from(size)?)
     }
 
-    pub(crate) async fn append_position(
-        &self,
-        dest: &Destination,
-        part: &PartRecord,
-        deadline: i64,
-    ) -> Result<Append> {
-        let row = sqlx::query_as::<_, (i64, String, i64, u32, bool)>(
-            "SELECT b.id, p.token, b.size, p.entries,
-                    b.storage_id=?3 AND b.backend=?4 AND p.deadline_ms>?5
-                    AND NOT EXISTS (SELECT 1 FROM gc_queue WHERE block_id=b.id)
-             FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id
-             WHERE p.bucket=?1 AND p.lane=?2 AND p.status='open'",
-        )
-        .bind(&dest.bucket)
-        .bind(&dest.lane)
-        .bind(dest.storage_id)
-        .bind(dest.backend.as_str())
-        .bind(now_ms())
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some((id, token, length, entries, available)) = row {
-            let offset = u64::try_from(length)?;
-            if available && offset + part.size as u64 <= dest.target {
-                return Ok(Append {
-                    id,
-                    token: token.parse()?,
-                    offset,
-                    entries,
-                });
-            }
-            sqlx::query("UPDATE local_packs SET status='ready' WHERE block_id=? AND status='open'")
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
-            self.packs.changed.notify_one();
-        }
-
-        // Reserve the filename before creating it. A crash before the first
-        // span is handled by ordinary staged-block recovery.
-        let token = Uuid::new_v4();
-        let mut tx = self.pool.begin().await?;
-        let id = sqlx::query_scalar(
-            "INSERT INTO telegram_blocks(storage_id,chat_id,backend,size,created_at,staging_upload_id)
-             VALUES(?,?,?,0,unixepoch(),?) RETURNING id"
-        ).bind(dest.storage_id).bind(dest.chat_id).bind(dest.backend.as_str())
-            .bind(&part.upload_id).fetch_one(&mut *tx).await?;
+    pub(crate) async fn seal_packs(&self, through_ms: i64, busy: &[i64]) -> Result<()> {
         sqlx::query(
-            "INSERT INTO local_packs(block_id,token,bucket,lane,entries,deadline_ms,status)
-             VALUES(?,?,?,?,0,?,'open')",
+            "UPDATE local_packs SET status='ready' WHERE status='open' AND deadline_ms<=?
+             AND block_id NOT IN (SELECT value FROM json_each(?))",
         )
-        .bind(id)
-        .bind(token.to_string())
-        .bind(&dest.bucket)
-        .bind(&dest.lane)
-        .bind(deadline)
-        .execute(&mut *tx)
+        .bind(through_ms)
+        .bind(Json(busy))
+        .execute(&self.pool)
         .await?;
-        tx.commit().await?;
-        Ok(Append {
-            id,
-            token,
-            offset: 0,
-            entries: 0,
-        })
-    }
-
-    pub(crate) async fn attach_span(
-        &self,
-        append: &Append,
-        dest: &Destination,
-        part: &mut PartRecord,
-        seal: bool,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let size = append.offset as i64 + part.size;
-        let status = if seal { "ready" } else { "open" };
-        let result = sqlx::query(
-            "UPDATE local_packs SET entries=entries+1, status=? WHERE block_id=? AND status='open'",
-        )
-        .bind(status)
-        .bind(append.id)
-        .execute(&mut *tx)
-        .await?;
-        ensure!(result.rows_affected() == 1, RequestError::NoSuchUpload);
-        sqlx::query("UPDATE telegram_blocks SET size=? WHERE id=?")
-            .bind(size)
-            .bind(append.id)
-            .execute(&mut *tx)
-            .await?;
-        part.blocks.push(BlockRef {
-            id: append.id,
-            ordinal: 0,
-            offset: 0,
-            size: part.size,
-            document_size: size,
-            document_offset: append.offset as i64,
-            storage_id: dest.storage_id,
-            backend: dest.backend,
-            chat_id: dest.chat_id,
-            location: BlockLocation::Local(append.token),
-        });
-        // The previous last owner can disappear while the append is syncing.
-        // The append lock excludes local cleanup until this span takes over.
-        if append.offset != 0 {
-            sqlx::query("DELETE FROM gc_queue WHERE block_id=? AND state='local'")
-                .bind(append.id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let released = Self::save_part_tx(&mut tx, part, None).await?;
-        tx.commit().await?;
-        self.released(released);
         Ok(())
     }
 
-    pub(crate) async fn seal_packs(&self, through_ms: i64) -> Result<()> {
-        sqlx::query("UPDATE local_packs SET status='ready' WHERE status='open' AND deadline_ms<=?")
-            .bind(through_ms)
-            .execute(&self.pool)
-            .await?;
+    /// Free the largest idle document first. Leave other uploads open while a
+    /// sealed document is already waiting to make space.
+    pub(crate) async fn relieve_pressure(&self, busy: &[i64]) -> Result<()> {
+        sqlx::query(
+            "UPDATE local_packs SET status='ready' WHERE block_id=(
+                SELECT p.block_id FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id
+                WHERE p.status='open' AND p.entries>0
+                  AND p.block_id NOT IN (SELECT value FROM json_each(?))
+                  AND NOT EXISTS (SELECT 1 FROM gc_queue WHERE block_id=p.block_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM local_packs r WHERE r.status='ready' AND r.retry_at<=unixepoch()
+                        AND NOT EXISTS (SELECT 1 FROM gc_queue WHERE block_id=r.block_id)
+                  )
+                ORDER BY p.lane='' DESC, b.size DESC LIMIT 1
+             )",
+        )
+        .bind(Json(busy))
+        .execute(&self.pool)
+        .await?;
+        self.packs.changed.notify_one();
         Ok(())
     }
 }

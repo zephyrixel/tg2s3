@@ -43,14 +43,16 @@ impl BlockStore for Streamed {
         data: Vec<u8>,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let first = {
+            let count = {
                 let mut parts = self.parts.lock().unwrap();
                 parts.push((id, index, total, data));
-                parts.len() == 1
+                parts.len()
             };
-            if first {
-                self.started.notify_one();
-                self.resume.notified().await;
+            // A second RPC must start while the first one is still in flight.
+            match count {
+                1 => self.resume.notified().await,
+                2 => self.started.notify_one(),
+                _ => {}
             }
             Ok(())
         })
@@ -118,7 +120,7 @@ async fn put(engine: &Engine, key: &str, bytes: Bytes) -> Result<ObjectRecord> {
 async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> Result<()> {
     let dir = tempdir()?;
     let config = Config::parse(
-        "[telegram]\nchat_id=-100\nbackend='grammers'\n[buckets.bucket]\npacking=true\n[packing]\nmax_files=2",
+        "[telegram]\nchat_id=-100\nbackend='grammers'\nchunk_size=1572864\n[buckets.bucket]\npacking=true",
         dir.path(),
     )?;
     let db = Db::open_with_packing(&config.db_path, true).await?;
@@ -145,7 +147,7 @@ async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> 
     let stop = CancellationToken::new();
     let worker = tokio::spawn(engine.clone().run_background_packs(stop.clone()));
     let size = SEGMENT as usize;
-    let a = put(&engine, "a", Bytes::from(vec![1; size + 3])).await?;
+    let a = put(&engine, "a", Bytes::from(vec![1; 2 * size + 3])).await?;
     timeout(Duration::from_secs(3), client.started.notified()).await?;
     let b = timeout(
         Duration::from_secs(3),
@@ -165,28 +167,112 @@ async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> 
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
     assert_eq!(
         engine.db.pack_stats().await?.retired_bytes,
-        2 * SEGMENT as i64
+        3 * SEGMENT as i64
     );
     let bytes = engine.range_stream(read).try_collect::<Vec<_>>().await?;
     assert_eq!(&bytes.concat(), &[2; 3]);
     put(&engine, "tiny", Bytes::from_static(b"abc")).await?;
     engine.flush_packs().await?;
-    assert_eq!(*engine.db.packs.pending.lock().await, 0);
+    assert_eq!(engine.db.packs.bytes().await, 0);
 
     let sends = client.sends.lock().unwrap();
-    let parts = client.parts.lock().unwrap();
-    assert_eq!((sends.len(), parts.len()), (3, 7));
+    let mut parts = client.parts.lock().unwrap();
+    assert_eq!((sends.len(), parts.len()), (3, 9));
     assert_ne!(sends[0].0, sends[1].0);
-    for (&(id, total), segments) in sends.iter().zip(parts.as_chunks::<3>().0) {
-        assert_eq!(total, 2);
+    for (&(id, total), segments) in sends.iter().zip(parts.as_chunks_mut::<4>().0) {
+        assert_eq!(total, 3);
+        assert_eq!(segments[3], (id, 3, 3, vec![]));
+        segments[..3].sort_by_key(|part| part.1);
         assert_eq!(segments[0], (id, 0, -1, vec![1; size]));
+        assert_eq!(segments[1], (id, 1, -1, vec![1; size]));
         assert_eq!(
-            segments[1],
-            (id, 1, -1, [vec![1; 3], vec![2; size - 3]].concat())
+            segments[2],
+            (id, 2, -1, [vec![1; 3], vec![2; size - 3]].concat())
         );
-        assert_eq!(segments[2], (id, 2, 2, vec![]));
     }
-    assert_eq!(parts[6], (sends[2].0, 0, 1, b"abc".to_vec()));
+    assert_eq!(parts[8], (sends[2].0, 0, 1, b"abc".to_vec()));
+    Ok(())
+}
+
+async fn bot_config(dir: &tempfile::TempDir, setting: &str) -> Result<(Config, MockState)> {
+    let (address, tg) = mock_server().await?;
+    let config = Config::parse(
+        &format!(
+            r#"
+            telegram.chat_id = -100
+            telegram.bot_token = "fixture"
+            telegram.api_url = "http://{address}"
+            buckets.bucket.packing = true
+            {setting}
+        "#
+        ),
+        dir.path(),
+    )?;
+    Ok((config, tg))
+}
+
+#[tokio::test]
+async fn multipart_splits_only_its_own_tail_and_releases_it_on_completion() -> Result<()> {
+    use crate::model::{CompletionRequest, RequestedPart};
+
+    let dir = tempdir()?;
+    let (config, _) = bot_config(&dir, "telegram.chunk_size = 8").await?;
+    let engine = crate::bootstrap::prepare(config).await?;
+    let start = async |key: &str| {
+        engine
+            .create_multipart("bucket", key, ObjectMetadata::default())
+            .await
+    };
+    let part = async |key: &str, id: &str, n| {
+        let body = UploadInput::new(write_bytes(Bytes::from_static(b"abc")), Some(3));
+        engine.upload_part("bucket", key, id, n, body).await
+    };
+    let a = start("a").await?;
+    let b = start("b").await?;
+    let first = part("a", &a, 1).await?;
+    let other = part("b", &b, 1).await?;
+    let id = first.blocks[0].id;
+    assert_ne!(other.blocks[0].id, id);
+    let request = CompletionRequest {
+        parts: vec![RequestedPart {
+            number: 1,
+            etag: first.etag,
+            checksum: None,
+        }],
+        checksum: None,
+        kind: None,
+        size: Some(3),
+    };
+    engine
+        .complete_multipart("bucket", "a", &a, &request, &ObjectCondition::default())
+        .await?;
+    let c = start("c").await?;
+    let next = part("c", &c, 1).await?;
+    assert_eq!((next.blocks[0].id, next.blocks[0].document_offset), (id, 3));
+    assert_eq!(part("b", &b, 2).await?.blocks[0].id, other.blocks[0].id);
+    engine.abort_multipart("bucket", "c", &c).await?;
+    let tail = put(&engine, "d", Bytes::from_static(b"de")).await?;
+    assert_eq!((tail.blocks[0].id, tail.blocks[0].document_offset), (id, 6));
+
+    // Fill the last two bytes of B's document. A short third part must
+    // release both reservations and leave its first two parts intact.
+    let short = UploadInput::new(write_bytes(Bytes::from_static(b"ab")), Some(3));
+    let err = engine
+        .upload_part("bucket", "b", &b, 3, short)
+        .await
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&RequestError::IncompleteBody));
+    assert_eq!(engine.db.packs.bytes().await, 14);
+    let split = part("b", &b, 3).await?;
+    let [left, right] = split.blocks.as_slice() else {
+        panic!("expected a split part")
+    };
+    assert_eq!(
+        (left.id, left.document_offset, left.size),
+        (other.blocks[0].id, 6, 2)
+    );
+    assert_ne!(left.id, right.id);
+    assert_eq!((right.offset, right.document_offset, right.size), (2, 0, 1));
     Ok(())
 }
 
@@ -196,25 +282,8 @@ async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> R
     use crate::model::BlockLocation;
     use std::io::Write;
 
-    let (address, tg) = mock_server().await?;
     let dir = tempdir()?;
-    let config = Config::parse(
-        &format!(
-            r#"
-        [telegram]
-        chat_id = -100
-        bot_token = "fixture"
-        api_url = "http://{address}"
-        [buckets.bucket]
-        packing = true
-        [packing]
-        max_file_size = 3
-        target_size = 6
-        max_pending_bytes = 6
-    "#
-        ),
-        dir.path(),
-    )?;
+    let (config, tg) = bot_config(&dir, "packing.max_pending_bytes = 6").await?;
     let engine = crate::bootstrap::prepare(config.clone()).await?;
     let a = put(&engine, "a", Bytes::from_static(b"one")).await?;
     let b = put(&engine, "b", Bytes::from_static(b"two")).await?;

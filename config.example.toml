@@ -14,7 +14,7 @@ delete_backend = "original"        # original, bot_api or grammers (same bot and
 # local_bot_api = true
 # proxy_url = "http://127.0.0.1:8080"       # Optional HTTP proxy for the Bot API
 # local_files_root = "/var/lib/telegram-bot-api"
-# chunk_size = 16_777_216          # Defaults to 16 MiB for Bot API or 64 MiB for grammers
+# chunk_size = 16_777_216          # Defaults to 16 MiB for Bot API or 128 MiB for grammers
 timeout_secs = 300
 
 # For grammers reads, writes or deletion, use one channel selector and credentials from my.telegram.org.
@@ -56,10 +56,8 @@ public_max_age = 300               # Seconds for public reads with no object cac
 # Keep <db_path>.packs on persistent storage and back it up with the catalog.
 [packing]
 enabled = false
-max_file_size = 1_048_576         # Ordinary small objects in bytes
-target_size = 8_388_608           # Multipart packs use telegram.chunk_size
-max_files = 256                   # Entries per pack
-max_wait_secs = 10                # From the first entry
+idle_secs = 10                    # Since the last successful append
+max_age_secs = 60                 # Since the first successful append
 max_pending_bytes = 1_073_741_824 # All local packs together, separate from spool
 
 [cors]

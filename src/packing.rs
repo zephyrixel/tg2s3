@@ -4,16 +4,17 @@ mod files;
 mod local;
 mod session;
 mod worker;
+pub(crate) use files::AppendFile;
 pub(crate) use session::{SEGMENT, Session};
 pub(crate) use worker::Worker;
 
 use crate::block_store::Store;
 use crate::config::Config;
 use crate::model::TelegramBackend;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -25,8 +26,6 @@ pub(crate) enum Problem {
     Temporary,
 }
 
-pub(crate) type PackInput = Box<dyn tokio::io::AsyncBufRead + Send + Unpin>;
-
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -34,34 +33,60 @@ pub(crate) fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+pub(crate) const APPEND_BUFFER: usize = 128 * 1024;
+
+#[derive(Clone, PartialEq)]
+enum Writer {
+    Upload(String),
+    Bucket(String),
+}
+
+/// Committed local bytes plus reservations. A writer owns only the suffix
+/// beyond the catalog size. The process lock makes reservations ephemeral.
+#[derive(Default)]
+struct Pending {
+    bytes: u64,
+    writers: HashMap<i64, (Writer, u64)>,
+}
+
+impl Pending {
+    fn busy(&self) -> Vec<i64> {
+        self.writers.keys().copied().collect()
+    }
+}
+
 pub(crate) struct Packs {
     directory: PathBuf,
-    // Serialize the local append + catalog handoff with sealing and unlink.
-    // No client or Telegram I/O happens while holding this lock.
-    pub pending: Mutex<u64>,
+    pending: Mutex<Pending>,
+    released: Notify,
     pub worker: Mutex<()>,
     pub changed: Notify,
-    pub buffers: Arc<Semaphore>,
 }
 
 impl Packs {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             directory,
-            pending: Mutex::new(0),
+            pending: Mutex::default(),
+            released: Notify::new(),
             worker: Mutex::default(),
             changed: Notify::new(),
-            buffers: Arc::new(Semaphore::new(32 * 1024 * 1024)),
         }
+    }
+
+    pub async fn bytes(&self) -> u64 {
+        self.pending.lock().await.bytes
     }
 }
 
 pub(crate) struct Destination {
     pub bucket: String,
-    pub lane: String,
+    pub upload: String,
+    pub number: i32,
     pub storage_id: i64,
     pub chat_id: i64,
     pub backend: TelegramBackend,
+    pub size: u64,
     pub target: u64,
 }
 
@@ -74,32 +99,39 @@ impl Destination {
         number: i32,
         size: u64,
     ) -> Option<Self> {
-        if !config.pack_bucket(bucket) {
+        let target = (store.chunk_size as u64).min(config.packing.max_pending_bytes);
+        // A full document has nothing to gain from sharing an append file.
+        if !config.pack_bucket(bucket) || size == 0 || size >= target {
             return None;
         }
-        let config = &config.packing;
-        let chunk = (store.chunk_size as u64).min(config.max_pending_bytes);
-        if size == 0 || size > chunk {
-            return None;
-        }
-        // Part 1 below the S3 minimum can only be published by itself.
-        let (lane, target) = if size <= config.max_file_size
-            && (number == 0 || number == 1 && size < crate::engine::MIN_MULTIPART_PART as u64)
-        {
-            (String::new(), config.target_size.min(chunk))
-        } else if number > 0 && size <= chunk / 2 {
-            (upload.to_owned(), chunk)
-        } else {
-            return None;
-        };
         Some(Self {
             bucket: bucket.to_owned(),
-            lane,
+            upload: upload.to_owned(),
+            number,
+            size,
             target,
             storage_id: store.id,
             chat_id: store.chat_id,
             backend: store.client.active_backend(),
         })
+    }
+
+    pub fn buffered_put(&self) -> bool {
+        self.number == 0 && self.size <= APPEND_BUFFER as u64
+    }
+
+    // Already buffered PUTs can queue on a single bucket tail without
+    // waiting for another client to finish transmitting its body.
+    fn writer(&self) -> Writer {
+        if self.buffered_put() {
+            Writer::Bucket(self.bucket.clone())
+        } else {
+            Writer::Upload(self.upload.clone())
+        }
+    }
+
+    pub fn lane(&self) -> &str {
+        if self.number == 0 { "" } else { &self.upload }
     }
 }
 
@@ -107,7 +139,7 @@ pub(crate) struct Append {
     pub id: i64,
     pub token: Uuid,
     pub offset: u64,
-    pub entries: u32,
+    pub size: u64,
 }
 
 #[derive(Debug)]

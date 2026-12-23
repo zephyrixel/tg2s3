@@ -287,9 +287,6 @@ impl Db {
             blocks,
         };
         self.released(released || has_unused);
-        if completion.is_some() {
-            self.packs.changed.notify_one();
-        }
         Ok(Some(object))
     }
 

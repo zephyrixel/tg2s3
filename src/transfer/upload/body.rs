@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream::Fuse};
 use md5::{Digest, Md5};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// The input stream is checked and hashed once, irrespective of how its
 /// frames happen to straddle Telegram document boundaries.
@@ -84,6 +85,17 @@ impl<'a> UploadBody<'a> {
         let len = (end - self.position).min(self.pending.len() as i64);
         self.position += len;
         Ok(Some(self.pending.split_to(len as usize)))
+    }
+
+    pub(super) async fn write_until(
+        &mut self,
+        end: i64,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        while let Some(frame) = self.next_until(end).await? {
+            writer.write_all(&frame).await?;
+        }
+        Ok(())
     }
 
     pub(super) fn finish(

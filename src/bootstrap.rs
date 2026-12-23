@@ -103,7 +103,7 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
     // A retired store with only queued deletes can stay offline. Never
     // route its messages through another bucket or the default client.
     let mut stores = Stores::default();
-    stores.paced = config.packing_enabled() || *db.packs.pending.lock().await != 0;
+    stores.paced = config.packing_enabled() || db.packs.bytes().await != 0;
     for (name, usage) in required {
         ensure!(
             usage.reads.is_empty() && !usage.has_attempts,

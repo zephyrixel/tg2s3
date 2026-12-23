@@ -1,7 +1,6 @@
 use super::{Pack, Problem, Session};
 use crate::block_store::{Store, Stores};
 use crate::db::Db;
-use crate::engine::now;
 use crate::model::TelegramBackend;
 use crate::request_error::RequestError;
 use crate::telegram::{PreparedDocument, Rejection};
@@ -33,7 +32,7 @@ impl Worker {
         let mut sessions = HashMap::<_, Session>::new();
         let mut active = HashSet::new();
         loop {
-            let since = now();
+            let since = super::now_ms();
             if stop.is_cancelled() {
                 while let Some(job) = tasks.join_next().await {
                     let (_, result) = job?;
@@ -42,13 +41,13 @@ impl Worker {
                 return Ok(());
             }
             let pending = {
-                let bytes = self.db.packs.pending.lock().await;
-                if *bytes != 0 {
+                let state = self.db.packs.pending.lock().await;
+                if state.bytes != 0 {
                     self.db
-                        .seal_packs(if flush { i64::MAX } else { super::now_ms() })
+                        .seal_packs(if flush { i64::MAX } else { since }, &state.busy())
                         .await?;
                 }
-                *bytes
+                state.bytes
             };
             if pending == 0 {
                 if flush {
@@ -81,7 +80,7 @@ impl Worker {
                 }
             }
             if flush && tasks.is_empty() {
-                let bytes = *self.db.packs.pending.lock().await;
+                let bytes = self.db.packs.bytes().await;
                 ensure!(
                     bytes == 0,
                     "{bytes} local bytes remain blocked or awaiting retry, see inspect --packs"
@@ -175,11 +174,19 @@ impl Worker {
                     pack.size,
                 )))
             }
-            TelegramBackend::Grammers => {
-                let _slot = self.slots.acquire().await?;
-                session.upload(&self.db, store, file, pack, filename).await
-            }
+            TelegramBackend::Grammers => session.upload(self, store, file, pack, filename).await,
         }
+    }
+
+    pub(super) async fn segment_slot(
+        &self,
+        store: &Store,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        let slot = self.slots.acquire().await?;
+        if self.db.bot_cooling(store.bot_id).await? {
+            anyhow::bail!(RequestError::SlowDown);
+        }
+        Ok(slot)
     }
 
     async fn failure(

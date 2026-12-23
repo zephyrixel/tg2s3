@@ -15,7 +15,7 @@ impl Engine {
     }
 
     pub async fn run_background_packs(self, stop: CancellationToken) {
-        if !self.config.packing_enabled() && *self.db.packs.pending.lock().await == 0 {
+        if !self.config.packing_enabled() && self.db.packs.bytes().await == 0 {
             return;
         }
         let _worker = self.db.packs.worker.lock().await;

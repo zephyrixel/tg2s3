@@ -1,86 +1,119 @@
-use super::{Destination, PackInput, Packs, SEGMENT, now_ms};
+use super::{Append, AppendFile, Destination, Packs};
 use crate::config::PackingConfig;
 use crate::db::Db;
-use crate::model::{PartRecord, TelegramBackend};
+use crate::model::PartRecord;
 use crate::request_error::RequestError;
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use std::collections::HashSet;
+use tokio_util::sync::CancellationToken;
 
 impl Packs {
     pub async fn recover(&self, db: &Db, enabled: bool) -> Result<()> {
-        *self.pending.lock().await = db.pack_bytes().await?;
+        self.pending.lock().await.bytes = db.pack_bytes().await?;
         self.cleanup(db, &HashSet::new()).await?;
         self.check_files(enabled, db.local_prefixes().await?)
             .await?;
         if !enabled {
-            db.seal_packs(i64::MAX).await?;
+            db.seal_packs(i64::MAX, &[]).await?;
         }
         Ok(())
     }
 
     pub(super) async fn cleanup(&self, db: &Db, active: &HashSet<i64>) -> Result<Vec<i64>> {
-        let mut used = self.pending.lock().await;
+        let mut state = self.pending.lock().await;
         let mut removed = Vec::new();
         for (id, token, size) in db.disposable_packs().await? {
-            if !active.contains(&id) {
+            if !active.contains(&id) && !state.writers.contains_key(&id) {
                 self.truncate(token, 0).await?;
                 db.forget_pack(id).await?;
-                *used -= size;
+                state.bytes -= size;
                 removed.push(id);
             }
         }
         Ok(removed)
     }
 
-    /// The request has already been validated. Never wait on a client or
-    /// Telegram between choosing an append offset and committing its span.
+    /// Serialize only allocation. Parts of the same upload take turns at
+    /// their tail. Independent bodies can stream into different files.
+    async fn reserve(
+        &self,
+        db: &Db,
+        dest: &Destination,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Append>> {
+        let writer = dest.writer();
+        loop {
+            let released = self.released.notified();
+            let mut state = self.pending.lock().await;
+            ensure!(!cancel.is_cancelled(), "upload cancelled");
+            if state.writers.values().any(|(active, _)| active == &writer) {
+                drop(state);
+                tokio::select! {
+                    _ = released => continue,
+                    _ = cancel.cancelled() => bail!("upload cancelled"),
+                }
+            }
+            let busy = state.busy();
+            let reserved: u64 = state.writers.values().map(|(_, bytes)| bytes).sum();
+            if state.bytes + dest.size > limit || reserved + dest.size > self.available()? {
+                db.relieve_pressure(&busy).await?;
+                bail!(RequestError::SlowDown);
+            }
+
+            let plan = db.plan_append(dest, &busy).await?;
+            state.bytes += dest.size;
+            for pos in &plan {
+                state.writers.insert(pos.id, (writer.clone(), pos.size));
+            }
+            return Ok(plan);
+        }
+    }
+
+    /// The caller runs this handoff in a task that survives cancellation.
+    /// Cancellation interrupts the input stream, never the commit or rollback.
     pub async fn store(
         &self,
         db: &Db,
-        dest: Destination,
+        dest: &Destination,
         config: &PackingConfig,
-        mut part: PartRecord,
-        source: PackInput,
+        cancel: &CancellationToken,
+        write: impl AsyncFnOnce(&mut [AppendFile]) -> Result<PartRecord>,
     ) -> Result<PartRecord> {
-        let mut used = self.pending.lock().await;
-        let size = part.size as u64;
-        if *used + size > config.max_pending_bytes {
-            db.seal_packs(i64::MAX).await?;
-            self.changed.notify_one();
-            bail!(RequestError::SlowDown);
-        }
-        let deadline = now_ms() + config.max_wait_secs as i64 * 1000;
-        let position = db.append_position(&dest, &part, deadline).await?;
-        let end = position.offset + size;
-        let pressure = config.max_pending_bytes * 9 / 10;
-        let seal = end >= dest.target
-            || position.entries + 1 >= config.max_files
-            || (*used < pressure && *used + size >= pressure);
+        let plan = self
+            .reserve(db, dest, config.max_pending_bytes, cancel)
+            .await?;
         let result = async {
-            self.append(position.token, position.offset, source, size)
-                .await?;
-            db.attach_span(&position, &dest, &mut part, seal).await
+            let mut part = self.append(&plan, cancel, write).await?;
+            db.attach_spans(&plan, dest, &mut part, config).await?;
+            Ok(part)
         }
         .await;
-        if let Err(error) = result {
-            // A failed commit can be ambiguous. Only undo uncommitted bytes.
-            if db.committed_size(position.id).await? == position.offset {
-                self.truncate(position.token, position.offset).await?;
-                if position.offset == 0 {
-                    db.forget_pack(position.id).await?;
+
+        let mut state = self.pending.lock().await;
+        for pos in &plan {
+            state.writers.remove(&pos.id);
+        }
+        self.released.notify_waiters();
+        self.changed.notify_one();
+        if result.is_err() {
+            // All spans commit atomically. Check the first cursor in case
+            // SQLite committed but the acknowledgement was lost.
+            let first = &plan[0];
+            if db.committed_size(first.id).await? == first.offset {
+                for pos in plan {
+                    self.truncate(pos.token, pos.offset).await?;
+                    state.bytes -= pos.size;
+                    if pos.offset == 0 {
+                        db.forget_pack(pos.id).await?;
+                    }
                 }
-            } else {
-                *used += size;
-                self.changed.notify_one();
             }
-            return Err(error);
+        } else if state.bytes >= config.max_pending_bytes * 9 / 10
+            && let Err(error) = db.relieve_pressure(&state.busy()).await
+        {
+            tracing::warn!(%error, "could not seal a pack under disk pressure");
         }
-        *used += size;
-        let full_segment =
-            dest.backend == TelegramBackend::Grammers && position.offset / SEGMENT != end / SEGMENT;
-        if seal || position.offset == 0 || full_segment {
-            self.changed.notify_one();
-        }
-        Ok(part)
+        result
     }
 }

@@ -23,9 +23,9 @@ on cancellation. Startup removes old `.part` files left by previous releases.
 by default). A file may be much larger than this quota. Allow room for at
 least one chunk per concurrent upload. An exhausted quota returns
 `503 SlowDown` without publishing a partial object. Setting the quota to
-`0` disables nonempty uploads that lack a length. Direct uploads with a known
-length use no spool space. Packed writes can use the spool while validating
-a request. Leave free space for the catalog, WAL and durable packs.
+`0` disables nonempty uploads that lack a length. Known-length uploads use no spool space,
+including packed writes. Leave free space for the catalog, WAL and durable
+packs.
 
 HEAD reads only object metadata. Range GET seeks to the first matching block
 and pins just the blocks needed for the response. GET waits for the first
@@ -139,10 +139,8 @@ show the defaults. A bucket can also opt out of global packing with
 ```toml
 [packing]
 enabled = false
-max_file_size = 1_048_576
-target_size = 8_388_608
-max_files = 256
-max_wait_secs = 10
+idle_secs = 10
+max_age_secs = 60
 max_pending_bytes = 1_073_741_824
 
 [buckets.cloudreve]
@@ -158,34 +156,46 @@ contents and back it up together with the stopped catalog. Losing it can
 lose acknowledged data. Startup truncates uncommitted tails and refuses
 to serve if a required file is missing or short.
 
-- Each bucket appends small PUTs to a separate document for its current
-  store and protocol. The same path handles a first multipart part below
-  5 MiB that fits `max_file_size`, including single-part Cloudreve uploads.
-  Empty objects need no document.
-- Other parts up to half a document share a pack within their upload ID.
-  Their target is `telegram.chunk_size`. Parts can arrive out of order,
-  be replaced or resume after restart. Completion seals that upload's pack.
-  Larger uploads retain the direct streaming path.
-- Sizes are in bytes. Choose `0 < max_file_size <= target_size <= max_pending_bytes`.
-  Both targets are capped by `telegram.chunk_size` and the pending budget.
-  A pack closes at its target, before the next entry would overflow it,
-  at `max_files`, or after `max_wait_secs` from the first entry. New writes
-  can start the next pack while the previous one is uploading.
-- Known-length candidates up to 8 MiB share a 32 MiB memory budget during
-  validation. Overflow and larger candidates use the temporary spool.
-  Known bodies larger than both 8 MiB and the spool quota stream directly.
-  `max_pending_bytes` separately bounds local pack payloads across all
-  buckets, including failed sends and files held by existing readers.
-  Crossing 90% closes the current pack. Exceeding the budget seals open
-  packs and returns `503 SlowDown`. Leave additional space for filesystem
-  overhead and other users of the volume.
+- Each document is capped at the smaller of `telegram.chunk_size` and
+  `packing.max_pending_bytes`. Nonempty PUTs and multipart parts smaller
+  than that cap qualify. Larger writes and full documents stream directly.
+  The grammers default is 128 MiB. The public Bot API defaults to 16 MiB.
+- An active multipart upload has exclusive use of its current tail. Parts
+  of the same upload take turns appending. A part can fill that document
+  and continue in a new one. For example, after five 25 MiB parts, the sixth
+  writes 3 MiB to finish a 128 MiB document and 22 MiB to the next one.
+  Both spans commit together under one S3 part number, ETag and checksum.
+- Completion, abort or expiry releases any still-referenced open tail.
+  A PUT or a new upload borrows the fullest compatible idle document that
+  fits its first write. Only the same bucket, store and protocol can share
+  a document. This preserves existing pre-uploads and avoids splitting
+  independent small objects across documents.
+- A full document seals immediately. Otherwise `idle_secs` counts from
+  the latest successful append and `max_age_secs` from the first. The
+  earlier deadline wins. An append already in progress can finish first.
+  These deadlines control sealing. Telegram confirmation can come later.
+- Known-length bodies stream into uncommitted space in the pack files.
+  PUTs that fit in the 128 KiB write buffer finish reading before waiting
+  for the bucket tail. Disconnects and validation failures roll back the
+  append. Unknown-length bodies still use the bounded temporary spool to
+  determine their size.
+- `max_pending_bytes` covers all buckets, including reserved space,
+  failed sends and files held by readers. At 90% the worker prioritizes
+  sealing the largest idle document. Writes that cannot reserve space
+  receive `503 SlowDown`. On Unix the service also checks filesystem space,
+  leaving up to 16 MiB (1% on small volumes) for the catalog and WAL.
+  Allow additional room for filesystem overhead and other writers.
+
+When upgrading, `max_wait_secs` is accepted as an alias for `max_age_secs`.
+Remove `max_file_size`, `target_size` and `max_files` from older configs.
+They now produce a warning and have no effect.
 
 The Bot API sends a sealed pack as one document. With grammers,
 [MTProto streamed uploads](https://core.telegram.org/api/files#streamed-uploads)
-pre-upload each full 512 KiB segment while more entries arrive. A partial
-tail waits for sealing. Temporary parts can expire. After expiry or a
-restart, the worker rebuilds them from disk. The wait setting controls
-sealing, and Telegram may confirm the message later.
+pre-upload full 512 KiB segments of the committed prefix. Up to four segments
+per document share the global upload slots. The final segment waits for
+sealing and acknowledgement of all earlier segments. After session expiry
+or a restart the worker rebuilds temporary parts from disk.
 
 While packing is active, direct and packed sends share a schedule per
 bot and chat. Multi-document streams can send a short burst against the
@@ -315,8 +325,8 @@ deletion available.
 
 In grammers mode each upload block is sent as a Telegram document and reads
 use MTProto range downloads. No Bot API `getFile` call or local Bot API file
-cache is involved. The default chunk size is 64 MiB when
-`telegram.chunk_size` is omitted; set it explicitly to tune memory and Telegram
+cache is involved. The default chunk size is 128 MiB when
+`telegram.chunk_size` is omitted. Set it explicitly to tune memory and Telegram
 request behavior. Switching the backend does not move old messages. Existing
 blocks continue to use the backend stored in their metadata, so keep the
 grammers credentials available while live blocks need MTProto reads or
@@ -514,7 +524,7 @@ Bot API Server can be selected with
 `telegram.local_bot_api=true` and a custom `telegram.api_url`.
 
 The grammers backend additionally needs an API ID/API hash and a persistent
-session file. It defaults to 64 MiB chunks when `telegram.chunk_size` is omitted
+session file. It defaults to 128 MiB chunks when `telegram.chunk_size` is omitted
 and does not use the local Bot API cache.
 
 ## Storage boundaries and Multipart listing

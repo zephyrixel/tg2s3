@@ -31,14 +31,16 @@ impl Db {
         })
     }
 
-    pub(crate) async fn next_pack_check(&self, since: i64) -> Result<Option<i64>> {
+    // Overdue tails that survived sealing are busy. Their writers wake
+    // the scheduler on release, so only arm timers for future deadlines.
+    pub(crate) async fn next_pack_check(&self, since_ms: i64) -> Result<Option<i64>> {
         Ok(sqlx::query_scalar(
             "SELECT min(due) FROM (
-                SELECT min(deadline_ms) AS due FROM local_packs WHERE status='open'
+                SELECT min(deadline_ms) AS due FROM local_packs WHERE status='open' AND deadline_ms>?2
                 UNION ALL SELECT min(retry_at)*1000 FROM local_packs WHERE status IN ('open','ready') AND retry_at>?1
                 UNION ALL SELECT min(retry_at)*1000 FROM gc_bot_limits WHERE retry_at>?1
              )"
-        ).bind(since).fetch_one(&self.pool).await?)
+        ).bind(since_ms/1000).bind(since_ms).fetch_one(&self.pool).await?)
     }
 
     /// Persist uncertainty before the first RPC that can create a message.

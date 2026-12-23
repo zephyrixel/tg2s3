@@ -22,7 +22,7 @@ const MAX_RATE_BPS: u64 = 1024 * 1024 * 1024 * 1024;
 pub const MAX_GC_LIMIT: usize = 100_000;
 pub const DEFAULT_MULTIPART_TTL_HOURS: u32 = 24;
 pub const DEFAULT_BOT_API_CHUNK_SIZE: usize = 16 * 1024 * 1024;
-pub const DEFAULT_GRAMMERS_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+pub const DEFAULT_GRAMMERS_CHUNK_SIZE: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_OBJECT_SIZE: i64 = 50 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_SPOOL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -45,28 +45,12 @@ impl BucketConfig {
     }
 }
 
-#[derive(Clone, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone)]
 pub struct PackingConfig {
     pub enabled: bool,
-    pub max_file_size: u64,
-    pub target_size: u64,
-    pub max_files: u32,
-    pub max_wait_secs: u64,
+    pub idle_secs: u64,
+    pub max_age_secs: u64,
     pub max_pending_bytes: u64,
-}
-
-impl Default for PackingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_file_size: 1024 * 1024,
-            target_size: 8 * 1024 * 1024,
-            max_files: 256,
-            max_wait_secs: 10,
-            max_pending_bytes: 1024 * 1024 * 1024,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -148,17 +132,13 @@ impl Config {
     fn validate(&self) -> Result<()> {
         self.telegram.validate()?;
         let pack = &self.packing;
-        if !(1..=pack.target_size).contains(&pack.max_file_size)
-            || !(pack.target_size..=MAX_OBJECT_SIZE).contains(&pack.max_pending_bytes)
-        {
-            bail!(
-                "packing sizes must satisfy 0 < max_file_size <= target_size <= max_pending_bytes <= {MAX_OBJECT_SIZE}"
-            );
+        if !(1..=MAX_OBJECT_SIZE).contains(&pack.max_pending_bytes) {
+            bail!("packing.max_pending_bytes must be between 1 and {MAX_OBJECT_SIZE}");
         }
-        if pack.max_files == 0 || !(1..=MAX_TIMEOUT_SECS).contains(&pack.max_wait_secs) {
-            bail!(
-                "packing.max_files must be positive and max_wait_secs must be between 1 and {MAX_TIMEOUT_SECS}"
-            );
+        if !(1..=MAX_TIMEOUT_SECS).contains(&pack.idle_secs)
+            || !(1..=MAX_TIMEOUT_SECS).contains(&pack.max_age_secs)
+        {
+            bail!("packing.idle_secs and max_age_secs must be between 1 and {MAX_TIMEOUT_SECS}");
         }
         if self.auth.region.is_empty() {
             bail!("s3.region must not be empty");
@@ -385,6 +365,9 @@ mod tests {
             "telegram.timeout_secs = 0",
             "telegram.delete_backend = 'automatic'",
             "gc.multipart_ttl_hours = 0",
+            "packing.idle_secs = 0",
+            "packing.max_age_secs = 0",
+            "packing.max_pending_bytes = 0",
             "s3.region = ' '",
             "s3.public_reed = []",
             "buckets.A.public_prefixes = ['']",

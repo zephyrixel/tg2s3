@@ -1,5 +1,6 @@
-use super::{PackInput, Packs};
+use super::{Append, Packs};
 use crate::block_store::DownloadStream;
+use crate::model::PartRecord;
 use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
 use std::io::{ErrorKind, SeekFrom};
@@ -7,7 +8,13 @@ use std::path::PathBuf;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub(crate) struct AppendFile {
+    pub file: File,
+    pub size: u64,
+}
 
 impl Packs {
     pub fn path(&self, token: Uuid) -> PathBuf {
@@ -48,33 +55,65 @@ impl Packs {
         .await?
     }
 
-    pub async fn append(
-        &self,
-        token: Uuid,
-        offset: u64,
-        mut source: PackInput,
-        size: u64,
-    ) -> Result<()> {
+    /// Reserve headroom for the catalog and WAL on the same filesystem.
+    #[cfg(unix)]
+    pub(super) fn available(&self) -> Result<u64> {
+        let fs = rustix::fs::statvfs(&self.directory)?;
+        let margin = (fs.f_blocks * fs.f_frsize / 100).min(16 * 1024 * 1024);
+        Ok((fs.f_bavail * fs.f_frsize).saturating_sub(margin))
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn available(&self) -> Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    async fn open_append(&self, pos: &Append) -> Result<AppendFile> {
         let mut file = File::options()
             .write(true)
-            .create_new(offset == 0)
-            .open(self.path(token))
+            .create_new(pos.offset == 0)
+            .open(self.path(pos.token))
             .await?;
-        if offset > 0 {
+        if pos.offset != 0 {
             let end = file.seek(SeekFrom::End(0)).await?;
             ensure!(
-                end == offset,
+                end == pos.offset,
                 "local pack length differs from the committed prefix"
             );
         }
-        let written = tokio::io::copy_buf(&mut source, &mut file).await?;
-        ensure!(written == size, "short pack input");
-        file.flush().await?;
-        file.sync_all().await?;
-        if offset == 0 {
+        Ok(AppendFile {
+            file,
+            size: pos.size,
+        })
+    }
+
+    pub(super) async fn append(
+        &self,
+        plan: &[Append],
+        cancel: &CancellationToken,
+        write: impl AsyncFnOnce(&mut [AppendFile]) -> Result<PartRecord>,
+    ) -> Result<PartRecord> {
+        let mut files = Vec::with_capacity(plan.len());
+        for pos in plan {
+            files.push(self.open_append(pos).await?);
+        }
+        let result = tokio::select! {
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("upload cancelled")),
+            part = write(&mut files) => part,
+        };
+        // Drain outstanding filesystem work before a cancelled write can
+        // race truncation. Only a fully validated part needs syncing.
+        for output in &mut files {
+            output.file.flush().await?;
+        }
+        let part = result?;
+        for output in files {
+            output.file.sync_all().await?;
+        }
+        if plan.iter().any(|pos| pos.offset == 0) {
             File::open(&self.directory).await?.sync_all().await?;
         }
-        Ok(())
+        Ok(part)
     }
 
     pub async fn truncate(&self, token: Uuid, offset: u64) -> Result<()> {
