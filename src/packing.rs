@@ -5,6 +5,7 @@ mod local;
 mod session;
 mod worker;
 pub(crate) use files::AppendFile;
+pub(crate) use local::AppendPermit;
 pub(crate) use session::{SEGMENT, Session};
 pub(crate) use worker::Worker;
 
@@ -13,6 +14,7 @@ use crate::config::Config;
 use crate::model::TelegramBackend;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
@@ -46,6 +48,7 @@ enum Writer {
 #[derive(Default)]
 struct Pending {
     bytes: u64,
+    pressure: bool,
     writers: HashMap<i64, (Writer, u64)>,
 }
 
@@ -57,7 +60,7 @@ impl Pending {
 
 pub(crate) struct Packs {
     directory: PathBuf,
-    pending: Mutex<Pending>,
+    pending: Arc<Mutex<Pending>>,
     released: Notify,
     pub worker: Mutex<()>,
     pub changed: Notify,
@@ -67,7 +70,7 @@ impl Packs {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             directory,
-            pending: Mutex::default(),
+            pending: Arc::default(),
             released: Notify::new(),
             worker: Mutex::default(),
             changed: Notify::new(),
@@ -83,6 +86,7 @@ pub(crate) struct Destination {
     pub bucket: String,
     pub upload: String,
     pub number: i32,
+    pub offset: i64,
     pub storage_id: i64,
     pub chat_id: i64,
     pub backend: TelegramBackend,
@@ -97,6 +101,7 @@ impl Destination {
         bucket: &str,
         upload: &str,
         number: i32,
+        offset: i64,
         size: u64,
     ) -> Option<Self> {
         let target = (store.chunk_size as u64).min(config.packing.max_pending_bytes);
@@ -108,6 +113,7 @@ impl Destination {
             bucket: bucket.to_owned(),
             upload: upload.to_owned(),
             number,
+            offset,
             size,
             target,
             storage_id: store.id,
@@ -117,7 +123,7 @@ impl Destination {
     }
 
     pub fn buffered_put(&self) -> bool {
-        self.number == 0 && self.size <= APPEND_BUFFER as u64
+        self.number == 0 && self.offset == 0 && self.size <= APPEND_BUFFER as u64
     }
 
     // Already buffered PUTs can queue on a single bucket tail without

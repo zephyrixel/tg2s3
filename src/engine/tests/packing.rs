@@ -229,9 +229,11 @@ async fn multipart_splits_only_its_own_tail_and_releases_it_on_completion() -> R
     };
     let a = start("a").await?;
     let b = start("b").await?;
-    let first = part("a", &a, 1).await?;
+    let body = UploadInput::new(write_bytes(Bytes::from_static(b"01234567abc")), Some(11));
+    let first = engine.upload_part("bucket", "a", &a, 1, body).await?;
     let other = part("b", &b, 1).await?;
-    let id = first.blocks[0].id;
+    let id = first.blocks[1].id;
+    assert_eq!(first.blocks[1].offset, 8);
     assert_ne!(other.blocks[0].id, id);
     let request = CompletionRequest {
         parts: vec![RequestedPart {
@@ -241,11 +243,14 @@ async fn multipart_splits_only_its_own_tail_and_releases_it_on_completion() -> R
         }],
         checksum: None,
         kind: None,
-        size: Some(3),
+        size: Some(11),
     };
     engine
         .complete_multipart("bucket", "a", &a, &request, &ObjectCondition::default())
         .await?;
+    let read = engine.open_read("bucket", "a", None, |_| Ok(6..11)).await?;
+    let data = engine.range_stream(read).try_collect::<Vec<_>>().await?;
+    assert_eq!(data.concat(), b"67abc");
     let c = start("c").await?;
     let next = part("c", &c, 1).await?;
     assert_eq!((next.blocks[0].id, next.blocks[0].document_offset), (id, 3));
@@ -277,13 +282,42 @@ async fn multipart_splits_only_its_own_tail_and_releases_it_on_completion() -> R
 }
 
 #[tokio::test]
+async fn space_pressure_seals_a_partial_pack_and_resumes_after_cleanup() -> Result<()> {
+    let dir = tempdir()?;
+    let (config, tg) = bot_config(&dir, "packing.max_pending_bytes = 10").await?;
+    let engine = crate::bootstrap::prepare(config).await?;
+    put(&engine, "a", Bytes::from_static(b"pending")).await?;
+    let read = engine.open_read("bucket", "a", None, |_| Ok(0..1)).await?;
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(engine.clone().run_background_packs(stop.clone()));
+
+    let next = put(&engine, "b", Bytes::from_static(b"next"));
+    tokio::pin!(next);
+    tokio::select! {
+        result = &mut next => panic!("write finished while its space was pinned: {result:?}"),
+        started = timeout(Duration::from_secs(2), tg.upload_started.notified()) => started?,
+    }
+    assert_eq!(engine.db.packs.bytes().await, 7);
+    drop(read);
+    timeout(Duration::from_secs(2), next).await??;
+    assert_eq!(engine.db.packs.bytes().await, 4);
+    stop.cancel();
+    worker.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> Result<()> {
     use crate::db::Recovery;
     use crate::model::BlockLocation;
     use std::io::Write;
 
     let dir = tempdir()?;
-    let (config, tg) = bot_config(&dir, "packing.max_pending_bytes = 6").await?;
+    let (config, tg) = bot_config(
+        &dir,
+        "packing.max_pending_bytes = 6\nlimits.limit_wait_secs = 0",
+    )
+    .await?;
     let engine = crate::bootstrap::prepare(config.clone()).await?;
     let a = put(&engine, "a", Bytes::from_static(b"one")).await?;
     let b = put(&engine, "b", Bytes::from_static(b"two")).await?;

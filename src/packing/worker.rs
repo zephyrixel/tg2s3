@@ -41,12 +41,18 @@ impl Worker {
                 return Ok(());
             }
             let pending = {
-                let state = self.db.packs.pending.lock().await;
+                let mut state = self.db.packs.pending.lock().await;
                 if state.bytes != 0 {
+                    let busy = state.busy();
                     self.db
-                        .seal_packs(if flush { i64::MAX } else { since }, &state.busy())
+                        .seal_packs(if flush { i64::MAX } else { since }, &busy)
                         .await?;
+                    // Coalesce concurrent requests into a single sealing pass.
+                    if state.pressure && !flush {
+                        self.db.relieve_pressure(&busy).await?;
+                    }
                 }
+                state.pressure = false;
                 state.bytes
             };
             if pending == 0 {

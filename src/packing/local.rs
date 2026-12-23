@@ -1,11 +1,21 @@
-use super::{Append, AppendFile, Destination, Packs};
-use crate::config::PackingConfig;
+use super::{AppendFile, Destination, Packs, Pending, Writer};
+use crate::config::{Config, PackingConfig};
 use crate::db::Db;
 use crate::model::PartRecord;
 use crate::request_error::RequestError;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use std::collections::HashSet;
+use tokio::sync::OwnedMutexGuard;
+use tokio::time::{Duration, Instant, sleep, timeout_at};
 use tokio_util::sync::CancellationToken;
+
+/// Holds the allocator only through placement. Dropping this before
+/// handoff is cancellation-safe because nothing has been reserved yet.
+pub(crate) struct AppendPermit {
+    state: OwnedMutexGuard<Pending>,
+    writer: Writer,
+    dest: Destination,
+}
 
 impl Packs {
     pub async fn recover(&self, db: &Db, enabled: bool) -> Result<()> {
@@ -27,65 +37,92 @@ impl Packs {
                 self.truncate(token, 0).await?;
                 db.forget_pack(id).await?;
                 state.bytes -= size;
+                self.released.notify_waiters();
                 removed.push(id);
             }
         }
         Ok(removed)
     }
 
-    /// Serialize only allocation. Parts of the same upload take turns at
-    /// their tail. Independent bodies can stream into different files.
-    async fn reserve(
-        &self,
-        db: &Db,
-        dest: &Destination,
-        limit: u64,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Append>> {
+    /// Wait before reading a new part. Once a direct prefix exists, the
+    /// final fragment can always follow it through the streaming path.
+    pub async fn admit(&self, dest: Destination, config: &Config) -> Result<Option<AppendPermit>> {
         let writer = dest.writer();
+        let mut deadline = None;
         loop {
-            let released = self.released.notified();
-            let mut state = self.pending.lock().await;
-            ensure!(!cancel.is_cancelled(), "upload cancelled");
-            if state.writers.values().any(|(active, _)| active == &writer) {
-                drop(state);
-                tokio::select! {
-                    _ = released => continue,
-                    _ = cancel.cancelled() => bail!("upload cancelled"),
+            let mut state = self.pending.clone().lock_owned().await;
+            let busy = state.writers.values().any(|(active, _)| active == &writer);
+            let over_budget = state.bytes + dest.size > config.packing.max_pending_bytes;
+            let low_disk = !busy && !over_budget && {
+                let reserved: u64 = state.writers.values().map(|(_, bytes)| bytes).sum();
+                reserved + dest.size > self.available()?
+            };
+            if !busy && !over_budget && !low_disk {
+                return Ok(Some(AppendPermit {
+                    state,
+                    writer,
+                    dest,
+                }));
+            }
+            if over_budget || low_disk {
+                if dest.offset > 0 {
+                    return Ok(None);
                 }
+                state.pressure = true;
+                self.changed.notify_one();
+                deadline.get_or_insert_with(|| {
+                    Instant::now() + Duration::from_secs(config.limit_wait_secs)
+                });
             }
-            let busy = state.busy();
-            let reserved: u64 = state.writers.values().map(|(_, bytes)| bytes).sum();
-            if state.bytes + dest.size > limit || reserved + dest.size > self.available()? {
-                db.relieve_pressure(&busy).await?;
-                bail!(RequestError::SlowDown);
+            // Subscribe while holding the lock. No wait holds the allocator,
+            // consumes the body or resets the first shortage's deadline.
+            let released = self.released.notified();
+            drop(state);
+            let wake = async {
+                tokio::select! {
+                    _ = released => {},
+                    // Other users of the filesystem cannot notify us.
+                    _ = sleep(Duration::from_secs(1)), if low_disk => {}
+                }
+            };
+            if let Some(until) = deadline {
+                ensure!(Instant::now() < until, RequestError::SlowDown);
+                timeout_at(until, wake)
+                    .await
+                    .map_err(|_| RequestError::SlowDown)?;
+            } else {
+                wake.await;
             }
-
-            let plan = db.plan_append(dest, &busy).await?;
-            state.bytes += dest.size;
-            for pos in &plan {
-                state.writers.insert(pos.id, (writer.clone(), pos.size));
-            }
-            return Ok(plan);
         }
     }
 
-    /// The caller runs this handoff in a task that survives cancellation.
+    /// Only this handoff runs in a task that survives cancellation.
     /// Cancellation interrupts the input stream, never the commit or rollback.
     pub async fn store(
         &self,
         db: &Db,
-        dest: &Destination,
+        permit: AppendPermit,
         config: &PackingConfig,
         cancel: &CancellationToken,
-        write: impl AsyncFnOnce(&mut [AppendFile]) -> Result<PartRecord>,
+        write: impl AsyncFnOnce(&Destination, &mut [AppendFile]) -> Result<PartRecord>,
     ) -> Result<PartRecord> {
-        let plan = self
-            .reserve(db, dest, config.max_pending_bytes, cancel)
-            .await?;
+        let AppendPermit {
+            mut state,
+            writer,
+            dest,
+        } = permit;
+        let plan = db.plan_append(&dest, &state.busy()).await?;
+        state.bytes += dest.size;
+        for pos in &plan {
+            state.writers.insert(pos.id, (writer.clone(), pos.size));
+        }
+        drop(state);
+
         let result = async {
-            let mut part = self.append(&plan, cancel, write).await?;
-            db.attach_spans(&plan, dest, &mut part, config).await?;
+            let mut part = self
+                .append(&plan, cancel, async |files| write(&dest, files).await)
+                .await?;
+            db.attach_spans(&plan, &dest, &mut part, config).await?;
             Ok(part)
         }
         .await;
@@ -109,10 +146,8 @@ impl Packs {
                     }
                 }
             }
-        } else if state.bytes >= config.max_pending_bytes * 9 / 10
-            && let Err(error) = db.relieve_pressure(&state.busy()).await
-        {
-            tracing::warn!(%error, "could not seal a pack under disk pressure");
+        } else if state.bytes >= config.max_pending_bytes * 9 / 10 {
+            state.pressure = true;
         }
         result
     }

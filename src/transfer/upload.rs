@@ -5,7 +5,7 @@ mod task;
 #[cfg(test)]
 mod tests;
 
-use crate::block_store::Store;
+use crate::block_store::{Store, UploadReader};
 use crate::config::Config;
 use crate::db::Db;
 use crate::engine::UploadInput;
@@ -14,7 +14,6 @@ use crate::model::{BlockRef, PartRecord};
 use crate::packing::Destination;
 use anyhow::{Result, anyhow};
 use body::UploadBody;
-use packed::PackBody;
 use spool::Spool;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -71,18 +70,7 @@ pub(crate) async fn upload(
 ) -> Result<PartRecord> {
     let config = &context.config;
     let expected_length = body.length;
-    let destination =
-        |size| Destination::select(config, &context.store, bucket, upload_id, part_number, size);
-    if let Some(length) = expected_length
-        && let Some(dest) = destination(length as u64)
-    {
-        return PackBody::incoming(context, &dest, body)
-            .await?
-            .store(context, dest)
-            .await;
-    }
-
-    let mut input = UploadBody::new(body, &context.limits);
+    let mut input = UploadBody::new(body, context.limits.clone());
     let mut uploads = InFlight::default();
     let mut ordinal = 0;
     // A small quota can still stream arbitrarily many blocks. Reap a
@@ -93,7 +81,10 @@ pub(crate) async fn upload(
             .clamp(1, config.upload_concurrency as u64) as usize,
     };
 
-    while uploads.during(input.has_data()).await? {
+    // A known-length part can wait for pack space before polling its body.
+    while expected_length.is_some_and(|length| input.position < length)
+        || uploads.during(input.has_data()).await?
+    {
         if uploads.tasks.len() == concurrency {
             uploads.reap().await?;
         }
@@ -111,36 +102,51 @@ pub(crate) async fn upload(
             offset,
             size,
         };
-        if expected_length.is_some() {
+        let mut source: Option<UploadReader> = None;
+        if expected_length.is_none() {
+            let (spool, length) = uploads
+                .during(spool_input(context, &mut input, end))
+                .await?;
+            spec.size = length;
+            source = Some(Box::pin(spool));
+        }
+
+        if let Some(dest) = Destination::select(
+            config,
+            &context.store,
+            bucket,
+            upload_id,
+            part_number,
+            offset,
+            spec.size,
+        ) && (expected_length.is_some() || !input.has_data().await?)
+        {
+            if dest.buffered_put() && source.is_none() {
+                let mut bytes = Vec::with_capacity(dest.size as usize);
+                input.write_until(end, &mut bytes).await?;
+                input.has_data().await?;
+                source = Some(Box::pin(std::io::Cursor::new(bytes)));
+            }
+            if let Some(permit) = context.db.packs.admit(dest, config).await? {
+                return packed::store(context, permit, input, source, uploads).await;
+            }
+        }
+
+        if let Some(reader) = source {
+            uploads
+                .tasks
+                .spawn(task::upload_one(context.clone(), spec, reader));
+        } else {
+            uploads.during(input.has_data()).await?;
             let (mut writer, reader) = tokio::io::duplex(super::STREAM_BUFFER_SIZE);
             uploads
                 .tasks
                 .spawn(task::upload_one(context.clone(), spec, Box::pin(reader)));
             uploads.during(input.write_until(end, &mut writer)).await?;
-        } else {
-            let (spool, length) = uploads
-                .during(spool_input(context, &mut input, end))
-                .await?;
-            spec.size = length;
-            if ordinal == 0
-                && let Some(dest) = destination(spec.size)
-                && !input.has_data().await?
-            {
-                let part = input.finish(upload_id, part_number, Vec::new())?;
-                return PackBody::Spooled(spool, part).store(context, dest).await;
-            }
-            uploads
-                .tasks
-                .spawn(task::upload_one(context.clone(), spec, Box::pin(spool)));
         }
         ordinal += 1;
     }
-    while !uploads.tasks.is_empty() {
-        uploads.reap().await?;
-    }
-    let mut blocks = uploads.blocks;
-    blocks.sort_unstable_by_key(|block| block.ordinal);
-    let part = input.finish(upload_id, part_number, blocks)?;
+    let part = input.finish(upload_id, part_number, uploads.finish().await?)?;
     context.db.save_part(&part, None).await?;
     context.staged.adopted();
     Ok(part)
@@ -148,7 +154,7 @@ pub(crate) async fn upload(
 
 async fn spool_input(
     context: &UploadContext,
-    input: &mut UploadBody<'_>,
+    input: &mut UploadBody,
     end: i64,
 ) -> Result<(Spool, u64)> {
     let mut spool = Spool::new(&context.config.data_dir, context.limits.spool.clone()).await?;
@@ -166,6 +172,14 @@ struct InFlight {
 }
 
 impl InFlight {
+    async fn finish(mut self) -> Result<Vec<BlockRef>> {
+        while !self.tasks.is_empty() {
+            self.reap().await?;
+        }
+        self.blocks.sort_unstable_by_key(|block| block.ordinal);
+        Ok(self.blocks)
+    }
+
     async fn reap(&mut self) -> Result<()> {
         let block = self.tasks.join_next().await.expect("in-flight upload")??;
         self.blocks.push(block);

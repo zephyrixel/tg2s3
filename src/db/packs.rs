@@ -110,7 +110,6 @@ impl Db {
         .bind(Json(busy))
         .execute(&self.pool)
         .await?;
-        self.packs.changed.notify_one();
         Ok(())
     }
 }

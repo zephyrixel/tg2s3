@@ -156,10 +156,14 @@ contents and back it up together with the stopped catalog. Losing it can
 lose acknowledged data. Startup truncates uncommitted tails and refuses
 to serve if a required file is missing or short.
 
-- Each document is capped at the smaller of `telegram.chunk_size` and
-  `packing.max_pending_bytes`. Nonempty PUTs and multipart parts smaller
-  than that cap qualify. Larger writes and full documents stream directly.
-  The grammers default is 128 MiB. The public Bot API defaults to 16 MiB.
+- Full `telegram.chunk_size` documents stream directly. For each PUT or
+  UploadPart, only the final fragment smaller than both the chunk size and
+  `packing.max_pending_bytes` is eligible for packing. With the grammers
+  default of 128 MiB, a 300 MiB request streams two full documents and can
+  pack the remaining 44 MiB. The public Bot API defaults to 16 MiB.
+- If there is too little space after streaming a prefix, the tail streams
+  directly too. The prefix and tail share one S3 checksum and commit in a
+  single part manifest. Exact multiples bypass the pack budget entirely.
 - An active multipart upload has exclusive use of its current tail. Parts
   of the same upload take turns appending. A part can fill that document
   and continue in a new one. For example, after five 25 MiB parts, the sixth
@@ -181,10 +185,15 @@ to serve if a required file is missing or short.
   determine their size.
 - `max_pending_bytes` covers all buckets, including reserved space,
   failed sends and files held by readers. At 90% the worker prioritizes
-  sealing the largest idle document. Writes that cannot reserve space
-  receive `503 SlowDown`. On Unix the service also checks filesystem space,
-  leaving up to 16 MiB (1% on small volumes) for the catalog and WAL.
-  Allow additional room for filesystem overhead and other writers.
+  sealing the largest idle document. On Unix the service also checks
+  filesystem space, leaving up to 16 MiB (1% on small volumes) for the
+  catalog and WAL. Allow extra room for other writers and filesystem overhead.
+- A request that fits entirely in a pack waits up to `limits.limit_wait_secs`
+  (5 seconds by default) for space. Cleanup or rollback wakes waiting
+  requests. The deadline starts at the first shortage and stays fixed.
+  A timeout returns `503 SlowDown` with `Retry-After: 5`. Set the wait to
+  `0` for immediate rejection. This setting also controls transfer admission
+  and upload bandwidth waits.
 
 When upgrading, `max_wait_secs` is accepted as an alias for `max_age_secs`.
 Remove `max_file_size`, `target_size` and `max_files` from older configs.
@@ -431,7 +440,7 @@ document. Public Bot API mode requires chunks of at most 20 MiB for downloads.
 
 `limits.max_active_transfers` is the global
 in-flight transfer limit, shared by all clients. `limits.limit_wait_secs`
-bounds admission waiting. When the global limit is reached, the service
+bounds admission waiting. If no slot becomes available, the service
 returns `503 SlowDown` with `Retry-After: 5`.
 
 `limits.upload_idle_timeout_secs` (300 by default) limits how long PUT and

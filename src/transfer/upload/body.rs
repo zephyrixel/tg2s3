@@ -7,23 +7,24 @@ use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream::Fuse};
 use md5::{Digest, Md5};
+use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// The input stream is checked and hashed once, irrespective of how its
 /// frames happen to straddle Telegram document boundaries.
-pub(super) struct UploadBody<'a> {
+pub(super) struct UploadBody {
     source: Fuse<WriteStream>,
     pending: Bytes,
     copy_permit: Option<AdmissionPermit>,
     expected: Option<i64>,
-    limits: &'a TransferLimits,
+    limits: Arc<TransferLimits>,
     digest: Md5,
     checksums: Checksums,
     pub(super) position: i64,
 }
 
-impl<'a> UploadBody<'a> {
-    pub(super) fn new(input: UploadInput, limits: &'a TransferLimits) -> Self {
+impl UploadBody {
+    pub(super) fn new(input: UploadInput, limits: Arc<TransferLimits>) -> Self {
         Self {
             source: input.stream.fuse(),
             expected: input.length,

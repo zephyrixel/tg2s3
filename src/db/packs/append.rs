@@ -108,8 +108,8 @@ impl Db {
         let now = now_ms();
         let idle = now + config.idle_secs as i64 * 1000;
         let expires = now + config.max_age_secs as i64 * 1000;
-        let mut offset = 0;
-        for (ordinal, append) in plan.iter().enumerate() {
+        let mut offset = dest.offset;
+        for append in plan {
             let size = (append.offset + append.size) as i64;
             let result = sqlx::query(
                 "UPDATE local_packs SET entries=entries+1, lane=?2,
@@ -134,7 +134,7 @@ impl Db {
                 .await?;
             part.blocks.push(BlockRef {
                 id: append.id,
-                ordinal: ordinal as i64,
+                ordinal: part.blocks.len() as i64,
                 offset,
                 size: append.size as i64,
                 document_size: size,
