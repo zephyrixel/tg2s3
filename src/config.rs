@@ -28,6 +28,7 @@ pub const DEFAULT_MAX_SPOOL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BucketConfig {
+    pub packing: bool,
     pub public_read: bool,
     pub public_prefixes: Vec<String>,
     pub public_max_age: u32,
@@ -44,6 +45,30 @@ impl BucketConfig {
     }
 }
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackingConfig {
+    pub enabled: bool,
+    pub max_file_size: u64,
+    pub target_size: u64,
+    pub max_files: u32,
+    pub max_wait_secs: u64,
+    pub max_pending_bytes: u64,
+}
+
+impl Default for PackingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_file_size: 1024 * 1024,
+            target_size: 8 * 1024 * 1024,
+            max_files: 256,
+            max_wait_secs: 10,
+            max_pending_bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
@@ -52,6 +77,7 @@ pub struct Config {
     pub log: String,
     pub telegram: TelegramConfig,
     pub adopt_legacy_storage: bool,
+    pub packing: PackingConfig,
     pub upload_concurrency: usize,
     pub download_concurrency: usize,
     pub upload_idle_timeout_secs: u64,
@@ -72,6 +98,16 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn pack_bucket(&self, bucket: &str) -> bool {
+        self.buckets
+            .get(bucket)
+            .map_or(self.packing.enabled, |b| b.packing)
+    }
+
+    pub(crate) fn packing_enabled(&self) -> bool {
+        self.packing.enabled || self.buckets.values().any(|b| b.packing)
+    }
+
     pub(crate) fn storages(&self) -> impl Iterator<Item = (&str, &TelegramConfig)> {
         let global = (self.buckets.is_empty()
             || self.buckets.values().any(|b| b.telegram.is_none())
@@ -111,6 +147,19 @@ impl Config {
 
     fn validate(&self) -> Result<()> {
         self.telegram.validate()?;
+        let pack = &self.packing;
+        if !(1..=pack.target_size).contains(&pack.max_file_size)
+            || !(pack.target_size..=MAX_OBJECT_SIZE).contains(&pack.max_pending_bytes)
+        {
+            bail!(
+                "packing sizes must satisfy 0 < max_file_size <= target_size <= max_pending_bytes <= {MAX_OBJECT_SIZE}"
+            );
+        }
+        if pack.max_files == 0 || !(1..=MAX_TIMEOUT_SECS).contains(&pack.max_wait_secs) {
+            bail!(
+                "packing.max_files must be positive and max_wait_secs must be between 1 and {MAX_TIMEOUT_SECS}"
+            );
+        }
         if self.auth.region.is_empty() {
             bail!("s3.region must not be empty");
         }

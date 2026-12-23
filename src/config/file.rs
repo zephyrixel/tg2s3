@@ -16,6 +16,7 @@ struct Settings {
     cors: Cors,
     limits: Limits,
     gc: Gc,
+    packing: PackingConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -35,6 +36,7 @@ struct S3 {
 #[serde(default, deny_unknown_fields)]
 struct Bucket {
     telegram: Option<Telegram>,
+    packing: Option<bool>,
     #[serde(deserialize_with = "secret_string")]
     access_key: Option<String>,
     #[serde(deserialize_with = "secret_string")]
@@ -139,6 +141,7 @@ impl Settings {
                 name,
                 BucketConfig {
                     telegram: storage,
+                    packing: bucket.packing.unwrap_or(self.packing.enabled),
                     public_read: bucket.public_read,
                     public_prefixes: bucket.public_prefixes,
                     public_max_age: bucket
@@ -154,6 +157,7 @@ impl Settings {
             listen: self.listen.unwrap_or(([127, 0, 0, 1], 9000).into()),
             log: self.log.unwrap_or_else(|| "info".into()),
             adopt_legacy_storage: false,
+            packing: self.packing,
             telegram,
             upload_concurrency,
             download_concurrency,

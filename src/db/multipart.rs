@@ -253,7 +253,7 @@ impl Db {
             blocks.push(block);
         }
         insert_object_blocks(&mut tx, object_id, &blocks).await?;
-        if let Some((fingerprint, checksum)) = completion {
+        if let Some((fingerprint, ref checksum)) = completion {
             sqlx::query(
                 "INSERT INTO multipart_receipts
                  (upload_id,bucket,object_key,fingerprint,etag,completed_at,checksum_json)
@@ -265,7 +265,7 @@ impl Db {
             .bind(fingerprint)
             .bind(etag)
             .bind(modified_at)
-            .bind(checksum.map(Json))
+            .bind(checksum.as_ref().map(Json))
             .execute(&mut *tx)
             .await?;
         }
@@ -287,6 +287,9 @@ impl Db {
             blocks,
         };
         self.released(released || has_unused);
+        if completion.is_some() {
+            self.packs.changed.notify_one();
+        }
         Ok(Some(object))
     }
 
@@ -362,7 +365,7 @@ impl Db {
         .await?;
         queue_unattached(&mut tx, &ids).await?;
         tx.commit().await?;
-        self.wake_gc();
+        self.released(true);
         Ok(true)
     }
 }

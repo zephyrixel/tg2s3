@@ -16,9 +16,20 @@ use tokio::sync::{Notify, RwLock};
 pub(crate) struct ReadPin {
     pub ids: HashSet<i64>,
     wake: OnceLock<Arc<Notify>>,
+    local: HashSet<i64>,
+    pack_deferred: OnceLock<()>,
+    pub(crate) packs: Arc<crate::packing::Packs>,
 }
 
 impl ReadPin {
+    pub(super) fn defers_pack(&self, block: i64) -> bool {
+        if !self.local.contains(&block) {
+            return false;
+        }
+        self.pack_deferred.get_or_init(|| ());
+        true
+    }
+
     pub(super) fn defers(&self, block: i64, worker: &Arc<Notify>) -> bool {
         if !self.ids.contains(&block) {
             return false;
@@ -30,6 +41,9 @@ impl ReadPin {
 
 impl Drop for ReadPin {
     fn drop(&mut self) {
+        if self.pack_deferred.get().is_some() {
+            self.packs.changed.notify_one();
+        }
         if let Some(worker) = self.wake.get() {
             worker.notify_one();
         }
@@ -195,8 +209,8 @@ impl Db {
             let mut rows = sqlx::query(
                 "SELECT b.id, ob.ordinal, ob.byte_offset, ob.size, b.chat_id, b.message_id,
                         b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
-                        ob.document_offset, b.size AS document_size, b.storage_id
-                 FROM object_blocks ob JOIN telegram_blocks b ON b.id = ob.block_id
+                        ob.document_offset, b.size AS document_size, b.storage_id, b.local_token
+                 FROM object_blocks ob JOIN readable_blocks b ON b.id = ob.block_id
                  WHERE ob.object_id = ?1 AND ob.byte_offset >= (
                      SELECT MAX(byte_offset) FROM object_blocks
                      WHERE object_id = ?1 AND byte_offset <= ?2
@@ -216,6 +230,13 @@ impl Db {
         let pin = Arc::new(ReadPin {
             ids: validate_coverage(&blocks, &range, head.size)?,
             wake: OnceLock::new(),
+            pack_deferred: OnceLock::new(),
+            local: blocks
+                .iter()
+                .filter(|b| matches!(b.location, crate::model::BlockLocation::Local(_)))
+                .map(|b| b.id)
+                .collect(),
+            packs: self.packs.clone(),
         });
         self.reads.register(&pin);
         Ok(ObjectRead {

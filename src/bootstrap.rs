@@ -12,6 +12,7 @@ use std::time::Duration;
 pub async fn inspect(config: &Config, snapshot: &CatalogSnapshot) -> Result<StorageInspection> {
     Ok(StorageInspection {
         catalog: snapshot.stats().await?,
+        packs: snapshot.pack_stats().await?,
         spool_bytes: crate::transfer::spool_bytes(&config.data_dir).await?,
     })
 }
@@ -61,7 +62,7 @@ pub async fn prepare(config: Config) -> Result<Engine> {
         max_active_transfers = config.max_active_transfers,
         "configuration validated"
     );
-    let db = Db::open(&config.db_path).await?;
+    let db = Db::open_with_packing(&config.db_path, config.packing_enabled()).await?;
     let (stale_spools, retained_spool_bytes) =
         crate::transfer::cleanup_stale_spools(&config.data_dir).await?;
     if stale_spools > 0 || retained_spool_bytes > 0 {
@@ -97,11 +98,12 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
         tracing::info!(storage = name, chat = %check.title, backend = %settings.backend,
             chunk_size = settings.chunk_size, "Telegram storage verified");
         identities.push((name, check.bot_id, settings.chat_id));
-        clients.push((name, settings, check.bot_id, Arc::new(client), issues));
+        clients.push((name, settings, check, Arc::new(client), issues));
     }
     // A retired store with only queued deletes can stay offline. Never
     // route its messages through another bucket or the default client.
     let mut stores = Stores::default();
+    stores.paced = config.packing_enabled() || *db.packs.pending.lock().await != 0;
     for (name, usage) in required {
         ensure!(
             usage.reads.is_empty() && !usage.has_attempts,
@@ -117,8 +119,8 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
     let ids = db
         .bind_stores(&identities, config.adopt_legacy_storage)
         .await?;
-    for ((name, settings, bot_id, client, issues), id) in clients.into_iter().zip(ids) {
-        stores.insert(name, id, bot_id, settings, client, issues);
+    for ((name, settings, check, client, issues), id) in clients.into_iter().zip(ids) {
+        stores.insert(name, id, &check, settings, client, issues);
     }
     Ok(stores)
 }

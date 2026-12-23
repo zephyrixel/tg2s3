@@ -1,7 +1,7 @@
-use crate::block_store::{DownloadStream, Stores};
+use crate::block_store::{DocumentReader, DownloadStream};
 use crate::db::{ObjectRead, ReadPin};
 use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
-use crate::model::BlockRef;
+use crate::model::{BlockLocation, BlockRef};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use std::io;
@@ -24,34 +24,46 @@ pub(crate) enum ReadMode {
 
 struct Download {
     mode: ReadMode,
-    stores: Arc<Stores>,
+    reader: Arc<dyn DocumentReader>,
     slots: Arc<Semaphore>,
     range: Range<i64>,
     limits: Arc<TransferLimits>,
     blocks: std::vec::IntoIter<BlockRef>,
     current: Option<ActiveBlock>,
     ahead: Option<AbortOnDropHandle<io::Result<ActiveBlock>>>,
-    _pin: Arc<ReadPin>,
+    pin: Arc<ReadPin>,
 }
 
 /// Stream only the pinned blocks intersecting the requested range.
 pub(crate) fn range_stream(
-    stores: Arc<Stores>,
+    reader: Arc<dyn DocumentReader>,
     slots: Arc<Semaphore>,
-    read: ObjectRead,
+    mut read: ObjectRead,
     mode: ReadMode,
     limits: Arc<TransferLimits>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    // Adjacent multipart spans may now share one physical document. Merge
+    // only the read plan, leaving the stored part boundaries untouched.
+    read.blocks.dedup_by(|next, previous| {
+        if previous.id == next.id
+            && previous.document_offset + previous.size == next.document_offset
+        {
+            previous.size += next.size;
+            true
+        } else {
+            false
+        }
+    });
     let state = Download {
         mode,
-        stores,
+        reader,
         slots,
         range: read.range,
         limits,
         blocks: read.blocks.into_iter(),
         current: None,
         ahead: None,
-        _pin: read.pin,
+        pin: read.pin,
     };
     stream::try_unfold(state, |mut state| async move {
         if state.current.is_none() {
@@ -104,9 +116,15 @@ impl Download {
                 .await
                 .map_err(io::Error::other)?,
         };
-        open_block(self.stores.clone(), block, self.range.clone(), slot)
-            .await
-            .map(Some)
+        open_block(
+            self.reader.clone(),
+            self.pin.clone(),
+            block,
+            self.range.clone(),
+            slot,
+        )
+        .await
+        .map(Some)
     }
 
     /// Overlap the next backend handshake with the last buffer of the
@@ -119,29 +137,35 @@ impl Download {
             return;
         };
         let block = self.blocks.next().expect("next block exists");
-        let open = open_block(self.stores.clone(), block, self.range.clone(), slot);
+        let open = open_block(
+            self.reader.clone(),
+            self.pin.clone(),
+            block,
+            self.range.clone(),
+            slot,
+        );
         self.ahead = Some(AbortOnDropHandle::new(tokio::spawn(open)));
     }
 }
 
 async fn open_block(
-    stores: Arc<Stores>,
+    reader: Arc<dyn DocumentReader>,
+    pin: Arc<ReadPin>,
     block: BlockRef,
     range: Range<i64>,
     slot: OwnedSemaphorePermit,
 ) -> io::Result<ActiveBlock> {
     let start = range.start.max(block.offset) - block.offset;
     let end = range.end.min(block.offset + block.size) - block.offset;
-    let stream = stores
-        .client(block.storage_id)
-        .map_err(io::Error::other)?
-        .download_stream(
-            &block,
-            block.document_offset + start,
-            block.document_offset + end - 1,
-        )
-        .await
-        .map_err(|error| block_error(block.ordinal, error))?;
+    let physical = block.document_offset + start..block.document_offset + end;
+    let stream = match block.location {
+        BlockLocation::Local(token) => pin.packs.read(token, physical).await,
+        BlockLocation::Telegram(_) => {
+            let document = block.document().map_err(io::Error::other)?;
+            reader.read(document, physical).await
+        }
+    }
+    .map_err(|error| block_error(block.ordinal, error))?;
     Ok(ActiveBlock {
         ordinal: block.ordinal,
         remaining: end - start,

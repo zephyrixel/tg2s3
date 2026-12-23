@@ -84,6 +84,10 @@ impl Spool {
         Ok(())
     }
 
+    pub(super) fn buffered(self) -> crate::packing::PackInput {
+        Box::new(tokio::io::BufReader::with_capacity(256 * 1024, self))
+    }
+
     pub(super) async fn rewind(&mut self) -> Result<u64> {
         self.file.flush().await?;
         self.file.rewind().await?;

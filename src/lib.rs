@@ -10,5 +10,6 @@ pub mod model;
 pub mod s3;
 pub mod telegram;
 
+mod packing;
 mod request_error;
 pub(crate) mod transfer;

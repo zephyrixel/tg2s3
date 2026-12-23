@@ -10,6 +10,7 @@ mod inspection;
 mod multipart;
 #[path = "db/object.rs"]
 mod object;
+mod packs;
 #[path = "db/parts.rs"]
 mod parts;
 #[path = "db/read.rs"]
@@ -26,13 +27,13 @@ use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
 pub(crate) use attempts::BlockAttempt;
-pub use inspection::{BlockedPage, CatalogSnapshot};
+pub use inspection::{BlockedPage, CatalogSnapshot, PackInfo, PackStats};
 pub(crate) use read::{ObjectRead, ReadPin};
 pub use recovery::Recovery;
 pub(crate) use storage::StoreUsage;
@@ -54,20 +55,32 @@ pub struct Db {
     reads: Arc<read::ReadLeases>,
     uploads: Arc<expiry::UploadLeases>,
     gc_ready: Arc<Notify>,
+    pub(crate) packs: Arc<crate::packing::Packs>,
 }
 
 impl Db {
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with_packing(path, false).await
+    }
+
+    pub(crate) async fn open_with_packing(path: &Path, enabled: bool) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let owner = lock_database(path)?;
+        let canonical = catalog_path(path)?;
+        let owner = lock_database(&canonical)?;
+        let pack_dir = sidecar(&canonical, ".packs");
+        let durable = enabled || pack_dir.try_exists()?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            .synchronous(if durable {
+                SqliteSynchronous::Full
+            } else {
+                SqliteSynchronous::Normal
+            })
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
@@ -90,9 +103,11 @@ impl Db {
             reads: Arc::default(),
             uploads: Arc::default(),
             gc_ready: Arc::default(),
+            packs: Arc::new(crate::packing::Packs::new(pack_dir)),
         };
         db.recover_interrupted_puts().await?;
         db.recover_interrupted_parts().await?;
+        db.packs.recover(&db, enabled).await?;
         Ok(db)
     }
 
@@ -113,8 +128,8 @@ impl Db {
 
 // All tg2s3 commands use the same sidecar for a catalog. It must remain on
 // the same local volume and must not be unlinked while an owner is running.
-fn lock_database(path: &Path) -> Result<File> {
-    let path = match path.canonicalize() {
+fn catalog_path(path: &Path) -> Result<PathBuf> {
+    Ok(match path.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path
@@ -125,8 +140,11 @@ fn lock_database(path: &Path) -> Result<File> {
             parent.canonicalize()?.join(filename)
         }
         Err(error) => return Err(error.into()),
-    };
-    let marker = sidecar(&path, ".tg2s3.lock");
+    })
+}
+
+fn lock_database(path: &Path) -> Result<File> {
+    let marker = sidecar(path, ".tg2s3.lock");
     let file = OpenOptions::new()
         .read(true)
         .write(true)

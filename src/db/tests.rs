@@ -17,12 +17,14 @@ fn block(message_id: i64, size: i64) -> BlockRef {
         document_offset: 0,
         storage_id: 0,
         chat_id: -100,
-        message_id,
         backend: TelegramBackend::BotApi,
-        document_id: None,
-        file_id: format!("file-{message_id}"),
-        file_unique_id: format!("unique-{message_id}"),
-        message_date: now(),
+        location: crate::model::BlockLocation::Telegram(crate::model::RemoteDocument {
+            message_id,
+            document_id: None,
+            file_id: format!("file-{message_id}"),
+            file_unique_id: format!("unique-{message_id}"),
+            message_date: now(),
+        }),
     }
 }
 
@@ -211,7 +213,10 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     db.create_upload(&upload).await?;
     let staged = BlockRef {
         backend: TelegramBackend::Grammers,
-        document_id: Some(42),
+        location: crate::model::BlockLocation::Telegram(crate::model::RemoteDocument {
+            document_id: Some(42),
+            ..block(1, 3).remote()?.clone()
+        }),
         ..block(1, 3)
     };
     let id = db.add_staged_block(&staged).await?;
@@ -242,7 +247,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         .await?
         .expect("loaded object");
     assert_eq!(loaded.blocks[0].backend, TelegramBackend::Grammers);
-    assert_eq!(loaded.blocks[0].document_id, Some(42));
+    assert_eq!(loaded.blocks[0].remote()?.document_id, Some(42));
 
     let source = db.object_head("bucket", "one", None).await?;
 
@@ -436,7 +441,7 @@ async fn baseline_adopts_existing_database_without_losing_metadata() -> Result<(
     assert_eq!(object.size, 3);
     assert_eq!(object.etag, "etag");
     assert_eq!(object.generation.len(), 32);
-    assert_eq!(object.blocks[0].file_id, "live");
+    assert_eq!(object.blocks[0].remote()?.file_id, "live");
     let stats = db.stats().await?;
     assert_eq!(
         (
@@ -744,10 +749,11 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
         chat_id: -100,
         size: 4,
     };
-    let confirmed = db.begin_block_attempt(attempt(0)).await?;
-    db.begin_block_attempt(attempt(1)).await?;
+    let confirmed = "confirmed";
+    db.begin_block_attempt(confirmed, attempt(0)).await?;
+    db.begin_block_attempt("uncertain", attempt(1)).await?;
     let message = block(501, 4);
-    let id = db.confirm_block_attempt(&confirmed, &message).await?;
+    let id = db.confirm_block_attempt(confirmed, &message).await?;
     assert_eq!(db.unknown_upload_attempts().await?, 1);
     assert_eq!(db.queue_stale_blocks(now() + 7200, 10).await?, 0);
     // A completed part of the same multipart upload must still be resumable.
@@ -784,9 +790,9 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     assert!(queued.iter().any(|b| b.block_id == attached.id));
     assert!(queued.iter().any(|b| b.block_id == id));
     let saved = db.get_parts(&upload.upload_id, false).await?;
-    assert_eq!(saved[0].blocks[0].message_id, 503);
+    assert_eq!(saved[0].blocks[0].remote()?.message_id, 503);
     assert!(db.abort_upload(&upload.upload_id).await?);
-    assert!(db.begin_block_attempt(attempt(2)).await.is_err());
+    assert!(db.begin_block_attempt("missing", attempt(2)).await.is_err());
     assert_eq!(db.unknown_upload_attempts().await?, 1);
     Ok(())
 }

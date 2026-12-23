@@ -1,6 +1,10 @@
 mod cleanup;
 mod download;
+mod range;
+mod sending;
+pub(crate) use range::exact_range_stream;
 mod upload;
+pub(crate) use sending::SendSchedule;
 
 pub(crate) const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
 

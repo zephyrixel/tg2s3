@@ -1,9 +1,11 @@
 use crate::config::{DeleteBackend, TelegramConfig};
-use crate::model::{BlockRef, GarbageRecord, TelegramBackend};
+use crate::model::{DocumentRef, GarbageRecord, RemoteDocument, TelegramBackend};
+use crate::telegram::{ChatCheck, PreparedDocument};
+use crate::transfer::SendSchedule;
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use futures_util::{Stream, future::BoxFuture};
-use std::{collections::HashMap, pin::Pin, sync::Arc};
+use std::{collections::HashMap, ops::Range, pin::Pin, sync::Arc};
 use tokio::io::AsyncRead;
 
 pub type UploadReader = Pin<Box<dyn AsyncRead + Send + Unpin + 'static>>;
@@ -15,6 +17,25 @@ pub struct SentMessage {
     pub message_id: i64,
     pub message_date: i64,
     pub document: Result<StoredDocument>,
+}
+
+impl SentMessage {
+    pub(crate) fn validate(self, expected: i64) -> Result<RemoteDocument> {
+        let document = self.document?;
+        if let Some(size) = document.file_size {
+            anyhow::ensure!(
+                size == expected,
+                "Telegram stored chunk with size {size}, expected {expected}"
+            );
+        }
+        Ok(RemoteDocument {
+            message_id: self.message_id,
+            message_date: self.message_date,
+            document_id: document.document_id,
+            file_id: document.file_id,
+            file_unique_id: document.file_unique_id,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -61,25 +82,41 @@ pub(crate) type DeleteResult = Result<(), DeleteError>;
 
 pub(crate) type SharedBlockStore = Arc<dyn BlockStore>;
 
+/// Read a half-open byte range of one immutable remote document. A cache
+/// can wrap this interface independently of S3 manifests, uploads and GC.
+pub(crate) trait DocumentReader: Send + Sync {
+    fn read<'a>(
+        &'a self,
+        document: DocumentRef<'a>,
+        range: Range<i64>,
+    ) -> BoxFuture<'a, Result<DownloadStream>>;
+}
+
 /// Backend contract for byte transfer and garbage collection. Deleting a missing
 /// block is success; upload errors are not assumed safe to retry.
-pub(crate) trait BlockStore: Send + Sync {
+pub(crate) trait BlockStore: DocumentReader {
     fn active_backend(&self) -> TelegramBackend;
-    fn ensure_storage_chat(&self, chat_id: i64) -> Result<()>;
 
-    fn upload_stream<'a>(
+    fn prepare_stream<'a>(
         &'a self,
         reader: UploadReader,
         size: u64,
         filename: &'a str,
-    ) -> BoxFuture<'a, Result<SentMessage>>;
+    ) -> BoxFuture<'a, Result<PreparedDocument>>;
 
-    fn download_stream<'a>(
+    fn save_stream_part(
+        &self,
+        file_id: i64,
+        index: i32,
+        total: i32,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    fn send<'a>(
         &'a self,
-        block: &'a BlockRef,
-        start: i64,
-        end: i64,
-    ) -> BoxFuture<'a, Result<DownloadStream>>;
+        document: PreparedDocument,
+        filename: &'a str,
+    ) -> BoxFuture<'a, Result<SentMessage>>;
 
     fn delete_messages<'a>(
         &'a self,
@@ -95,12 +132,16 @@ pub(crate) struct Stores {
     buckets: HashMap<String, i64>,
     by_id: HashMap<i64, Store>,
     pub offline: HashMap<i64, String>,
+    pub paced: bool,
+    schedules: HashMap<i64, Arc<SendSchedule>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Store {
     pub id: i64,
     pub bot_id: i64,
+    pub schedule: Option<Arc<SendSchedule>>,
+    pub group: bool,
     pub chat_id: i64,
     pub delete_backend: DeleteBackend,
     pub cleanup_issues: HashMap<TelegramBackend, BlockReason>,
@@ -108,12 +149,27 @@ pub(crate) struct Store {
     pub client: SharedBlockStore,
 }
 
+impl DocumentReader for Stores {
+    fn read<'a>(
+        &'a self,
+        document: DocumentRef<'a>,
+        range: Range<i64>,
+    ) -> BoxFuture<'a, Result<DownloadStream>> {
+        Box::pin(async move {
+            self.by_id(document.key.storage_id)?
+                .client
+                .read(document, range)
+                .await
+        })
+    }
+}
+
 impl Stores {
     pub fn insert(
         &mut self,
         name: &str,
         id: i64,
-        bot_id: i64,
+        check: &ChatCheck,
         config: &TelegramConfig,
         client: SharedBlockStore,
         cleanup_issues: HashMap<TelegramBackend, BlockReason>,
@@ -123,7 +179,11 @@ impl Stores {
             id,
             Store {
                 id,
-                bot_id,
+                bot_id: check.bot_id,
+                group: matches!(check.kind.as_str(), "group" | "supergroup"),
+                schedule: self
+                    .paced
+                    .then(|| self.schedules.entry(check.bot_id).or_default().clone()),
                 client,
                 cleanup_issues,
                 delete_backend: config.delete_backend,
@@ -142,10 +202,6 @@ impl Stores {
         self.by_id
             .get(&id)
             .ok_or_else(|| crate::request_error::RequestError::AccessDenied.into())
-    }
-
-    pub fn client(&self, id: i64) -> Result<&SharedBlockStore> {
-        Ok(&self.by_id(id)?.client)
     }
 
     pub fn by_id(&self, id: i64) -> Result<&Store> {

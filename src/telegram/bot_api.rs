@@ -1,7 +1,7 @@
-use super::download::exact_range_stream;
 use super::{DownloadStream, SentMessage, StoredDocument, UploadReader};
 use crate::block_store::{BlockReason, DeleteError, DeleteResult};
 use crate::config::TelegramConfig;
+use crate::transfer::exact_range_stream;
 use anyhow::{Result, anyhow};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{Client, StatusCode};
@@ -503,6 +503,18 @@ impl BotApiClient {
                     .and_then(|p| p.retry_after)
                     .map(Duration::from_secs),
             };
+            if method == "sendDocument"
+                && !envelope.ok
+                && failure.status.is_client_error()
+                && failure.status != StatusCode::REQUEST_TIMEOUT
+            {
+                let reason = if failure.status == StatusCode::TOO_MANY_REQUESTS {
+                    super::Rejection::RateLimited(failure.retry_after.map_or(30, |d| d.as_secs()))
+                } else {
+                    super::Rejection::Refused
+                };
+                return Err(anyhow!(failure).context(reason));
+            }
             return Err(anyhow!(failure));
         }
         envelope

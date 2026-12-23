@@ -136,6 +136,10 @@ impl Engine {
     ) -> Result<()> {
         let mut singles = 0;
         while !group.is_empty() {
+            if self.db.bot_cooling(store.bot_id).await? {
+                report.skipped += group.len();
+                break;
+            }
             let len = if singles > 0 {
                 1
             } else {

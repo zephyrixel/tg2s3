@@ -1,5 +1,6 @@
 use crate::model::{
-    BlockRef, ObjectCondition, ObjectMetadata, PartRecord, TelegramBackend, UploadRecord,
+    BlockLocation, BlockRef, ObjectCondition, ObjectMetadata, PartRecord, RemoteDocument,
+    TelegramBackend, UploadRecord,
 };
 use crate::request_error::RequestError;
 use anyhow::{Context, Result, anyhow, bail};
@@ -59,8 +60,8 @@ pub(super) async fn load_object_blocks_tx(
     let mut rows = sqlx::query(
         "SELECT b.id, ob.ordinal, ob.byte_offset, ob.size, b.chat_id, b.message_id,
                 b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
-                ob.document_offset, b.size AS document_size, b.storage_id
-         FROM object_blocks ob JOIN telegram_blocks b ON b.id = ob.block_id
+                ob.document_offset, b.size AS document_size, b.storage_id, b.local_token
+         FROM object_blocks ob JOIN readable_blocks b ON b.id = ob.block_id
          WHERE ob.object_id = ?1 ORDER BY ob.ordinal",
     )
     .bind(object_id)
@@ -81,12 +82,17 @@ pub(super) fn block_from_row(row: SqliteRow) -> Result<BlockRef> {
         size: row.get(3),
         storage_id: row.get("storage_id"),
         chat_id: row.get(4),
-        message_id: row.get(5),
         backend,
-        document_id: row.get(7),
-        file_id: row.get(8),
-        file_unique_id: row.get(9),
-        message_date: row.get(10),
+        location: match row.try_get::<Option<&str>, _>("local_token")? {
+            Some(token) => BlockLocation::Local(token.parse()?),
+            None => BlockLocation::Telegram(RemoteDocument {
+                message_id: row.try_get("message_id")?,
+                document_id: row.get(7),
+                file_id: row.try_get("file_id")?,
+                file_unique_id: row.get(9),
+                message_date: row.try_get("message_date")?,
+            }),
+        },
         document_offset: row.get("document_offset"),
         document_size: row.get("document_size"),
     })
@@ -116,8 +122,9 @@ pub(super) fn id_query<'a>(sql: &'static str, ids: &[i64]) -> QueryBuilder<'a, S
 pub(super) async fn queue_unattached(tx: &mut Transaction<'_, Sqlite>, ids: &[i64]) -> Result<()> {
     for batch in ids.chunks(ID_BATCH) {
         id_query(
-            "INSERT OR IGNORE INTO gc_queue(block_id, next_attempt)
-                  SELECT id, unixepoch() FROM reclaimable_blocks WHERE id IN",
+            "INSERT OR IGNORE INTO gc_queue(block_id, next_attempt, state)
+             SELECT id, unixepoch(), CASE WHEN message_id IS NULL THEN 'local' ELSE 'pending' END
+             FROM unowned_blocks WHERE id IN",
             batch,
         )
         .build()

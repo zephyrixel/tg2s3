@@ -1,6 +1,7 @@
-use crate::checksum::{Checksum, Checksums};
+use crate::checksum::Checksums;
 use crate::engine::{UploadInput, WriteStream};
 use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
+use crate::model::{BlockRef, PartRecord};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
@@ -85,8 +86,20 @@ impl<'a> UploadBody<'a> {
         Ok(Some(self.pending.split_to(len as usize)))
     }
 
-    pub(super) fn finish(self) -> Result<(String, Option<Checksum>)> {
+    pub(super) fn finish(
+        self,
+        upload_id: &str,
+        part_number: i32,
+        blocks: Vec<BlockRef>,
+    ) -> Result<PartRecord> {
         let digest = self.digest.finalize();
-        Ok((format!("{digest:x}"), self.checksums.verify(&digest)?))
+        Ok(PartRecord {
+            upload_id: upload_id.to_owned(),
+            part_number,
+            size: self.position,
+            etag: format!("{digest:x}"),
+            checksum: self.checksums.verify(&digest)?,
+            blocks,
+        })
     }
 }

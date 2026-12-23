@@ -4,7 +4,6 @@ use crate::model::{BlockRef, TelegramBackend};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use sqlx::SqliteConnection;
-use uuid::Uuid;
 
 pub(crate) struct BlockAttempt<'a> {
     pub upload_id: &'a str,
@@ -17,17 +16,20 @@ pub(crate) struct BlockAttempt<'a> {
 }
 
 impl Db {
-    pub(crate) async fn begin_block_attempt(&self, block: BlockAttempt<'_>) -> Result<String> {
-        // Persist uncertainty before any network I/O. An aborted future may
+    pub(crate) async fn begin_block_attempt(
+        &self,
+        id: &str,
+        block: BlockAttempt<'_>,
+    ) -> Result<()> {
+        // Persist uncertainty before the final send. An aborted future may
         // never run cleanup, including when cancellation races this INSERT.
-        let id = Uuid::new_v4().simple().to_string();
         let result = sqlx::query(
             "INSERT INTO telegram_upload_attempts
              (attempt_id, upload_id, part_number, ordinal, backend, chat_id, size, created_at, state, storage_id)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'unknown', ?9
              WHERE EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = ?2)",
         )
-        .bind(&id)
+        .bind(id)
         .bind(block.upload_id)
         .bind(block.part_number)
         .bind(block.ordinal)
@@ -41,7 +43,15 @@ impl Db {
         if result.rows_affected() != 1 {
             bail!(RequestError::NoSuchUpload);
         }
-        Ok(id)
+        Ok(())
+    }
+
+    pub(crate) async fn discard_rejected_attempt(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM telegram_upload_attempts WHERE attempt_id=?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn confirm_block_attempt(&self, id: &str, block: &BlockRef) -> Result<i64> {
@@ -105,6 +115,13 @@ impl Db {
             return Ok(());
         };
         queue_unattached(&mut tx, &[block_id]).await?;
+        sqlx::query(
+            "UPDATE local_packs SET status='failed', last_error='invalid_document',
+             attempts=attempts+1, attempt_id=NULL WHERE attempt_id=?",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM telegram_upload_attempts WHERE attempt_id = ?1")
             .bind(id)
             .execute(&mut *tx)
@@ -133,6 +150,7 @@ async fn insert_staged_block(
     block: &BlockRef,
     owner: Option<&str>,
 ) -> Result<i64> {
+    let document = block.remote()?;
     Ok(sqlx::query_scalar(
         "INSERT INTO telegram_blocks
          (chat_id, message_id, backend, document_id, file_id, file_unique_id, size, message_date,
@@ -140,13 +158,13 @@ async fn insert_staged_block(
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'staged', ?9, ?10, ?11) RETURNING id",
     )
     .bind(block.chat_id)
-    .bind(block.message_id)
+    .bind(document.message_id)
     .bind(block.backend.as_str())
-    .bind(block.document_id)
-    .bind(&block.file_id)
-    .bind(&block.file_unique_id)
+    .bind(document.document_id)
+    .bind(&document.file_id)
+    .bind(&document.file_unique_id)
     .bind(block.size)
-    .bind(block.message_date)
+    .bind(document.message_date)
     .bind(now())
     .bind(owner)
     .bind(block.storage_id)

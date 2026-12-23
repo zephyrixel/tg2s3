@@ -157,3 +157,83 @@ async fn catalog_stats(pool: &SqlitePool) -> Result<CatalogStats> {
                 (SELECT min(next_attempt) FROM gc_queue WHERE state = 'pending') AS gc_next_attempt"
     ).fetch_one(pool).await?)
 }
+
+#[derive(Default, sqlx::FromRow)]
+pub struct PackStats {
+    pub pending: i64,
+    pub bytes: i64,
+    pub oldest_seconds: i64,
+    pub failed: i64,
+    pub unknown: i64,
+    pub retired_bytes: i64,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct PackInfo {
+    pub id: i64,
+    pub bucket: String,
+    pub storage_id: i64,
+    pub backend: String,
+    pub size: i64,
+    pub entries: i64,
+    pub status: String,
+    pub retry_at: i64,
+    pub attempts: i64,
+    pub error: Option<String>,
+    pub attempt_id: Option<String>,
+}
+
+impl CatalogSnapshot {
+    async fn supports_packs(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_packs')",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn pack_stats(&self) -> Result<PackStats> {
+        if !self.supports_packs().await? {
+            return Ok(PackStats::default());
+        }
+        pack_stats(&self.pool).await
+    }
+
+    pub async fn packs(&self, after: i64, limit: usize) -> Result<Vec<PackInfo>> {
+        if !self.supports_packs().await? {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_as(
+            "SELECT b.id, p.bucket, b.storage_id, b.backend, b.size, p.entries,
+                p.status,
+                max(p.retry_at, coalesce(l.retry_at,0)) AS retry_at, p.attempts,
+                p.last_error AS error, p.attempt_id
+             FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id
+             LEFT JOIN telegram_storage_binding s ON s.id=b.storage_id
+             LEFT JOIN gc_bot_limits l ON l.bot_id=s.bot_id
+             WHERE p.block_id>? ORDER BY p.block_id LIMIT ?",
+        )
+        .bind(after)
+        .bind(i64::try_from(limit)?)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+}
+
+impl Db {
+    pub(crate) async fn pack_stats(&self) -> Result<PackStats> {
+        pack_stats(&self.pool).await
+    }
+}
+
+async fn pack_stats(pool: &SqlitePool) -> Result<PackStats> {
+    Ok(sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE b.message_id IS NULL) AS pending,
+                coalesce(sum(b.size) FILTER (WHERE b.message_id IS NULL),0) AS bytes,
+                coalesce(unixepoch()-min(b.created_at) FILTER (WHERE b.message_id IS NULL),0) AS oldest_seconds,
+                count(*) FILTER (WHERE p.status='failed') AS failed,
+                count(*) FILTER (WHERE p.status='unknown') AS unknown,
+                coalesce(sum(b.size) FILTER (WHERE p.status='retired'),0) AS retired_bytes
+         FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id"
+    ).fetch_one(pool).await?)
+}

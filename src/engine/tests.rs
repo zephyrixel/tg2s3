@@ -220,12 +220,14 @@ fn validates_object_block_layout() {
             document_offset: 0,
             storage_id: 0,
             chat_id: -100,
-            message_id: 1,
             backend: TelegramBackend::BotApi,
-            document_id: None,
-            file_id: "file".to_string(),
-            file_unique_id: "unique".to_string(),
-            message_date: 1,
+            location: crate::model::BlockLocation::Telegram(crate::model::RemoteDocument {
+                message_id: 1,
+                document_id: None,
+                file_id: "file".to_string(),
+                file_unique_id: "unique".to_string(),
+                message_date: 1,
+            }),
         }],
     };
     assert!(validate_object_layout(&object).is_ok());
@@ -1146,23 +1148,19 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         document_offset: 0,
         storage_id: 0,
         chat_id: -200,
-        message_id: 1,
         backend: TelegramBackend::BotApi,
-        document_id: None,
-        file_id: "file-1".to_string(),
-        file_unique_id: "foreign".to_string(),
-        message_date: now(),
+        location: crate::model::BlockLocation::Telegram(crate::model::RemoteDocument {
+            message_id: 1,
+            document_id: None,
+            file_id: "file-1".to_string(),
+            file_unique_id: "foreign".to_string(),
+            message_date: now(),
+        }),
     };
     foreign.id = engine.db.add_staged_block(&foreign).await?;
     assert_eq!(engine.db.queue_stale_blocks(now() + 1, 1).await?, 1);
-    assert!(
-        engine
-            .stores
-            .client(foreign.storage_id)?
-            .download_stream(&foreign, 0, 0)
-            .await
-            .is_err()
-    );
+    use crate::block_store::DocumentReader;
+    assert!(engine.stores.read(foreign.document()?, 0..1).await.is_err());
     let before_foreign_gc = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(engine.run_gc(100).await?.blocked, 1);
     assert_eq!(
@@ -1244,7 +1242,10 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .add_staged_block(&BlockRef {
             storage_id: 0,
             chat_id: -100,
-            message_id: 901,
+            location: crate::model::BlockLocation::Telegram(crate::model::RemoteDocument {
+                message_id: 901,
+                ..foreign.remote()?.clone()
+            }),
             ..foreign.clone()
         })
         .await?;
@@ -1253,7 +1254,10 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .add_staged_block(&BlockRef {
             storage_id: 0,
             chat_id: -100,
-            message_id: 902,
+            location: crate::model::BlockLocation::Telegram(crate::model::RemoteDocument {
+                message_id: 902,
+                ..foreign.remote()?.clone()
+            }),
             ..foreign
         })
         .await?;
@@ -1341,3 +1345,5 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
 fn write_bytes(bytes: Bytes) -> WriteStream {
     Box::pin(stream::iter([Ok(bytes)]))
 }
+
+mod packing;

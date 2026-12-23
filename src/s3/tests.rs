@@ -133,6 +133,9 @@ fn maps_typed_s3_errors_without_exposing_untrusted_diagnostics() {
         error_code(&anyhow!(RequestError::InvalidPartOrder)),
         "InvalidPartOrder"
     );
+    let full = anyhow!(std::io::Error::from(std::io::ErrorKind::StorageFull)).context("write pack");
+    assert_eq!(status_for(&full), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code(&full), "SlowDown");
     let untrusted = anyhow!("upstream error: NoSuchKey in /secret/catalog");
     assert_eq!(status_for(&untrusted), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(error_code(&untrusted), "InternalError");

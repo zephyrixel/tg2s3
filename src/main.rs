@@ -34,17 +34,25 @@ enum Command {
     /// Inspect a stopped catalog without migration, recovery or Telegram access.
     Inspect {
         /// List blocked messages in ascending block ID order.
-        #[arg(long)]
+        #[arg(long, group = "listing")]
         blocked: bool,
+        /// List local packs, including failures and unresolved sends.
+        #[arg(long, group = "listing")]
+        packs: bool,
         #[arg(long, requires = "blocked")]
         storage_id: Option<i64>,
         #[arg(long, requires = "blocked")]
         reason: Option<String>,
         /// Resume after this block ID.
-        #[arg(long, requires = "blocked")]
+        #[arg(long, requires = "listing")]
         after: Option<i64>,
-        #[arg(long, requires = "blocked")]
+        #[arg(long, requires = "listing")]
         limit: Option<usize>,
+    },
+    /// Drain durable local packs or unblock a single failed send.
+    Pack {
+        #[command(subcommand)]
+        action: PackAction,
     },
     /// Collect unreferenced messages or manage the local queue.
     Gc {
@@ -55,6 +63,20 @@ enum Command {
         limit: Option<usize>,
         #[command(subcommand)]
         action: Option<GcAction>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PackAction {
+    /// Seal and send pending packs. Reports any skipped cooldowns or failures.
+    Flush,
+    /// Requeue a failed pack offline. See inspect --packs for its block ID.
+    Retry {
+        #[arg(long)]
+        id: i64,
+        /// Allow retry when the previous message may already have been sent.
+        #[arg(long)]
+        accept_duplicate: bool,
     },
 }
 
@@ -105,8 +127,30 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Pack { action } => {
+            match action {
+                PackAction::Flush => {
+                    bootstrap::prepare(config).await?.flush_packs().await?;
+                    println!("all local packs drained");
+                }
+                PackAction::Retry {
+                    id,
+                    accept_duplicate,
+                } => {
+                    Recovery::RetryPack {
+                        id,
+                        accept_duplicate,
+                    }
+                    .apply(&config.db_path)
+                    .await?;
+                    println!("requeued local pack {id}");
+                }
+            }
+            Ok(())
+        }
         Command::Inspect {
             blocked,
+            packs,
             storage_id,
             reason,
             after,
@@ -114,7 +158,24 @@ async fn main() -> Result<()> {
         } => {
             let limit = checked_limit(limit, &config)?;
             let snapshot = CatalogSnapshot::open(&config.db_path).await?;
-            if blocked {
+            if packs {
+                for job in snapshot.packs(after.unwrap_or(0), limit).await? {
+                    println!(
+                        "block_id={} bucket={} storage_id={} backend={} bytes={} entries={} status={} attempts={} retry_at={} reason={} attempt_id={}",
+                        job.id,
+                        job.bucket,
+                        job.storage_id,
+                        job.backend,
+                        job.size,
+                        job.entries,
+                        job.status,
+                        job.attempts,
+                        job.retry_at,
+                        job.error.as_deref().unwrap_or("-"),
+                        job.attempt_id.as_deref().unwrap_or("-")
+                    );
+                }
+            } else if blocked {
                 let page = BlockedPage {
                     storage_id,
                     reason: reason.as_deref(),
@@ -185,6 +246,15 @@ fn print_inspection(inspection: &StorageInspection) {
         println!("earliest pending GC attempt (Unix seconds): {due}");
     }
     println!("upload spool bytes: {}", inspection.spool_bytes);
+    let p = &inspection.packs;
+    println!(
+        "pending local packs: {} ({} bytes, oldest {}s)",
+        p.pending, p.bytes, p.oldest_seconds
+    );
+    println!(
+        "failed packs: {}, unknown pack sends: {}, retired bytes: {}",
+        p.failed, p.unknown, p.retired_bytes
+    );
 }
 
 fn print_job(job: &GarbageRecord, status: &str) {
@@ -206,12 +276,16 @@ async fn serve(config: Config) -> Result<()> {
     let listen = config.listen;
     let engine = bootstrap::prepare(config).await?;
     let app = s3::router(engine.clone());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let packs = tokio::spawn(engine.clone().run_background_packs(stop.clone()));
     tokio::spawn(engine.run_background_gc());
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "S3 endpoint listening");
     axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    stop.cancel();
+    packs.await?;
     Ok(())
 }
 

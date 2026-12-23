@@ -9,6 +9,7 @@ use std::path::Path;
 pub enum Recovery {
     Retry { storage_id: i64, reason: String },
     AckDeleted(MessageLocator),
+    RetryPack { id: i64, accept_duplicate: bool },
 }
 
 impl Recovery {
@@ -34,6 +35,28 @@ impl Recovery {
                 .bind(reason)
                 .execute(&mut connection)
                 .await?
+            }
+            Self::RetryPack {
+                id,
+                accept_duplicate,
+            } => {
+                // Keep the old uncertain attempt for audit. A new send will
+                // have a distinct attempt ID and filename.
+                let result = sqlx::query(
+                    "UPDATE local_packs SET status='ready', retry_at=0, attempts=0,
+                        last_error=NULL, attempt_id=NULL WHERE block_id=?1
+                     AND (status='failed' OR (?2 AND status='unknown'))
+                     AND NOT EXISTS(SELECT 1 FROM gc_queue WHERE block_id=?1)",
+                )
+                .bind(id)
+                .bind(accept_duplicate)
+                .execute(&mut connection)
+                .await?;
+                ensure!(
+                    result.rows_affected() == 1,
+                    "no matching failed pack. An unknown send requires --accept-duplicate and may leave an extra Telegram message"
+                );
+                result
             }
             Self::AckDeleted(message) => {
                 let result = sqlx::query(

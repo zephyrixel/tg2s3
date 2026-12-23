@@ -3,14 +3,15 @@
 S3-compatible object storage backed by Telegram supergroups or channels.
 Object bytes are stored as Telegram documents. SQLite under `./data` stores
 metadata, Telegram message references, multipart state, CORS overrides, and
-garbage-collection state.
+garbage-collection state. Optional [upload packing](#upload-packing) lets
+serial uploads from clients such as Cloudreve share one Telegram message.
 
 The default transport is the Bot API. An optional `grammers` MTProto transport
 can be selected for streaming Telegram downloads and larger document chunks.
 The transport is recorded for every stored block, so existing Bot API objects
 remain readable when new objects use grammers.
 
-Uploads with a known `Content-Length` (or `x-amz-decoded-content-length` for
+By default, uploads with a known `Content-Length` (or `x-amz-decoded-content-length` for
 `aws-chunked`) stream into Telegram through bounded 1 MiB pipes. Without a
 decoded length, tg2s3 buffers one document at a time in an
 anonymous file under `data_dir/upload-spool` to determine its exact size.
@@ -18,12 +19,13 @@ Up to `limits.upload_concurrency` documents per request can be in flight. The
 file and its quota reservation are released when its reader closes, including
 on cancellation. Startup removes old `.part` files left by previous releases.
 
-`limits.max_spool_bytes` limits **concurrent disk use** across uploads (8 GiB
+`limits.max_spool_bytes` limits **temporary spool space** across uploads (8 GiB
 by default). A file may be much larger than this quota. Allow room for at
 least one chunk per concurrent upload. An exhausted quota returns
 `503 SlowDown` without publishing a partial object. Setting the quota to
-`0` disables nonempty uploads that lack a length. Known-length uploads use
-no spool space. The quota does not guarantee free space on the volume.
+`0` disables nonempty uploads that lack a length. Direct uploads with a known
+length use no spool space. Packed writes can use the spool while validating
+a request. Leave free space for the catalog, WAL and durable packs.
 
 HEAD reads only object metadata. Range GET seeks to the first matching block
 and pins just the blocks needed for the response. GET waits for the first
@@ -34,7 +36,7 @@ work. Later stream failures are logged with the request ID, block number and
 number of bytes produced.
 
 This is a single-process local service. Stop the server before running
-`inspect`, `doctor` or `gc` on the same volume. Writers take an exclusive
+`inspect`, `doctor`, `pack` or `gc` on the same volume. Writers take an exclusive
 catalog lock (`<database>.tg2s3.lock`). Offline readers share the lock.
 Do not move or replace the database or lock file while it is open. Do not
 share one data directory between instances using different catalog paths.
@@ -126,6 +128,77 @@ chat_id = -1003333333333
 - `s3.allow_anonymous = true` grants full control including deletion. It
   is for isolated testing and cannot be combined with keys or scoped public
   reads.
+
+## Upload packing
+
+Packing is off by default. To enable it just for Cloudreve, add
+`packing = true` to its existing bucket table. The other settings below
+show the defaults. A bucket can also opt out of global packing with
+`packing = false`, independently of its Telegram settings.
+
+```toml
+[packing]
+enabled = false
+max_file_size = 1_048_576
+target_size = 8_388_608
+max_files = 256
+max_wait_secs = 10
+max_pending_bytes = 1_073_741_824
+
+[buckets.cloudreve]
+packing = true
+```
+
+**A successful packed write relies on local disk until Telegram confirms
+the message.** The service validates the body, syncs the appended bytes
+and commits their offsets to SQLite using full WAL synchronization. GET,
+Range, HEAD and copy work immediately. Keep `<db_path>.packs` (by default
+`data/tg2s3.sqlite3.packs`) on persistent storage. Protect its plaintext
+contents and back it up together with the stopped catalog. Losing it can
+lose acknowledged data. Startup truncates uncommitted tails and refuses
+to serve if a required file is missing or short.
+
+- Each bucket appends small PUTs to a separate document for its current
+  store and protocol. The same path handles a first multipart part below
+  5 MiB that fits `max_file_size`, including single-part Cloudreve uploads.
+  Empty objects need no document.
+- Other parts up to half a document share a pack within their upload ID.
+  Their target is `telegram.chunk_size`. Parts can arrive out of order,
+  be replaced or resume after restart. Completion seals that upload's pack.
+  Larger uploads retain the direct streaming path.
+- Sizes are in bytes. Choose `0 < max_file_size <= target_size <= max_pending_bytes`.
+  Both targets are capped by `telegram.chunk_size` and the pending budget.
+  A pack closes at its target, before the next entry would overflow it,
+  at `max_files`, or after `max_wait_secs` from the first entry. New writes
+  can start the next pack while the previous one is uploading.
+- Known-length candidates up to 8 MiB share a 32 MiB memory budget during
+  validation. Overflow and larger candidates use the temporary spool.
+  Known bodies larger than both 8 MiB and the spool quota stream directly.
+  `max_pending_bytes` separately bounds local pack payloads across all
+  buckets, including failed sends and files held by existing readers.
+  Crossing 90% closes the current pack. Exceeding the budget seals open
+  packs and returns `503 SlowDown`. Leave additional space for filesystem
+  overhead and other users of the volume.
+
+The Bot API sends a sealed pack as one document. With grammers,
+[MTProto streamed uploads](https://core.telegram.org/api/files#streamed-uploads)
+pre-upload each full 512 KiB segment while more entries arrive. A partial
+tail waits for sealing. Temporary parts can expire. After expiry or a
+restart, the worker rebuilds them from disk. The wait setting controls
+sealing, and Telegram may confirm the message later.
+
+While packing is active, direct and packed sends share a schedule per
+bot and chat. Multi-document streams can send a short burst against the
+same [chat budget](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this).
+Telegram cooldowns survive restarts. During a cooldown packed writes
+continue within the local quota. Startup still verifies Telegram access.
+
+Once Telegram confirms the message, new reads switch to it atomically.
+Existing local reads finish before file removal. Deleting the last
+reference discards an unsent pack or queues the remote document for GC.
+A shared document retains deleted bytes until its last reference goes
+away. Disabling packing stops new appends and lets existing jobs drain.
+See [pack recovery](#pack-recovery) for operational commands.
 
 ## Docker
 
@@ -488,6 +561,11 @@ queues unowned staged documents. Previously committed documents that have
 neither references nor a queue entry stay blocked as `legacy_untracked`
 for manual review.
 
+The local pack migration rebuilds the block, manifest and GC queue tables
+to support local placement. Allow disk space for the table copies and WAL
+during the upgrade even with packing disabled. Existing document IDs and
+byte offsets are preserved. No Telegram re-upload is needed.
+
 For an upgrade, stop the service and back up the complete volume. Run
 `tg2s3 doctor` with the original storage configuration, then `tg2s3 inspect`.
 Check the integrity, foreign keys, reference anomalies and pending jobs
@@ -573,6 +651,31 @@ tg2s3 gc --limit 100
   `gc.limit` sets separate budgets for maintenance and remote work. The
   background worker also wakes when references are released or retries are due.
 
+### Pack recovery
+
+Stop `serve` before running these commands. `inspect` shows pending pack
+count and bytes, oldest age, failures, unconfirmed sends and retained local
+bytes. Use `--packs` for individual records and paginate by `block_id`.
+
+```sh
+tg2s3 inspect --packs --limit 50
+tg2s3 inspect --packs --after 123 --limit 50
+tg2s3 pack flush
+tg2s3 pack retry --id 123
+```
+
+- `pack flush` connects to Telegram, seals open packs and sends eligible
+  ones. It exits with an error if work is still blocked or awaiting retry.
+  `serve` automatically resumes eligible jobs after a cooldown.
+- For `failed`, fix the reported cause, then run `pack retry --id ID`.
+  This offline command requeues one pack. Run `pack flush` or start `serve`
+  to send it.
+- For `unknown`, check the chat for `tg2s3-<attempt_id>.pack`. A lost reply
+  or crash may have left a message there. The worker keeps the local bytes
+  and pauses the pack. Only use `pack retry --id ID --accept-duplicate`
+  if you accept that another message may be created. The original attempt
+  stays in the catalog for investigation.
+
 ### Upload recovery
 
 New multipart uploads expire 24 hours after creation by default. The stored
@@ -588,6 +691,6 @@ blocks that an interrupted upload never attached to a part. Saved multipart
 parts remain resumable until expiration.
 
 A lost response can leave an unknown send. The service preserves that record
-and never resends or guesses a message ID. Use the recorded chat, backend and
+and never automatically resends or guesses a message ID. Use the recorded chat, backend and
 attempt ID from `telegram_upload_attempts` to investigate the document named
 `tg2s3-<attempt-id>.part`. Keep the catalog and bot identity together.

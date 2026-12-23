@@ -6,6 +6,9 @@ use sqlx::types::Json;
 use super::Db;
 use super::support::{ID_BATCH, id_query, queue_unattached};
 
+const UPSERT_LIMIT: &str = "INSERT INTO gc_bot_limits(bot_id, retry_at) VALUES(?1, ?2)
+                 ON CONFLICT(bot_id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)";
+
 pub(super) const DUE_JOBS: &str =
     "SELECT q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend,
             b.message_date, q.attempts, q.reason
@@ -16,6 +19,26 @@ pub(super) const DUE_JOBS: &str =
      ORDER BY q.next_attempt, q.block_id LIMIT ?2";
 
 impl Db {
+    pub(crate) async fn bot_cooling(&self, bot: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM gc_bot_limits WHERE bot_id=? AND retry_at>unixepoch())",
+        )
+        .bind(bot)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn pause_bot(&self, bot: i64, retry_at: i64) -> Result<()> {
+        sqlx::query(UPSERT_LIMIT)
+            .bind(bot)
+            .bind(retry_at)
+            .execute(&self.pool)
+            .await?;
+        self.packs.changed.notify_one();
+        self.wake_gc();
+        Ok(())
+    }
+
     pub(crate) async fn gc_notified(&self) {
         self.gc_ready.notified().await;
     }
@@ -26,6 +49,7 @@ impl Db {
 
     pub(super) fn released(&self, released: bool) {
         if released {
+            self.packs.changed.notify_one();
             self.wake_gc();
         }
     }
@@ -114,14 +138,11 @@ impl Db {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         if let Some((bot, retry_at)) = flood {
-            sqlx::query(
-                "INSERT INTO gc_bot_limits(bot_id, retry_at) VALUES(?1, ?2)
-                 ON CONFLICT(bot_id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)",
-            )
-            .bind(bot)
-            .bind(retry_at)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query(UPSERT_LIMIT)
+                .bind(bot)
+                .bind(retry_at)
+                .execute(&mut *tx)
+                .await?;
         }
         // Each job keeps its own backoff even in a mixed batch.
         sqlx::query(

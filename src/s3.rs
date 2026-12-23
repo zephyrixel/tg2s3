@@ -321,6 +321,17 @@ fn classify(error: &anyhow::Error) -> Option<RequestError> {
             if let Some(kind) = cause.downcast_ref::<RequestError>() {
                 return Some(*kind);
             }
+            if cause.downcast_ref::<std::io::Error>().is_some_and(|err| {
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                )
+            }) || matches!(cause.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(err))
+                    if err.code().as_deref() == Some("13"))
+            // SQLITE_FULL
+            {
+                return Some(RequestError::SlowDown);
+            }
             cause.downcast_ref::<LimitError>().map(|kind| match kind {
                 LimitError::SlowDown => RequestError::SlowDown,
                 LimitError::EntityTooLarge => RequestError::EntityTooLarge,

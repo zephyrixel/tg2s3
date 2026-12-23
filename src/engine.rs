@@ -19,6 +19,7 @@ mod gc;
 pub use gc::GcReport;
 mod multipart;
 mod object;
+mod packing;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -49,6 +50,7 @@ impl UploadInput {
 pub struct StorageInspection {
     pub catalog: CatalogStats,
     pub spool_bytes: u64,
+    pub packs: crate::db::PackStats,
 }
 
 #[derive(Clone)]
@@ -81,6 +83,7 @@ impl Engine {
     pub async fn inspect(&self) -> Result<StorageInspection> {
         Ok(StorageInspection {
             catalog: self.db.stats().await?,
+            packs: self.db.pack_stats().await?,
             spool_bytes: self.limits.spool.reserved(),
         })
     }

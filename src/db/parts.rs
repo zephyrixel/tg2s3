@@ -37,18 +37,29 @@ impl Db {
         part: &PartRecord,
         source_generation: Option<&str>,
     ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let released = Self::save_part_tx(&mut tx, part, source_generation).await?;
+        tx.commit().await?;
+        self.released(released);
+        Ok(())
+    }
+
+    pub(super) async fn save_part_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        part: &PartRecord,
+        source_generation: Option<&str>,
+    ) -> Result<bool> {
         let PartRecord {
             upload_id,
             part_number,
             blocks,
             ..
         } = part;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(generation) = source_generation {
             let current: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM objects WHERE generation = ?1)")
                     .bind(generation)
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?;
             if !current {
                 bail!(RequestError::PreconditionFailed);
@@ -58,18 +69,18 @@ impl Db {
             "SELECT EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = ?1)",
         )
         .bind(upload_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if !exists {
             bail!(RequestError::NoSuchUpload);
         }
         let queued_ids = blocks.iter().map(|block| block.id).collect::<Vec<_>>();
-        ensure_blocks_not_queued(&mut tx, &queued_ids).await?;
+        ensure_blocks_not_queued(tx, &queued_ids).await?;
         let removed =
             sqlx::query("DELETE FROM multipart_parts WHERE upload_id = ?1 AND part_number = ?2")
                 .bind(upload_id)
                 .bind(part_number)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         sqlx::query(
             "INSERT INTO multipart_parts(upload_id, part_number, size, etag, modified_at, checksum_json)
@@ -81,7 +92,7 @@ impl Db {
         .bind(&part.etag)
         .bind(now())
         .bind(part.checksum.as_ref().map(Json))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         let mut ordinal = 0_i64;
         for batch in blocks.chunks(140) {
@@ -98,11 +109,9 @@ impl Db {
                     .push_bind(block.document_offset);
                 ordinal += 1;
             });
-            query.build().execute(&mut *tx).await?;
+            query.build().execute(&mut **tx).await?;
         }
-        tx.commit().await?;
-        self.released(removed.rows_affected() != 0);
-        Ok(())
+        Ok(removed.rows_affected() != 0)
     }
 
     pub async fn get_parts(
@@ -153,8 +162,8 @@ impl Db {
         let mut rows = sqlx::query(
             "SELECT b.id, pb.ordinal, pb.byte_offset, pb.size, b.chat_id, b.message_id,
                     b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
-                    pb.part_number, pb.document_offset, b.size AS document_size, b.storage_id
-             FROM multipart_part_blocks pb JOIN telegram_blocks b ON b.id = pb.block_id
+                    pb.part_number, pb.document_offset, b.size AS document_size, b.storage_id, b.local_token
+             FROM multipart_part_blocks pb JOIN readable_blocks b ON b.id = pb.block_id
              WHERE pb.upload_id = ?1 AND pb.part_number IN (SELECT value FROM json_each(?2))
              ORDER BY pb.part_number, pb.ordinal",
         )

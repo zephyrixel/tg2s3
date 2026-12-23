@@ -1,38 +1,71 @@
 use super::{BlockRef, BlockSpec, UploadContext};
 use crate::block_store::{SentMessage, UploadReader};
 use crate::db::BlockAttempt;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 
 pub(super) async fn upload_one(
     context: UploadContext,
     spec: BlockSpec,
     reader: UploadReader,
 ) -> Result<BlockRef> {
-    let permit = context
-        .upload_slots
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| anyhow!("upload semaphore closed"))?;
-    let attempt = context
-        .db
-        .begin_block_attempt(BlockAttempt {
-            upload_id: &spec.upload_id,
-            part_number: spec.part_number,
-            ordinal: spec.ordinal,
-            backend: context.store.client.active_backend(),
-            storage_id: context.store.id,
-            chat_id: context.store.chat_id,
-            size: i64::try_from(spec.size)?,
-        })
-        .await?;
+    let attempt = uuid::Uuid::new_v4().simple().to_string();
     let filename = format!("tg2s3-{attempt}.part");
-    let sent = context
-        .store
+    let store = &context.store;
+    let temporary = if store.client.active_backend() == crate::model::TelegramBackend::Grammers {
+        let slot = context.upload_slots.acquire().await?;
+        if context.db.bot_cooling(store.bot_id).await? {
+            anyhow::bail!(crate::request_error::RequestError::SlowDown);
+        }
+        Some(slot)
+    } else {
+        None
+    };
+    // MTProto temporary parts cannot create a message. Persist uncertainty
+    // only when the final send is about to start.
+    let prepared = match store
         .client
-        .upload_stream(reader, spec.size, &filename)
+        .prepare_stream(reader, spec.size, &filename)
         .await
-        .context("Telegram upload outcome could not be confirmed")?;
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if store.record_flood(&context.db, &error).await? {
+                anyhow::bail!(crate::request_error::RequestError::SlowDown);
+            }
+            return Err(error);
+        }
+    };
+    drop(temporary);
+    let permit = store
+        .send_slot(&context.db, &context.upload_slots, spec.ordinal)
+        .await?;
+    context
+        .db
+        .begin_block_attempt(
+            &attempt,
+            BlockAttempt {
+                upload_id: &spec.upload_id,
+                part_number: spec.part_number,
+                ordinal: spec.ordinal,
+                backend: context.store.client.active_backend(),
+                storage_id: context.store.id,
+                chat_id: context.store.chat_id,
+                size: i64::try_from(spec.size)?,
+            },
+        )
+        .await?;
+    let sent = match store.client.send(prepared, &filename).await {
+        Ok(sent) => sent,
+        Err(error) if error.is::<crate::telegram::Rejection>() => {
+            let limited = store.record_flood(&context.db, &error).await?;
+            context.db.discard_rejected_attempt(&attempt).await?;
+            if limited {
+                anyhow::bail!(crate::request_error::RequestError::SlowDown);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error.context("Telegram upload outcome could not be confirmed")),
+    };
     ensure!(
         sent.message_id > 0,
         "Telegram returned no usable message ID"
@@ -64,14 +97,6 @@ async fn record_message(
     attempt: &str,
     sent: SentMessage,
 ) -> Result<BlockRef> {
-    let document = sent.document?;
-    if let Some(size) = document.file_size {
-        ensure!(
-            size == spec.size as i64,
-            "Telegram stored chunk with size {size}, expected {}",
-            spec.size
-        );
-    }
     let mut block = BlockRef {
         id: 0,
         ordinal: spec.ordinal,
@@ -81,12 +106,8 @@ async fn record_message(
         document_offset: 0,
         storage_id: context.store.id,
         chat_id: context.store.chat_id,
-        message_id: sent.message_id,
         backend: context.store.client.active_backend(),
-        document_id: document.document_id,
-        file_id: document.file_id,
-        file_unique_id: document.file_unique_id,
-        message_date: sent.message_date,
+        location: crate::model::BlockLocation::Telegram(sent.validate(spec.size as i64)?),
     };
     block.id = context.db.confirm_block_attempt(attempt, &block).await?;
     context.staged.register(block.id);

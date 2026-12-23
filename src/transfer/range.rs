@@ -1,4 +1,4 @@
-use super::DownloadStream;
+use crate::block_store::DownloadStream;
 use anyhow::anyhow;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
@@ -23,9 +23,7 @@ where
                 let bytes = chunk.slice(skip as usize..(skip + len) as usize);
                 return Ok(Some((bytes, (source, 0, remaining - len))));
             }
-            Err(anyhow!(
-                "Telegram returned a short stream: {remaining} bytes remain"
-            ))
+            Err(anyhow!("short stream, {remaining} document bytes remain"))
         },
     ))
 }

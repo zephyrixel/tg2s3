@@ -1,14 +1,14 @@
-use super::download::exact_range_stream;
-use super::{ChatCheck, SentMessage, StoredDocument};
+use super::{ChatCheck, Rejection, SentMessage, StoredDocument};
 use super::{DownloadStream, UploadReader};
 use crate::block_store::{BlockReason, DeleteError, DeleteResult};
 use crate::config::TelegramConfig;
+use crate::transfer::exact_range_stream;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::stream;
 use grammers_client::client::ClientConfiguration;
 use grammers_client::client::{AutoSleep, NoRetries};
-use grammers_client::media::Media;
+use grammers_client::media::{Media, Uploaded};
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
 use grammers_client::{Client, SenderPool};
@@ -128,7 +128,12 @@ impl GrammersClient {
                 || rights.as_ref().is_none_or(|r| r.post_messages),
             can_delete: rights.as_ref().is_none_or(|r| r.delete_messages),
             title: channel.title().to_string(),
-            kind: "channel".to_string(),
+            kind: if channel.kind() == Some(ChannelKind::Broadcast) {
+                "channel"
+            } else {
+                "supergroup"
+            }
+            .to_owned(),
         })
     }
 
@@ -137,18 +142,45 @@ impl GrammersClient {
         mut reader: UploadReader,
         size: u64,
         filename: &str,
-    ) -> Result<SentMessage> {
+    ) -> Result<Uploaded> {
         let size = usize::try_from(size).context("grammers upload size does not fit usize")?;
-        let uploaded = self
-            .client
-            .upload_stream(&mut reader, size, filename.to_string())
+        self.single_attempt
+            .upload_stream(&mut reader, size, filename.to_owned())
             .await
-            .map_err(|error| anyhow!("grammers upload failed: {error}"))?;
-        let message = self
-            .single_attempt
-            .send_message(self.peer, InputMessage::new().silent(true).file(uploaded))
-            .await
-            .map_err(invocation_error)?;
+            .map_err(|error| {
+                if let Some(rpc) = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<grammers_client::InvocationError>())
+                    && let Some(failure) = rejection(rpc)
+                {
+                    return anyhow!(error).context(failure);
+                }
+                anyhow!(error).context("grammers upload failed")
+            })
+    }
+
+    pub async fn save_part(&self, id: i64, part: i32, total: i32, bytes: Vec<u8>) -> Result<()> {
+        let request = grammers_client::tl::functions::upload::SaveBigFilePart {
+            file_id: id,
+            file_part: part,
+            file_total_parts: total,
+            bytes,
+        };
+        let saved = tokio::time::timeout(self.timeout, self.single_attempt.invoke(&request))
+            .await?
+            .map_err(upload_error)?;
+        anyhow::ensure!(saved, "Telegram did not store the temporary file part");
+        Ok(())
+    }
+
+    pub async fn send(&self, uploaded: Uploaded) -> Result<SentMessage> {
+        let message = tokio::time::timeout(
+            self.timeout,
+            self.single_attempt
+                .send_message(self.peer, InputMessage::new().silent(true).file(uploaded)),
+        )
+        .await?
+        .map_err(upload_error)?;
         if message.peer_id() != self.peer.id {
             bail!("grammers returned a message from another chat");
         }
@@ -174,15 +206,14 @@ impl GrammersClient {
 
     pub async fn download_stream(
         &self,
-        block: &crate::model::BlockRef,
-        start: i64,
-        end: i64,
+        doc: crate::model::DocumentRef<'_>,
+        range: std::ops::Range<i64>,
     ) -> Result<DownloadStream> {
-        if start < 0 || end < start || end >= block.document_size {
+        if range.start < 0 || range.is_empty() || range.end > doc.size {
             bail!("invalid Telegram range");
         }
         let message_id =
-            i32::try_from(block.message_id).context("Telegram message ID is too large")?;
+            i32::try_from(doc.key.message_id).context("Telegram message ID is too large")?;
         let message = self
             .client
             .get_messages_by_id(self.peer, &[message_id])
@@ -196,17 +227,17 @@ impl GrammersClient {
             Some(Media::Document(document)) => document,
             _ => bail!("Telegram message has no document"),
         };
-        if block
+        if doc
             .document_id
             .is_some_and(|expected| document.id() != expected)
             || document
                 .size()
-                .is_some_and(|size| Some(size) != usize::try_from(block.document_size).ok())
+                .is_some_and(|size| Some(size) != usize::try_from(doc.size).ok())
         {
             bail!("Telegram returned a different document than the indexed block");
         }
         let chunk_size = i64::from(DOWNLOAD_CHUNK_SIZE);
-        let skip = start / chunk_size;
+        let skip = range.start / chunk_size;
         let iterator_offset = skip * chunk_size;
         let skip = i32::try_from(skip).context("Telegram download offset is too large")?;
         let iterator = self
@@ -218,14 +249,8 @@ impl GrammersClient {
             let next = iterator.next().await.map_err(invocation_error)?;
             Ok(next.map(|chunk| (Bytes::from(chunk), iterator)))
         });
-        let expected = u64::try_from(
-            end.checked_sub(start)
-                .and_then(|length| length.checked_add(1))
-                .ok_or_else(|| anyhow!("Telegram range is too large"))?,
-        )
-        .map_err(|_| anyhow!("Telegram range is too large"))?;
-        let skip_within_chunk = u64::try_from(start - iterator_offset)
-            .context("Telegram download offset is invalid")?;
+        let expected = (range.end - range.start) as u64;
+        let skip_within_chunk = (range.start - iterator_offset) as u64;
         Ok(exact_range_stream(source, skip_within_chunk, expected))
     }
 
@@ -307,6 +332,31 @@ async fn resolve_storage_peer(client: &Client, config: &TelegramConfig) -> Resul
         .await
         .map_err(|error| anyhow!("cache grammers storage peer: {error}"))?
         .ok_or_else(|| anyhow!("grammers storage peer has no usable reference"))
+}
+
+fn rejection(error: &grammers_client::InvocationError) -> Option<Rejection> {
+    let grammers_client::InvocationError::Rpc(rpc) = error else {
+        return None;
+    };
+    match rpc.name.as_str() {
+        "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT" => {
+            Some(Rejection::RateLimited(rpc.value.unwrap_or(30).into()))
+        }
+        "FILE_PART_MISSING"
+        | "FILE_ID_INVALID"
+        | "FILE_REFERENCE_EXPIRED"
+        | "FILE_REFERENCE_INVALID" => Some(Rejection::Expired),
+        "RANDOM_ID_DUPLICATE" | "TIMEOUT" => None,
+        _ if (400..500).contains(&rpc.code) => Some(Rejection::Refused),
+        _ => None,
+    }
+}
+
+fn upload_error(error: grammers_client::InvocationError) -> anyhow::Error {
+    match rejection(&error) {
+        Some(failure) => invocation_error(error).context(failure),
+        None => invocation_error(error),
+    }
 }
 
 fn invocation_error(error: grammers_client::InvocationError) -> anyhow::Error {

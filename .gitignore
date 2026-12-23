@@ -6,3 +6,4 @@
 config.toml
 telegram-api-id
 telegram-api-hash
+*.packs/

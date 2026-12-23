@@ -19,9 +19,6 @@ impl Engine {
             self.limits.clone(),
             self.upload_slots.clone(),
         );
-        let part = crate::transfer::upload(&context, upload_id, part_number, body).await?;
-        self.db.save_part(&part, None).await?;
-        context.adopted();
-        Ok(part)
+        crate::transfer::upload(&context, bucket, upload_id, part_number, body).await
     }
 }

@@ -1,16 +1,43 @@
 mod bot_api;
-mod download;
 mod grammers;
 mod session;
 
-use crate::block_store::{BlockReason, BlockStore, DeleteError, DeleteResult};
+use crate::block_store::{BlockReason, BlockStore, DeleteError, DeleteResult, DocumentReader};
 use crate::config::TelegramConfig;
-use crate::model::{BlockRef, TelegramBackend};
+use crate::model::{DocumentRef, TelegramBackend};
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
 
 pub use crate::block_store::{DownloadStream, SentMessage, StoredDocument, UploadReader};
 pub use bot_api::{BotApiClient, ChatCheck};
+
+pub(crate) enum PreparedDocument {
+    BotApi(UploadReader, u64),
+    Grammers(grammers_client::media::Uploaded),
+}
+
+impl PreparedDocument {
+    pub fn streamed(id: i64, parts: i32, name: String) -> Self {
+        let file = grammers_client::tl::types::InputFileBig { id, parts, name };
+        Self::Grammers(grammers_client::media::Uploaded::from_raw(file.into()))
+    }
+}
+
+/// A definite rejection is the only safe reason to repeat a final send.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rejection {
+    RateLimited(u64),
+    Expired,
+    Refused,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Telegram rejected the upload ({self:?})")
+    }
+}
+
+impl std::error::Error for Rejection {}
 
 /// Protocols share one verified storage identity. Only successfully verified
 /// clients can be reached by a transfer or delete request.
@@ -78,54 +105,77 @@ impl TelegramClient {
     }
 }
 
+impl DocumentReader for TelegramClient {
+    fn read<'a>(
+        &'a self,
+        doc: DocumentRef<'a>,
+        range: std::ops::Range<i64>,
+    ) -> BoxFuture<'a, Result<DownloadStream>> {
+        Box::pin(async move {
+            ensure!(
+                doc.key.chat_id == self.chat_id,
+                "block belongs to a different Telegram storage chat"
+            );
+            match doc.backend {
+                TelegramBackend::BotApi => {
+                    self.bot_api()?
+                        .download_stream(doc.file_id, doc.size, range.start, range.end - 1)
+                        .await
+                }
+                TelegramBackend::Grammers => self.grammers()?.download_stream(doc, range).await,
+            }
+        })
+    }
+}
+
 impl BlockStore for TelegramClient {
     fn active_backend(&self) -> TelegramBackend {
         self.active_backend
     }
 
-    fn ensure_storage_chat(&self, chat_id: i64) -> Result<()> {
-        ensure!(
-            chat_id == self.chat_id,
-            "block belongs to a different Telegram storage chat"
-        );
-        Ok(())
-    }
-
-    fn upload_stream<'a>(
+    fn prepare_stream<'a>(
         &'a self,
         reader: UploadReader,
         size: u64,
         filename: &'a str,
-    ) -> BoxFuture<'a, Result<SentMessage>> {
+    ) -> BoxFuture<'a, Result<PreparedDocument>> {
         Box::pin(async move {
-            match self.active_backend {
-                TelegramBackend::BotApi => {
-                    self.bot_api()?.upload_stream(reader, size, filename).await
-                }
-                TelegramBackend::Grammers => {
-                    self.grammers()?.upload_stream(reader, size, filename).await
-                }
-            }
+            Ok(match self.active_backend {
+                TelegramBackend::BotApi => PreparedDocument::BotApi(reader, size),
+                TelegramBackend::Grammers => PreparedDocument::Grammers(
+                    self.grammers()?
+                        .upload_stream(reader, size, filename)
+                        .await?,
+                ),
+            })
         })
     }
 
-    fn download_stream<'a>(
-        &'a self,
-        block: &'a BlockRef,
-        start: i64,
-        end: i64,
-    ) -> BoxFuture<'a, Result<DownloadStream>> {
+    fn save_stream_part(
+        &self,
+        file_id: i64,
+        index: i32,
+        total: i32,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            self.ensure_storage_chat(block.chat_id)?;
-            match block.backend {
-                TelegramBackend::BotApi => {
-                    self.bot_api()?
-                        .download_stream(&block.file_id, block.document_size, start, end)
-                        .await
+            self.grammers()?
+                .save_part(file_id, index, total, bytes)
+                .await
+        })
+    }
+
+    fn send<'a>(
+        &'a self,
+        document: PreparedDocument,
+        filename: &'a str,
+    ) -> BoxFuture<'a, Result<SentMessage>> {
+        Box::pin(async move {
+            match document {
+                PreparedDocument::BotApi(reader, size) => {
+                    self.bot_api()?.upload_stream(reader, size, filename).await
                 }
-                TelegramBackend::Grammers => {
-                    self.grammers()?.download_stream(block, start, end).await
-                }
+                PreparedDocument::Grammers(uploaded) => self.grammers()?.send(uploaded).await,
             }
         })
     }

@@ -46,10 +46,21 @@ public_max_age = 300               # Seconds for public reads with no object cac
 # telegram.chat_id = -1002222222222 # Inherit the global Bot
 
 # [buckets.cloudreve]
+# packing = true                    # Override the global packing.enabled for this bucket
 # public_prefixes = ["images/", "public/"]
 # [buckets.cloudreve.telegram]
 # bot_token = ""
 # chat_id = -1003333333333
+
+# Packed uploads succeed once the bytes and metadata are durable locally.
+# Keep <db_path>.packs on persistent storage and back it up with the catalog.
+[packing]
+enabled = false
+max_file_size = 1_048_576         # Ordinary small objects in bytes
+target_size = 8_388_608           # Multipart packs use telegram.chunk_size
+max_files = 256                   # Entries per pack
+max_wait_secs = 10                # From the first entry
+max_pending_bytes = 1_073_741_824 # All local packs together, separate from spool
 
 [cors]
 allowed_origins = ["*"]

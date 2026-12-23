@@ -211,15 +211,59 @@ pub struct BlockRef {
     pub size: i64,
     pub storage_id: i64,
     pub chat_id: i64,
-    pub message_id: i64,
     pub backend: TelegramBackend,
+    pub location: BlockLocation,
+}
+
+#[derive(Clone, Debug)]
+pub enum BlockLocation {
+    Local(uuid::Uuid),
+    Telegram(RemoteDocument),
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteDocument {
+    pub message_id: i64,
     pub document_id: Option<i64>,
     pub file_id: String,
     pub file_unique_id: String,
     pub message_date: i64,
 }
 
+/// A published document is immutable. Its identity and byte coordinates
+/// are shared by all object generations and parts that refer to it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DocumentRef<'a> {
+    pub key: MessageLocator,
+    pub size: i64,
+    pub backend: TelegramBackend,
+    pub document_id: Option<i64>,
+    pub file_id: &'a str,
+}
+
 impl BlockRef {
+    pub(crate) fn document(&self) -> Result<DocumentRef<'_>> {
+        let remote = self.remote()?;
+        Ok(DocumentRef {
+            key: MessageLocator {
+                storage_id: self.storage_id,
+                chat_id: self.chat_id,
+                message_id: remote.message_id,
+            },
+            size: self.document_size,
+            backend: self.backend,
+            document_id: remote.document_id,
+            file_id: &remote.file_id,
+        })
+    }
+
+    pub(crate) fn remote(&self) -> Result<&RemoteDocument> {
+        match &self.location {
+            BlockLocation::Telegram(document) => Ok(document),
+            BlockLocation::Local(_) => anyhow::bail!("block is still local"),
+        }
+    }
+
     pub(crate) fn valid_span(&self) -> bool {
         self.size > 0
             && self.document_offset >= 0
@@ -384,8 +428,8 @@ pub struct ListingRecord {
     pub modified_at: i64,
 }
 
-/// Remote deletion is scoped by both the immutable store and the actual chat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
+/// Message identity is scoped by the immutable store and the actual chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, sqlx::FromRow)]
 pub struct MessageLocator {
     pub storage_id: i64,
     pub chat_id: i64,
