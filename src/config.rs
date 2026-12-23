@@ -178,6 +178,15 @@ impl Config {
     }
 }
 
+// Serde's default type errors may quote the supplied value, even when
+// the TOML source line is omitted from the diagnostic.
+fn secret_string<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    String::deserialize(de)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("expected a quoted string"))
+}
+
 fn normalize_public_host(value: Option<String>) -> Result<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
@@ -309,6 +318,15 @@ mod tests {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn invalid_credentials_report_the_field_without_the_value() {
+        let err = Config::parse("buckets.A.secret_key = 12345678", Path::new("."))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("secret_key") && !err.contains("12345678"));
     }
 
     #[test]

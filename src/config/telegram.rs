@@ -4,6 +4,7 @@ use serde::Deserialize;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Telegram {
+    #[serde(deserialize_with = "secret_string")]
     bot_token: Option<String>,
     chat_id: Option<i64>,
     backend: Option<TelegramBackend>,
@@ -20,6 +21,7 @@ pub(super) struct Telegram {
 #[serde(default, deny_unknown_fields)]
 struct Grammers {
     api_id: Option<i32>,
+    #[serde(deserialize_with = "secret_string")]
     api_hash: Option<String>,
     session_path: Option<PathBuf>,
     chat_username: Option<String>,

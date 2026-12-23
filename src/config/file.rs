@@ -21,7 +21,9 @@ struct Settings {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct S3 {
+    #[serde(deserialize_with = "secret_string")]
     access_key: Option<String>,
+    #[serde(deserialize_with = "secret_string")]
     secret_key: Option<String>,
     allow_anonymous: bool,
     region: Option<String>,
@@ -33,7 +35,9 @@ struct S3 {
 #[serde(default, deny_unknown_fields)]
 struct Bucket {
     telegram: Option<Telegram>,
+    #[serde(deserialize_with = "secret_string")]
     access_key: Option<String>,
+    #[serde(deserialize_with = "secret_string")]
     secret_key: Option<String>,
     public_read: bool,
     public_prefixes: Vec<String>,
