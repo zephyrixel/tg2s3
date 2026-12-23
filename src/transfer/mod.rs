@@ -1,6 +1,7 @@
 mod cleanup;
 mod download;
 mod range;
+pub(crate) mod segments;
 mod sending;
 pub(crate) use range::exact_range_stream;
 mod upload;

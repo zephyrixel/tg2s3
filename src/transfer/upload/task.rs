@@ -1,41 +1,73 @@
 use super::{BlockRef, BlockSpec, UploadContext};
 use crate::block_store::{SentMessage, UploadReader};
 use crate::db::BlockAttempt;
+use crate::model::TelegramBackend;
+use crate::telegram::PreparedDocument;
+use crate::transfer::segments::{Sender, StreamUpload};
 use anyhow::{Result, ensure};
+
+pub(super) enum Source {
+    Reader(UploadReader),
+    Streamed(StreamUpload, Vec<u8>),
+}
+
+impl UploadContext {
+    pub(super) fn sender(&self) -> Sender<'_> {
+        Sender {
+            db: &self.db,
+            store: &self.store,
+            slots: &self.upload_slots,
+        }
+    }
+
+    pub(super) async fn check_flood<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result
+            && self.store.record_flood(&self.db, error).await?
+        {
+            anyhow::bail!(crate::request_error::RequestError::SlowDown);
+        }
+        result
+    }
+}
+
+impl Source {
+    async fn prepare(
+        self,
+        context: &UploadContext,
+        size: u64,
+        filename: &str,
+    ) -> Result<PreparedDocument> {
+        let sender = context.sender();
+        match self {
+            Self::Reader(reader) => {
+                let client = &context.store.client;
+                let _slot = match client.active_backend() {
+                    TelegramBackend::Grammers => Some(sender.slot().await?),
+                    TelegramBackend::BotApi => None,
+                };
+                client.prepare_stream(reader, size, filename).await
+            }
+            Self::Streamed(stream, tail) => {
+                stream.finish(&sender, tail).await?;
+                Ok(stream.document(size, filename))
+            }
+        }
+    }
+}
 
 pub(super) async fn upload_one(
     context: UploadContext,
     spec: BlockSpec,
-    reader: UploadReader,
+    source: Source,
 ) -> Result<BlockRef> {
     let attempt = uuid::Uuid::new_v4().simple().to_string();
     let filename = format!("tg2s3-{attempt}.part");
     let store = &context.store;
-    let temporary = if store.client.active_backend() == crate::model::TelegramBackend::Grammers {
-        let slot = context.upload_slots.acquire().await?;
-        if context.db.bot_cooling(store.bot_id).await? {
-            anyhow::bail!(crate::request_error::RequestError::SlowDown);
-        }
-        Some(slot)
-    } else {
-        None
-    };
-    // MTProto temporary parts cannot create a message. Persist uncertainty
-    // only when the final send is about to start.
-    let prepared = match store
-        .client
-        .prepare_stream(reader, spec.size, &filename)
-        .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            if store.record_flood(&context.db, &error).await? {
-                anyhow::bail!(crate::request_error::RequestError::SlowDown);
-            }
-            return Err(error);
-        }
-    };
-    drop(temporary);
+    // Temporary parts cannot create a message. Persist uncertainty only
+    // when the final send is about to start.
+    let prepared = context
+        .check_flood(source.prepare(&context, spec.size, &filename).await)
+        .await?;
     let permit = store
         .send_slot(&context.db, &context.upload_slots, spec.ordinal)
         .await?;

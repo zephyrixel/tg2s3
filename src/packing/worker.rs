@@ -4,6 +4,7 @@ use crate::db::Db;
 use crate::model::TelegramBackend;
 use crate::request_error::RequestError;
 use crate::telegram::{PreparedDocument, Rejection};
+use crate::transfer::segments::Sender;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
 use std::collections::{HashMap, HashSet};
@@ -40,7 +41,7 @@ impl Worker {
                 }
                 return Ok(());
             }
-            let pending = {
+            let (pending, previews) = {
                 let mut state = self.db.packs.pending.lock().await;
                 if state.bytes != 0 {
                     let busy = state.busy();
@@ -53,9 +54,15 @@ impl Worker {
                     }
                 }
                 state.pressure = false;
-                state.bytes
+                // Completion wakes us for an active job. Coalesce further
+                // writes to its file instead of querying SQLite per segment.
+                for (id, preview) in &mut state.previews {
+                    preview.scheduled = active.contains(id);
+                }
+                (state.bytes, state.previews.clone())
             };
-            if pending == 0 {
+            sessions.retain(|_, session| session.valid());
+            if pending == 0 && tasks.is_empty() {
                 if flush {
                     return Ok(());
                 }
@@ -68,21 +75,36 @@ impl Worker {
                 sessions.remove(&id);
             }
             {
-                let jobs = self.db.due_packs();
+                let jobs = self.db.due_packs(previews.keys().copied().collect());
                 tokio::pin!(jobs);
                 while active.len() < self.concurrency
-                    && let Some(pack) = jobs.try_next().await?
+                    && let Some(mut pack) = jobs.try_next().await?
                 {
                     let id = pack.id;
-                    if active.contains(&id)
-                        || pack.open && sessions.get(&id).is_some_and(|s| !s.has_segment(pack.size))
-                    {
+                    if active.contains(&id) {
+                        continue;
+                    }
+                    // A rollback can race the catalog query. Discard any
+                    // temporary ID that included bytes from that append.
+                    let mut session = sessions
+                        .remove(&id)
+                        .filter(Session::valid)
+                        .unwrap_or_default();
+                    if !session.ready(&mut pack, previews.get(&id)) {
+                        sessions.insert(id, session);
                         continue;
                     }
                     active.insert(id);
-                    let session = sessions.remove(&id);
                     let worker = self.clone();
-                    tasks.spawn(async move { (id, worker.process(pack, session).await) });
+                    tasks.spawn(async move {
+                        let rollback = session.rollback.clone();
+                        let job = worker.process(pack, session);
+                        let result = match rollback {
+                            Some(token) => token.run_until_cancelled(job).await.unwrap_or(Ok(None)),
+                            None => job.await,
+                        };
+                        (id, result)
+                    });
                 }
             }
             if flush && tasks.is_empty() {
@@ -112,19 +134,18 @@ impl Worker {
         }
     }
 
-    async fn process(&self, pack: Pack, session: Option<Session>) -> Result<Option<Session>> {
+    async fn process(&self, pack: Pack, mut session: Session) -> Result<Option<Session>> {
         let store = self.stores.by_id(pack.storage_id)?;
         let attempt = Uuid::new_v4().simple().to_string();
         let filename = format!("tg2s3-{attempt}.pack");
-        let mut session = session.unwrap_or_default();
         let document = match self.prepare(&pack, store, &mut session, &filename).await {
             Ok(Some(doc)) => doc,
             Ok(None) => return Ok(Some(session)),
-            Err(error) => return self.failure(pack.id, store, error, false).await,
+            Err(error) => return self.failure(&pack, store, session, error, false).await,
         };
         let _slot = match store.send_slot(&self.db, &self.slots, 0).await {
             Ok(permit) => permit,
-            Err(error) => return self.failure(pack.id, store, error, false).await,
+            Err(error) => return self.failure(&pack, store, session, error, false).await,
         };
         if !self.db.begin_pack_send(pack.id, &attempt).await? {
             return Ok(None);
@@ -133,10 +154,16 @@ impl Worker {
             Ok(sent) if sent.message_id > 0 => sent,
             Ok(_) => {
                 return self
-                    .failure(pack.id, store, anyhow::anyhow!("no message ID"), true)
+                    .failure(
+                        &pack,
+                        store,
+                        session,
+                        anyhow::anyhow!("no message ID"),
+                        true,
+                    )
                     .await;
             }
-            Err(error) => return self.failure(pack.id, store, error, true).await,
+            Err(error) => return self.failure(&pack, store, session, error, true).await,
         };
         let message = sent.message_id;
         let date = sent.message_date;
@@ -180,34 +207,38 @@ impl Worker {
                     pack.size,
                 )))
             }
-            TelegramBackend::Grammers => session.upload(self, store, file, pack, filename).await,
+            TelegramBackend::Grammers => {
+                let sender = Sender {
+                    db: &self.db,
+                    store,
+                    slots: &self.slots,
+                };
+                session.upload(&sender, file, pack, filename).await
+            }
         }
-    }
-
-    pub(super) async fn segment_slot(
-        &self,
-        store: &Store,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let slot = self.slots.acquire().await?;
-        if self.db.bot_cooling(store.bot_id).await? {
-            anyhow::bail!(RequestError::SlowDown);
-        }
-        Ok(slot)
     }
 
     async fn failure(
         &self,
-        id: i64,
+        pack: &Pack,
         store: &Store,
+        mut session: Session,
         error: anyhow::Error,
         sending: bool,
     ) -> Result<Option<Session>> {
+        let id = pack.id;
         let problem = match error.downcast_ref::<Rejection>() {
             Some(Rejection::RateLimited(_)) => {
                 store.record_flood(&self.db, &error).await?;
                 Problem::Limited
             }
-            Some(Rejection::Expired) => Problem::Expired,
+            Some(Rejection::Missing(index))
+                if sending && session.request_repair(*index, pack.size) =>
+            {
+                Problem::Repair
+            }
+            Some(Rejection::Missing(_) | Rejection::Expired) => Problem::Expired,
+            Some(Rejection::Refused) if pack.open => Problem::Temporary,
             Some(Rejection::Refused) => Problem::Refused,
             None if sending => Problem::Unknown,
             None if error.is::<RequestError>() => Problem::Limited,
@@ -215,6 +246,11 @@ impl Worker {
         };
         tracing::warn!(id, ?problem, %error, "pack upload paused, retaining local bytes");
         self.db.pack_problem(id, problem).await?;
-        Ok(None)
+        let resume = pack.backend == TelegramBackend::Grammers
+            && matches!(
+                problem,
+                Problem::Limited | Problem::Temporary | Problem::Repair
+            );
+        Ok(resume.then_some(session))
     }
 }

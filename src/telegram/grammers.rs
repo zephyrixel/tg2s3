@@ -342,10 +342,14 @@ fn rejection(error: &grammers_client::InvocationError) -> Option<Rejection> {
         "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT" => {
             Some(Rejection::RateLimited(rpc.value.unwrap_or(30).into()))
         }
-        "FILE_PART_MISSING"
-        | "FILE_ID_INVALID"
-        | "FILE_REFERENCE_EXPIRED"
-        | "FILE_REFERENCE_INVALID" => Some(Rejection::Expired),
+        "FILE_PART_MISSING" => Some(
+            rpc.value
+                .and_then(|n| i32::try_from(n).ok())
+                .map_or(Rejection::Expired, Rejection::Missing),
+        ),
+        "FILE_ID_INVALID" | "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_INVALID" => {
+            Some(Rejection::Expired)
+        }
         "RANDOM_ID_DUPLICATE" | "TIMEOUT" => None,
         _ if (400..500).contains(&rpc.code) => Some(Rejection::Refused),
         _ => None,
@@ -374,6 +378,18 @@ fn bot_id_from_token(token: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_part_keeps_the_zero_based_rpc_index() {
+        let error = grammers_client::tl::types::RpcError {
+            error_code: 400,
+            error_message: "FILE_PART_0_MISSING".into(),
+        };
+        assert!(matches!(
+            rejection(&grammers_client::InvocationError::Rpc(error.into())),
+            Some(Rejection::Missing(0))
+        ));
+    }
 
     #[test]
     fn only_message_specific_rpc_errors_split_batches() {

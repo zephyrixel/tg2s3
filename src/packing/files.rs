@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) struct AppendFile {
+    pub id: i64,
+    pub offset: u64,
     pub file: File,
     pub size: u64,
 }
@@ -82,6 +84,8 @@ impl Packs {
             );
         }
         Ok(AppendFile {
+            id: pos.id,
+            offset: pos.offset,
             file,
             size: pos.size,
         })

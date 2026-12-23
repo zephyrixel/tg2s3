@@ -5,18 +5,21 @@ use anyhow::{Result, ensure};
 use futures_util::{Stream, TryStreamExt};
 
 impl Db {
-    pub(crate) fn due_packs(&self) -> impl Stream<Item = Result<Pack>> + '_ {
+    pub(crate) fn due_packs(&self, previews: Vec<i64>) -> impl Stream<Item = Result<Pack>> + '_ {
         sqlx::query_as::<_, (i64, String, i64, String, i64, bool)>(
             "SELECT p.block_id, p.token, b.storage_id, b.backend, b.size, p.status='open'
              FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id
              JOIN telegram_storage_binding s ON s.id=b.storage_id
              LEFT JOIN gc_bot_limits l ON l.bot_id=s.bot_id
-             WHERE (p.status='ready' OR (p.status='open' AND b.backend='grammers' AND b.size>=?1))
-               AND p.entries>0 AND p.retry_at<=unixepoch() AND coalesce(l.retry_at,0)<=unixepoch()
+             WHERE ((p.status='ready' AND p.entries>0)
+                 OR (p.status='open' AND b.backend='grammers'
+                     AND (b.size>=?1 OR p.block_id IN (SELECT value FROM json_each(?2)))))
+               AND p.retry_at<=unixepoch() AND coalesce(l.retry_at,0)<=unixepoch()
                AND NOT EXISTS(SELECT 1 FROM gc_queue q WHERE q.block_id=p.block_id)
              ORDER BY p.block_id",
         )
         .bind(crate::packing::SEGMENT as i64)
+        .bind(sqlx::types::Json(previews))
         .fetch(&self.pool)
         .map_err(anyhow::Error::from)
         .and_then(|(id, token, storage_id, backend, size, open)| async move {
@@ -115,6 +118,7 @@ impl Db {
             Problem::Unknown => ("unknown", "unconfirmed_send"),
             Problem::Refused => ("failed", "request_rejected"),
             Problem::Limited => ("ready", "rate_limited"),
+            Problem::Repair => ("ready", "missing_segment"),
             Problem::Expired => ("ready", "session_expired"),
             Problem::Temporary => ("ready", "temporary_upload"),
         };
@@ -123,8 +127,9 @@ impl Db {
                 status=CASE WHEN ?2='ready' AND status='open' THEN 'open'
                             WHEN ?3='session_expired' AND attempts>=3 THEN 'failed' ELSE ?2 END,
                 attempt_id=CASE WHEN ?2='unknown' THEN attempt_id END,
-                attempts=attempts+1, last_error=?3,
-                retry_at=unixepoch()+CASE WHEN ?3='rate_limited' THEN 1 ELSE min(300, 1 << min(attempts,9)) END
+                attempts=attempts+(?3 NOT IN ('missing_segment','rate_limited')), last_error=?3,
+                retry_at=unixepoch()+CASE ?3 WHEN 'missing_segment' THEN 0 WHEN 'rate_limited' THEN 1
+                                            ELSE min(300, 1 << min(attempts,9)) END
              WHERE block_id=?1 AND status IN ('open','ready','unknown')"
         ).bind(id).bind(state).bind(reason).execute(&mut *tx).await?;
         tx.commit().await?;

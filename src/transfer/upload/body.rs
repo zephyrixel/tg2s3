@@ -116,3 +116,12 @@ impl UploadBody {
         })
     }
 }
+
+impl crate::transfer::segments::SegmentReader for UploadBody {
+    async fn read_segment(&mut self, limit: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(limit);
+        self.write_until(self.position + limit as i64, &mut bytes)
+            .await?;
+        Ok(bytes)
+    }
+}

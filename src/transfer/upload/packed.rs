@@ -1,5 +1,6 @@
 use super::{InFlight, PartRecord, UploadBody, UploadContext, UploadReader};
-use crate::packing::{APPEND_BUFFER, AppendFile, AppendPermit};
+use crate::model::TelegramBackend;
+use crate::packing::{APPEND_BUFFER, AppendFile, AppendPermit, Packs, SEGMENT};
 use anyhow::{Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::sync::CancellationToken;
@@ -27,7 +28,11 @@ pub(super) async fn store(
                 async |dest, files| {
                     // A direct prefix and the local tail share one S3 digest and
                     // one catalog commit. Keep the staged prefix alive through both.
-                    uploads.during(write(&mut input, source, files)).await?;
+                    let preview =
+                        (dest.backend == TelegramBackend::Grammers).then_some(db.packs.as_ref());
+                    uploads
+                        .during(write(&mut input, source, files, preview))
+                        .await?;
                     input.finish(&dest.upload, dest.number, uploads.finish().await?)
                 },
             )
@@ -42,6 +47,7 @@ async fn write(
     input: &mut UploadBody,
     source: Option<UploadReader>,
     files: &mut [AppendFile],
+    preview: Option<&Packs>,
 ) -> Result<()> {
     if let Some(reader) = source {
         let capacity = input.position.min(APPEND_BUFFER as i64) as usize;
@@ -55,7 +61,18 @@ async fn write(
         for output in files {
             let end = input.position + output.size as i64;
             let mut writer = BufWriter::with_capacity(APPEND_BUFFER, &mut output.file);
-            input.write_until(end, &mut writer).await?;
+            let mut reported = output.offset / SEGMENT;
+            while let Some(frame) = input.next_until(end).await? {
+                writer.write_all(&frame).await?;
+                let written = output.offset + output.size - (end - input.position) as u64;
+                if let Some(packs) = preview
+                    && written / SEGMENT > reported
+                {
+                    writer.flush().await?;
+                    reported = written / SEGMENT;
+                    packs.preview(output.id, reported * SEGMENT).await;
+                }
+            }
             writer.flush().await?;
         }
         // Buffered inputs have already passed EOF and any signature trailers.

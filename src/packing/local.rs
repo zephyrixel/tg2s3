@@ -130,6 +130,11 @@ impl Packs {
         let mut state = self.pending.lock().await;
         for pos in &plan {
             state.writers.remove(&pos.id);
+            if let Some(preview) = state.previews.remove(&pos.id)
+                && result.is_err()
+            {
+                preview.rollback.cancel();
+            }
         }
         self.released.notify_waiters();
         self.changed.notify_one();

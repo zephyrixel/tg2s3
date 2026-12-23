@@ -11,21 +11,26 @@ can be selected for streaming Telegram downloads and larger document chunks.
 The transport is recorded for every stored block, so existing Bot API objects
 remain readable when new objects use grammers.
 
-By default, uploads with a known `Content-Length` (or `x-amz-decoded-content-length` for
-`aws-chunked`) stream into Telegram through bounded 1 MiB pipes. Without a
-decoded length, tg2s3 buffers one document at a time in an
-anonymous file under `data_dir/upload-spool` to determine its exact size.
-Up to `limits.upload_concurrency` documents per request can be in flight. The
-file and its quota reservation are released when its reader closes, including
-on cancellation. Startup removes old `.part` files left by previous releases.
+Direct uploads with a known `Content-Length` (or `x-amz-decoded-content-length`
+for `aws-chunked`) stream through bounded 1 MiB pipes. Up to
+`limits.upload_concurrency` documents per request can be in flight. When the
+decoded length is unknown, the transport determines how a PUT or UploadPart
+reaches Telegram.
 
-`limits.max_spool_bytes` limits **temporary spool space** across uploads (8 GiB
-by default). A file may be much larger than this quota. Allow room for at
-least one chunk per concurrent upload. An exhausted quota returns
-`503 SlowDown` without publishing a partial object. Setting the quota to
-`0` disables nonempty uploads that lack a length. Known-length uploads use no spool space,
-including packed writes. Leave free space for the catalog, WAL and durable
-packs.
+- **grammers** streams full 512 KiB segments as they arrive and finalizes
+  each document at the chunk boundary or end of input. It needs no spool
+  space, even with `limits.max_spool_bytes = 0`.
+- **Bot API** determines each document's exact length with an anonymous
+  file under `data_dir/upload-spool`. Closing the reader releases the file
+  and its reservation, including on cancellation. Startup removes legacy
+  `.part` files.
+
+`limits.max_spool_bytes` applies only to unknown-length Bot API uploads
+(8 GiB shared by default). Allow space for at least one chunk per concurrent
+upload. A file may be much larger than the quota. An exhausted quota returns
+`503 SlowDown` without publishing a partial object. Setting it to `0` disables
+nonempty requests on this path. You can omit the setting for grammers-only
+deployments. Leave separate space for the catalog, WAL and durable packs.
 
 HEAD reads only object metadata. Range GET seeks to the first matching block
 and pins just the blocks needed for the response. GET waits for the first
@@ -159,7 +164,7 @@ to serve if a required file is missing or short.
 - Full `telegram.chunk_size` documents stream directly. For each PUT or
   UploadPart, only the final fragment smaller than both the chunk size and
   `packing.max_pending_bytes` is eligible for packing. With the grammers
-  default of 128 MiB, a 300 MiB request streams two full documents and can
+  default of 128 MiB, a known-length 300 MiB request streams two full documents and can
   pack the remaining 44 MiB. The public Bot API defaults to 16 MiB.
 - If there is too little space after streaming a prefix, the tail streams
   directly too. The prefix and tail share one S3 checksum and commit in a
@@ -181,8 +186,11 @@ to serve if a required file is missing or short.
 - Known-length bodies stream into uncommitted space in the pack files.
   PUTs that fit in the 128 KiB write buffer finish reading before waiting
   for the bucket tail. Disconnects and validation failures roll back the
-  append. Unknown-length bodies still use the bounded temporary spool to
-  determine their size.
+  append.
+- For an unknown-length grammers request, only a last document **under
+  512 KiB** is still available to pack. Once the first segment has been
+  sent, that document finishes directly. Bot API requests can pack any
+  eligible final fragment after spooling.
 - `max_pending_bytes` covers all buckets, including reserved space,
   failed sends and files held by readers. At 90% the worker prioritizes
   sealing the largest idle document. On Unix the service also checks
@@ -201,10 +209,18 @@ They now produce a warning and have no effect.
 
 The Bot API sends a sealed pack as one document. With grammers,
 [MTProto streamed uploads](https://core.telegram.org/api/files#streamed-uploads)
-pre-upload full 512 KiB segments of the committed prefix. Up to four segments
-per document share the global upload slots. The final segment waits for
-sealing and acknowledgement of all earlier segments. After session expiry
-or a restart the worker rebuilds temporary parts from disk.
+pre-upload full 512 KiB segments as the writer flushes them to the local file.
+Up to four segments per document share the global upload slots. A rollback
+discards any temporary upload ID that saw the uncommitted bytes. Only a
+validated, committed and sealed pack can be finalized and sent.
+
+During a Telegram cooldown the worker keeps acknowledged progress in memory.
+If Telegram identifies a missing segment, the worker reads just that range
+from the sealed pack and retries with the same upload ID. A repeated miss,
+more than four distinct misses, an invalid ID or a restart triggers a fresh
+upload from disk. An ambiguous final send still requires manual recovery.
+Direct streams have no local copy to replay. On failure the client can retry
+the PUT or the affected multipart part.
 
 While packing is active, direct and packed sends share a schedule per
 bot and chat. Multi-document streams can send a short burst against the

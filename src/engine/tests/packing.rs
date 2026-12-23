@@ -14,6 +14,8 @@ type SavedPart = (i64, i32, i32, Vec<u8>);
 #[derive(Default)]
 struct Streamed {
     parts: Mutex<Vec<SavedPart>>,
+    failures: Mutex<std::collections::VecDeque<Rejection>>,
+    flood_segment: Mutex<Option<i32>>,
     sends: Mutex<Vec<(i64, i32)>>,
     started: Notify,
     resume: Notify,
@@ -48,6 +50,15 @@ impl BlockStore for Streamed {
                 parts.push((id, index, total, data));
                 parts.len()
             };
+            if self
+                .flood_segment
+                .lock()
+                .unwrap()
+                .take_if(|n| *n == index)
+                .is_some()
+            {
+                return Err(Rejection::RateLimited(1).into());
+            }
             // A second RPC must start while the first one is still in flight.
             match count {
                 1 => self.resume.notified().await,
@@ -68,8 +79,8 @@ impl BlockStore for Streamed {
             };
             let mut sends = self.sends.lock().unwrap();
             sends.push((file.id, file.parts));
-            if sends.len() == 1 {
-                return Err(Rejection::Expired.into());
+            if let Some(error) = self.failures.lock().unwrap().pop_front() {
+                return Err(error.into());
             }
             self.published.notify_one();
             Ok(SentMessage {
@@ -116,11 +127,9 @@ async fn put(engine: &Engine, key: &str, bytes: Bytes) -> Result<ObjectRecord> {
         .await
 }
 
-#[tokio::test]
-async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> Result<()> {
-    let dir = tempdir()?;
+async fn streamed_engine(dir: &tempfile::TempDir) -> Result<(Engine, Arc<Streamed>)> {
     let config = Config::parse(
-        "[telegram]\nchat_id=-100\nbackend='grammers'\nchunk_size=1572864\n[buckets.bucket]\npacking=true",
+        "limits.max_spool_bytes=0\n[telegram]\nchat_id=-100\nbackend='grammers'\nchunk_size=1572864\n[buckets.bucket]\npacking=true",
         dir.path(),
     )?;
     let db = Db::open_with_packing(&config.db_path, true).await?;
@@ -143,7 +152,133 @@ async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> 
         client.clone(),
         HashMap::new(),
     );
-    let engine = Engine::new(config, db, stores, 0);
+    Ok((Engine::new(config, db, stores, 0), client))
+}
+
+#[tokio::test]
+async fn unknown_length_streams_before_eof_and_packs_a_short_last_document() -> Result<()> {
+    let dir = tempdir()?;
+    let (engine, client) = streamed_engine(&dir).await?;
+    let size = SEGMENT as usize;
+    let gate = client.clone();
+    let frames = stream::iter([
+        Ok(Bytes::from(vec![1; size - 2])),
+        Ok(Bytes::from(vec![2; size + 2])),
+    ])
+    .chain(stream::once(async move {
+        // No further input until two full segments reached Telegram.
+        gate.started.notified().await;
+        gate.resume.notify_one();
+        Ok(Bytes::from(vec![3; size + 7]))
+    }));
+    let object = timeout(
+        Duration::from_secs(3),
+        engine.put_object(
+            "bucket",
+            "chunked",
+            UploadInput::new(Box::pin(frames), None),
+            ObjectMetadata::default(),
+            ObjectCondition::default(),
+        ),
+    )
+    .await??;
+    assert_eq!(object.size, 3 * SEGMENT as i64 + 7);
+    assert_eq!(object.blocks.len(), 2);
+    assert_eq!(object.blocks[0].remote()?.message_id, 1);
+    assert_eq!(engine.db.packs.bytes().await, 7);
+    let mut parts = client.parts.lock().unwrap();
+    parts.sort_by_key(|part| part.1);
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0].3[size - 3..], [1, 2, 2]);
+    assert_eq!(parts[2].3, vec![3; size]);
+    assert_eq!(parts[3], (parts[0].0, 3, 3, vec![]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn segment_flood_interrupts_a_stalled_unknown_length_body() -> Result<()> {
+    let dir = tempdir()?;
+    let (engine, client) = streamed_engine(&dir).await?;
+    *client.flood_segment.lock().unwrap() = Some(0);
+    let frames =
+        stream::iter([Ok(Bytes::from(vec![1; SEGMENT as usize]))]).chain(stream::pending());
+    let result = timeout(
+        Duration::from_secs(3),
+        engine.put_object(
+            "bucket",
+            "stalled",
+            UploadInput::new(Box::pin(frames), None),
+            ObjectMetadata::default(),
+            ObjectCondition::default(),
+        ),
+    )
+    .await?;
+    let error = result.err().context("upload should have failed")?;
+    assert!(matches!(
+        error.downcast_ref::<RequestError>(),
+        Some(RequestError::SlowDown)
+    ));
+    assert!(engine.db.bot_cooling(7).await?);
+    assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_discards_preuploads_before_reusing_the_same_pack() -> Result<()> {
+    let dir = tempdir()?;
+    let (engine, client) = streamed_engine(&dir).await?;
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(engine.clone().run_background_packs(stop.clone()));
+    let first = put(&engine, "prefix", Bytes::from_static(b"a")).await?;
+    let size = SEGMENT as usize;
+    let gate = client.clone();
+    let short = stream::once(async move { Ok(Bytes::from(vec![1; 2 * size - 1])) }).chain(
+        stream::once(async move {
+            gate.started.notified().await;
+            Err(anyhow!("client disconnected"))
+        }),
+    );
+    let result = timeout(
+        Duration::from_secs(3),
+        engine.put_object(
+            "bucket",
+            "aborted",
+            UploadInput::new(Box::pin(short), Some(2 * SEGMENT as i64)),
+            ObjectMetadata::default(),
+            ObjectCondition::default(),
+        ),
+    )
+    .await?;
+    assert!(result.is_err());
+    assert_eq!(engine.db.packs.bytes().await, 1);
+    let replacement = put(&engine, "replacement", Bytes::from(vec![2; 3 * size - 1])).await?;
+    assert_eq!(first.blocks[0].id, replacement.blocks[0].id);
+    timeout(Duration::from_secs(3), client.published.notified()).await?;
+    stop.cancel();
+    worker.await?;
+    let sends = client.sends.lock().unwrap();
+    let parts = client.parts.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_ne!(sends[0].0, parts[0].0);
+    assert_eq!(parts.len(), 6);
+    assert!(
+        parts[2..]
+            .iter()
+            .all(|p| p.0 == sends[0].0 && !p.3.contains(&1))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn streamed_pack_repairs_gaps_resumes_after_flood_and_rebuilds_on_repeat() -> Result<()> {
+    let dir = tempdir()?;
+    let (engine, client) = streamed_engine(&dir).await?;
+    *client.flood_segment.lock().unwrap() = Some(2);
+    client.failures.lock().unwrap().extend([
+        Rejection::Missing(1),
+        Rejection::RateLimited(1),
+        Rejection::Missing(1),
+    ]);
     let stop = CancellationToken::new();
     let worker = tokio::spawn(engine.clone().run_background_packs(stop.clone()));
     let size = SEGMENT as usize;
@@ -158,12 +293,12 @@ async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> 
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
     let read = engine.open_read("bucket", "b", None, |_| Ok(0..3)).await?;
     client.resume.notify_one();
-    timeout(Duration::from_secs(5), client.published.notified()).await?;
+    timeout(Duration::from_secs(10), client.published.notified()).await?;
     stop.cancel();
     worker.await?;
     let after = engine.get_object("bucket", "b").await?;
     assert_eq!(after.blocks[0].id, b.blocks[0].id);
-    assert_eq!(after.blocks[0].remote()?.message_id, 2);
+    assert_eq!(after.blocks[0].remote()?.message_id, 4);
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
     assert_eq!(
         engine.db.pack_stats().await?.retired_bytes,
@@ -177,9 +312,17 @@ async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> 
 
     let sends = client.sends.lock().unwrap();
     let mut parts = client.parts.lock().unwrap();
-    assert_eq!((sends.len(), parts.len()), (3, 9));
-    assert_ne!(sends[0].0, sends[1].0);
-    for (&(id, total), segments) in sends.iter().zip(parts.as_chunks_mut::<4>().0) {
+    assert_eq!((sends.len(), parts.len()), (5, 11));
+    let refused = parts.remove(2);
+    assert_eq!(refused.1, 2);
+    assert_eq!(refused, parts[2]);
+    assert_eq!(sends[..3], [sends[0]; 3]);
+    assert_ne!(sends[0].0, sends[3].0);
+    assert_eq!(parts.remove(4), (sends[0].0, 1, -1, vec![1; size]));
+    for ((id, total), segments) in [sends[0], sends[3]]
+        .into_iter()
+        .zip(parts.as_chunks_mut::<4>().0)
+    {
         assert_eq!(total, 3);
         assert_eq!(segments[3], (id, 3, 3, vec![]));
         segments[..3].sort_by_key(|part| part.1);
@@ -190,7 +333,7 @@ async fn streamed_pack_appends_during_preupload_and_rebuilds_expired_parts() -> 
             (id, 2, -1, [vec![1; 3], vec![2; size - 3]].concat())
         );
     }
-    assert_eq!(parts[8], (sends[2].0, 0, 1, b"abc".to_vec()));
+    assert_eq!(parts[8], (sends[4].0, 0, 1, b"abc".to_vec()));
     Ok(())
 }
 

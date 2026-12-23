@@ -27,6 +27,7 @@ impl PreparedDocument {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Rejection {
     RateLimited(u64),
+    Missing(i32),
     Expired,
     Refused,
 }

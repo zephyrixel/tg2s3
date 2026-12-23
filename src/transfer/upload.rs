@@ -5,17 +5,19 @@ mod task;
 #[cfg(test)]
 mod tests;
 
+use super::segments::StreamUpload;
 use crate::block_store::{Store, UploadReader};
 use crate::config::Config;
 use crate::db::Db;
 use crate::engine::UploadInput;
 use crate::limits::TransferLimits;
-use crate::model::{BlockRef, PartRecord};
+use crate::model::{BlockRef, PartRecord, TelegramBackend};
 use crate::packing::Destination;
 use anyhow::{Result, anyhow};
 use body::UploadBody;
 use spool::Spool;
 use std::sync::Arc;
+use task::Source;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -75,10 +77,13 @@ pub(crate) async fn upload(
     let mut ordinal = 0;
     // A small quota can still stream arbitrarily many blocks. Reap a
     // completed upload before starting another file that would exceed it.
-    let concurrency = match expected_length {
-        Some(_) => config.upload_concurrency,
-        None => (config.max_spool_bytes / context.store.chunk_size as u64)
-            .clamp(1, config.upload_concurrency as u64) as usize,
+    let spool = expected_length.is_none()
+        && context.store.client.active_backend() == TelegramBackend::BotApi;
+    let concurrency = if spool {
+        (config.max_spool_bytes / context.store.chunk_size as u64)
+            .clamp(1, config.upload_concurrency as u64) as usize
+    } else {
+        config.upload_concurrency
     };
 
     // A known-length part can wait for pack space before polling its body.
@@ -103,12 +108,30 @@ pub(crate) async fn upload(
             size,
         };
         let mut source: Option<UploadReader> = None;
-        if expected_length.is_none() {
+        if spool {
             let (spool, length) = uploads
                 .during(spool_input(context, &mut input, end))
                 .await?;
             spec.size = length;
             source = Some(Box::pin(spool));
+        } else if expected_length.is_none() {
+            let mut stream = StreamUpload::default();
+            let result = uploads
+                .during(stream.full_segments(&context.sender(), &mut input, size))
+                .await;
+            let tail = context.check_flood(result).await?;
+            spec.size = input.position.abs_diff(offset);
+            // Only an unsent tail can still share a pack without a second copy.
+            if stream.offset() != 0 || !config.pack_bucket(bucket) {
+                uploads.tasks.spawn(task::upload_one(
+                    context.clone(),
+                    spec,
+                    Source::Streamed(stream, tail),
+                ));
+                ordinal += 1;
+                continue;
+            }
+            source = Some(Box::pin(std::io::Cursor::new(tail)));
         }
 
         if let Some(dest) = Destination::select(
@@ -133,15 +156,19 @@ pub(crate) async fn upload(
         }
 
         if let Some(reader) = source {
-            uploads
-                .tasks
-                .spawn(task::upload_one(context.clone(), spec, reader));
+            uploads.tasks.spawn(task::upload_one(
+                context.clone(),
+                spec,
+                Source::Reader(reader),
+            ));
         } else {
             uploads.during(input.has_data()).await?;
             let (mut writer, reader) = tokio::io::duplex(super::STREAM_BUFFER_SIZE);
-            uploads
-                .tasks
-                .spawn(task::upload_one(context.clone(), spec, Box::pin(reader)));
+            uploads.tasks.spawn(task::upload_one(
+                context.clone(),
+                spec,
+                Source::Reader(Box::pin(reader)),
+            ));
             uploads.during(input.write_until(end, &mut writer)).await?;
         }
         ordinal += 1;

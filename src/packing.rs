@@ -4,9 +4,10 @@ mod files;
 mod local;
 mod session;
 mod worker;
+pub(crate) use crate::transfer::segments::SEGMENT;
 pub(crate) use files::AppendFile;
 pub(crate) use local::AppendPermit;
-pub(crate) use session::{SEGMENT, Session};
+use session::Session;
 pub(crate) use worker::Worker;
 
 use crate::block_store::Store;
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +26,7 @@ pub(crate) enum Problem {
     Unknown,
     Refused,
     Limited,
+    Repair,
     Expired,
     Temporary,
 }
@@ -50,6 +53,16 @@ struct Pending {
     bytes: u64,
     pressure: bool,
     writers: HashMap<i64, (Writer, u64)>,
+    previews: HashMap<i64, Preview>,
+}
+
+/// A flushed suffix can feed temporary RPCs. Rollback invalidates every
+/// session that saw it, including jobs still running in the background.
+#[derive(Clone, Default)]
+struct Preview {
+    end: u64,
+    scheduled: bool,
+    rollback: CancellationToken,
 }
 
 impl Pending {
@@ -74,6 +87,16 @@ impl Packs {
             released: Notify::new(),
             worker: Mutex::default(),
             changed: Notify::new(),
+        }
+    }
+
+    pub async fn preview(&self, id: i64, end: u64) {
+        let mut state = self.pending.lock().await;
+        let preview = state.previews.entry(id).or_default();
+        preview.end = end;
+        if !preview.scheduled {
+            preview.scheduled = true;
+            self.changed.notify_one();
         }
     }
 

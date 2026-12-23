@@ -72,7 +72,8 @@ max_age_seconds = 3600
 upload_concurrency = 4
 download_concurrency = 4
 max_object_size = 53_687_091_200
-max_spool_bytes = 8_589_934_592    # Zero disables spooling of unknown-length uploads
+# Only the Bot API needs spool space for unknown lengths. Grammers streams them directly.
+# max_spool_bytes = 8_589_934_592  # Default 8 GiB. Zero disables unknown-length Bot API uploads.
 max_active_transfers = 16
 limit_wait_secs = 5               # Admission, pack space and upload rate. Zero disables waiting.
 upload_idle_timeout_secs = 300
