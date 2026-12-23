@@ -73,6 +73,7 @@ impl Engine {
         source: (&str, &str),
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<PartRecord> {
+        let _lease = self.db.pin_upload(upload_id)?;
         let algorithm = self
             .part_algorithm(bucket, key, upload_id, part_number)
             .await?;

@@ -384,6 +384,26 @@ pub struct ListingRecord {
     pub modified_at: i64,
 }
 
+/// Remote deletion is scoped by both the immutable store and the actual chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct MessageLocator {
+    pub storage_id: i64,
+    pub chat_id: i64,
+    pub message_id: i64,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct GarbageRecord {
+    pub block_id: i64,
+    #[sqlx(flatten)]
+    pub message: MessageLocator,
+    #[sqlx(try_from = "String")]
+    pub backend: TelegramBackend,
+    pub message_date: i64,
+    pub attempts: i64,
+    pub reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,44 +442,6 @@ mod tests {
         for (prefix, key) in [("aaa/", "aaa/zzz"), ("aaa/", "aaa/\u{10FFFF}")] {
             let bound = key_successor(prefix).expect("prefix has a successor");
             assert!(key > prefix && *key < *bound);
-        }
-    }
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct GarbageRecord {
-    pub block_id: i64,
-    pub storage_id: i64,
-    pub chat_id: i64,
-    pub message_id: i64,
-    pub backend: TelegramBackend,
-    pub document_id: Option<i64>,
-    pub file_id: String,
-    pub file_unique_id: String,
-    pub message_date: i64,
-    pub attempts: i64,
-    pub next_attempt: i64,
-    pub last_error: Option<String>,
-}
-
-impl GarbageRecord {
-    pub fn as_block_ref(&self) -> BlockRef {
-        BlockRef {
-            id: self.block_id,
-            document_offset: 0,
-            document_size: 0,
-            ordinal: 0,
-            offset: 0,
-            size: 0,
-            storage_id: self.storage_id,
-            chat_id: self.chat_id,
-            message_id: self.message_id,
-            backend: self.backend,
-            document_id: self.document_id,
-            file_id: self.file_id.clone(),
-            file_unique_id: self.file_unique_id.clone(),
-            message_date: self.message_date,
         }
     }
 }

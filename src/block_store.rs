@@ -1,5 +1,5 @@
-use crate::config::TelegramConfig;
-use crate::model::{BlockRef, TelegramBackend};
+use crate::config::{DeleteBackend, TelegramConfig};
+use crate::model::{BlockRef, GarbageRecord, TelegramBackend};
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use futures_util::{Stream, future::BoxFuture};
@@ -9,16 +9,55 @@ use tokio::io::AsyncRead;
 pub type UploadReader = Pin<Box<dyn AsyncRead + Send + Unpin + 'static>>;
 pub type DownloadStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + 'static>>;
 
-#[derive(Clone, Debug)]
-pub struct StoredDocument {
-    pub backend: TelegramBackend,
+/// A send can have a confirmed message ID even if the returned media is unusable.
+#[derive(Debug)]
+pub struct SentMessage {
     pub message_id: i64,
+    pub message_date: i64,
+    pub document: Result<StoredDocument>,
+}
+
+#[derive(Debug)]
+pub struct StoredDocument {
     pub document_id: Option<i64>,
     pub file_id: String,
     pub file_unique_id: String,
-    pub file_size: i64,
-    pub message_date: i64,
+    pub file_size: Option<i64>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockReason {
+    WindowExpired,
+    PermissionDenied,
+    IdentityMismatch,
+    Unavailable,
+    InvalidMessage,
+    Rejected,
+}
+
+impl BlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowExpired => "window_expired",
+            Self::PermissionDenied => "permission_denied",
+            Self::IdentityMismatch => "identity_mismatch",
+            Self::Unavailable => "backend_unavailable",
+            Self::InvalidMessage => "invalid_message",
+            Self::Rejected => "request_rejected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteError {
+    Transient,
+    RateLimited(u64),
+    Blocked(BlockReason),
+    /// A known batch limitation or one bad message. Only these allow splitting.
+    Split,
+}
+
+pub(crate) type DeleteResult = Result<(), DeleteError>;
 
 pub(crate) type SharedBlockStore = Arc<dyn BlockStore>;
 
@@ -33,7 +72,7 @@ pub(crate) trait BlockStore: Send + Sync {
         reader: UploadReader,
         size: u64,
         filename: &'a str,
-    ) -> BoxFuture<'a, Result<StoredDocument>>;
+    ) -> BoxFuture<'a, Result<SentMessage>>;
 
     fn download_stream<'a>(
         &'a self,
@@ -42,37 +81,29 @@ pub(crate) trait BlockStore: Send + Sync {
         end: i64,
     ) -> BoxFuture<'a, Result<DownloadStream>>;
 
-    fn delete_message_by_id(
-        &self,
-        backend: TelegramBackend,
-        chat_id: i64,
-        message_id: i64,
-    ) -> BoxFuture<'_, Result<()>>;
-
-    fn delete_message(&self, block: &BlockRef) -> BoxFuture<'_, Result<()>> {
-        self.delete_message_by_id(block.backend, block.chat_id, block.message_id)
-    }
-
     fn delete_messages<'a>(
         &'a self,
         backend: TelegramBackend,
         chat_id: i64,
         message_ids: &'a [i64],
-    ) -> BoxFuture<'a, Result<()>>;
+    ) -> BoxFuture<'a, DeleteResult>;
 }
 
-/// Writes follow the configured bucket. Reads and deletion follow the
-/// immutable store ID recorded on each block, even after a routing change.
+/// Only writes consult the current bucket mapping.
 #[derive(Default)]
 pub(crate) struct Stores {
     buckets: HashMap<String, i64>,
     by_id: HashMap<i64, Store>,
+    pub offline: HashMap<i64, String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Store {
     pub id: i64,
+    pub bot_id: i64,
     pub chat_id: i64,
+    pub delete_backend: DeleteBackend,
+    pub cleanup_issues: HashMap<TelegramBackend, BlockReason>,
     pub chunk_size: usize,
     pub client: SharedBlockStore,
 }
@@ -82,15 +113,20 @@ impl Stores {
         &mut self,
         name: &str,
         id: i64,
+        bot_id: i64,
         config: &TelegramConfig,
         client: SharedBlockStore,
+        cleanup_issues: HashMap<TelegramBackend, BlockReason>,
     ) {
         self.buckets.insert(name.to_owned(), id);
         self.by_id.insert(
             id,
             Store {
                 id,
+                bot_id,
                 client,
+                cleanup_issues,
+                delete_backend: config.delete_backend,
                 chat_id: config.chat_id,
                 chunk_size: config.chunk_size,
             },
@@ -109,9 +145,126 @@ impl Stores {
     }
 
     pub fn client(&self, id: i64) -> Result<&SharedBlockStore> {
+        Ok(&self.by_id(id)?.client)
+    }
+
+    pub fn by_id(&self, id: i64) -> Result<&Store> {
         self.by_id
             .get(&id)
-            .map(|store| &store.client)
             .ok_or_else(|| anyhow!("unknown Telegram storage ID {id}"))
+    }
+
+    pub fn deletion_route(
+        &self,
+        job: &GarbageRecord,
+        timestamp: i64,
+    ) -> Result<TelegramBackend, BlockReason> {
+        let id = job.message.storage_id;
+        let Some(store) = self.by_id.get(&id) else {
+            return Err(if self.offline.contains_key(&id) {
+                BlockReason::Unavailable
+            } else {
+                BlockReason::IdentityMismatch
+            });
+        };
+        let backend = deletion_route(job, store.chat_id, store.delete_backend, timestamp)?;
+        if let Some(reason) = store.cleanup_issues.get(&backend) {
+            return Err(*reason);
+        }
+        Ok(backend)
+    }
+
+    pub fn check_cleanup(&self) -> Result<()> {
+        if !self.offline.is_empty() {
+            anyhow::bail!(
+                "restore missing Telegram cleanup settings for {:?}",
+                self.offline
+            );
+        }
+        for store in self.by_id.values() {
+            if let Some((backend, reason)) = store.cleanup_issues.iter().next() {
+                anyhow::bail!(
+                    "Telegram storage {} deletion via {backend} is unavailable ({})",
+                    store.id,
+                    reason.as_str()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local checks are also used by the offline preview. The 48-hour window
+/// belongs to the chosen Bot API transport, regardless of the write protocol.
+pub(crate) fn deletion_route(
+    job: &GarbageRecord,
+    chat: i64,
+    policy: DeleteBackend,
+    timestamp: i64,
+) -> Result<TelegramBackend, BlockReason> {
+    if job.message.chat_id != chat {
+        return Err(BlockReason::IdentityMismatch);
+    }
+    if job.message.message_id <= 0 || job.message.message_id > i64::from(i32::MAX) {
+        return Err(BlockReason::InvalidMessage);
+    }
+    let backend = policy.resolve(job.backend);
+    if backend == TelegramBackend::BotApi
+        && job.message_date > 0
+        && job.message_date <= timestamp - 48 * 3600
+    {
+        return Err(BlockReason::WindowExpired);
+    }
+    Ok(backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MessageLocator;
+
+    #[test]
+    fn bot_api_window_depends_on_deletion_transport() {
+        let timestamp = 200_000;
+        let mut job = GarbageRecord {
+            block_id: 1,
+            message: MessageLocator {
+                storage_id: 0,
+                chat_id: -100,
+                message_id: 1,
+            },
+            backend: TelegramBackend::BotApi,
+            message_date: timestamp - 48 * 3600,
+            attempts: 0,
+            reason: None,
+        };
+        let route = |job: &GarbageRecord, policy| deletion_route(job, -100, policy, timestamp);
+        assert_eq!(
+            route(&job, DeleteBackend::Original),
+            Err(BlockReason::WindowExpired)
+        );
+        assert_eq!(
+            route(&job, DeleteBackend::Grammers),
+            Ok(TelegramBackend::Grammers)
+        );
+        job.backend = TelegramBackend::Grammers;
+        assert_eq!(
+            route(&job, DeleteBackend::Original),
+            Ok(TelegramBackend::Grammers)
+        );
+        assert_eq!(
+            route(&job, DeleteBackend::BotApi),
+            Err(BlockReason::WindowExpired)
+        );
+        job.message_date += 1;
+        assert_eq!(
+            route(&job, DeleteBackend::BotApi),
+            Ok(TelegramBackend::BotApi)
+        );
+        job.message_date = 0;
+        assert_eq!(
+            route(&job, DeleteBackend::BotApi),
+            Ok(TelegramBackend::BotApi)
+        );
     }
 }

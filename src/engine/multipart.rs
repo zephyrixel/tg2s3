@@ -28,14 +28,17 @@ impl Engine {
             Uuid::new_v4().simple()
         );
         self.db
-            .create_upload(&UploadRecord {
-                upload_id: upload_id.clone(),
-                bucket: bucket.to_string(),
-                key: key.to_string(),
-                metadata,
-                kind: "multipart".to_string(),
-                created_at,
-            })
+            .create_upload_with_ttl(
+                &UploadRecord {
+                    upload_id: upload_id.clone(),
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    metadata,
+                    kind: "multipart".to_string(),
+                    created_at,
+                },
+                self.config.multipart_ttl_hours,
+            )
             .await?;
         Ok(upload_id)
     }
@@ -48,6 +51,7 @@ impl Engine {
         part_number: i32,
         mut body: UploadInput,
     ) -> Result<PartRecord> {
+        let _lease = self.db.pin_upload(upload_id)?;
         let algorithm = self
             .part_algorithm(bucket, key, upload_id, part_number)
             .await?;

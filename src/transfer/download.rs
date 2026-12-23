@@ -1,10 +1,9 @@
 use crate::block_store::{DownloadStream, Stores};
-use crate::db::ObjectRead;
+use crate::db::{ObjectRead, ReadPin};
 use crate::limits::{AdmissionPermit, TransferDirection, TransferLimits};
 use crate::model::BlockRef;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
-use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -32,7 +31,7 @@ struct Download {
     blocks: std::vec::IntoIter<BlockRef>,
     current: Option<ActiveBlock>,
     ahead: Option<AbortOnDropHandle<io::Result<ActiveBlock>>>,
-    _pin: Arc<HashSet<i64>>,
+    _pin: Arc<ReadPin>,
 }
 
 /// Stream only the pinned blocks intersecting the requested range.

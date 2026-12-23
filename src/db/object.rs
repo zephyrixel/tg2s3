@@ -104,15 +104,12 @@ impl Db {
         bucket: &str,
         key: &str,
         condition: &ObjectCondition,
-    ) -> Result<Option<usize>> {
+    ) -> Result<bool> {
         let mut tx = self.begin_bucket_write(bucket).await?;
-        let Some(released) = remove_existing_object(&mut tx, bucket, key, condition).await? else {
-            tx.rollback().await?;
-            return Ok(None);
-        };
+        let released = remove_existing_object(&mut tx, bucket, key, condition).await?;
         tx.commit().await?;
         self.released(released);
-        Ok(Some(released))
+        Ok(released)
     }
 
     pub(crate) async fn has_foreign_blocks(&self, object_id: i64, storage_id: i64) -> Result<bool> {
@@ -175,9 +172,7 @@ impl Db {
                 ..source.clone()
             });
         }
-        let released = remove_existing_object(&mut tx, bucket, key, condition)
-            .await?
-            .unwrap_or_default();
+        let released = remove_existing_object(&mut tx, bucket, key, condition).await?;
         let object_row = sqlx::query(
             "INSERT INTO objects
              (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)

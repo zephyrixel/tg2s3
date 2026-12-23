@@ -12,16 +12,25 @@ use uuid::Uuid;
 use super::Db;
 use super::parts::{record_object_parts, verify_parts_tx};
 use super::support::{
-    ensure_blocks_not_queued, insert_object_blocks, now, queue_unattached, remove_existing_object,
-    upload_from_row, validate_parts_layout,
+    insert_object_blocks, now, queue_unattached, remove_existing_object, upload_from_row,
+    validate_parts_layout,
 };
 
 impl Db {
     pub async fn create_upload(&self, upload: &UploadRecord) -> Result<()> {
+        self.create_upload_with_ttl(upload, crate::config::DEFAULT_MULTIPART_TTL_HOURS)
+            .await
+    }
+
+    pub(crate) async fn create_upload_with_ttl(
+        &self,
+        upload: &UploadRecord,
+        ttl_hours: u32,
+    ) -> Result<()> {
         let result = sqlx::query(
             "INSERT INTO multipart_uploads
-             (upload_id, bucket, object_key, metadata_json, kind, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             (upload_id, bucket, object_key, metadata_json, kind, created_at, expires_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?5 = 'multipart' THEN ?6 + ?7 END
              WHERE EXISTS(SELECT 1 FROM buckets WHERE name = ?2)",
         )
         .bind(&upload.upload_id)
@@ -30,6 +39,7 @@ impl Db {
         .bind(serde_json::to_string(&upload.metadata)?)
         .bind(&upload.kind)
         .bind(upload.created_at)
+        .bind(i64::from(ttl_hours) * 3600)
         .execute(&self.pool)
         .await?;
         if result.rows_affected() != 1 {
@@ -200,11 +210,6 @@ impl Db {
             return Ok(None);
         };
         let has_unused = verify_parts_tx(&mut tx, upload_id, &parts).await?;
-        let block_ids = parts
-            .iter()
-            .flat_map(|part| part.blocks.iter().map(|block| block.id))
-            .collect::<Vec<_>>();
-        ensure_blocks_not_queued(&mut tx, &block_ids).await?;
         let bucket: String = upload.get("bucket");
         let key: String = upload.get("object_key");
         let mut metadata = super::support::parse_metadata(upload.get("metadata_json"))?;
@@ -217,9 +222,7 @@ impl Db {
         }
         let generation = Uuid::new_v4().simple().to_string();
         let created_at: i64 = upload.get("created_at");
-        let released = remove_existing_object(&mut tx, &bucket, &key, condition)
-            .await?
-            .unwrap_or_default();
+        let released = remove_existing_object(&mut tx, &bucket, &key, condition).await?;
         let modified_at = now();
         let object_row = sqlx::query(
             "INSERT INTO objects
@@ -242,7 +245,7 @@ impl Db {
             record_object_parts(&mut tx, object_id, &parts).await?;
         }
         let mut offset = 0_i64;
-        let mut blocks = Vec::with_capacity(block_ids.len());
+        let mut blocks = Vec::with_capacity(parts.iter().map(|part| part.blocks.len()).sum());
         for mut block in parts.into_iter().flat_map(|part| part.blocks) {
             block.ordinal = blocks.len() as i64;
             block.offset = offset;
@@ -283,7 +286,7 @@ impl Db {
             modified_at,
             blocks,
         };
-        self.released(released + usize::from(has_unused));
+        self.released(released || has_unused);
         Ok(Some(object))
     }
 
@@ -330,21 +333,36 @@ impl Db {
     }
 
     pub async fn abort_upload(&self, upload_id: &str) -> Result<bool> {
+        self.remove_upload(upload_id, None).await
+    }
+
+    pub(super) async fn remove_upload(
+        &self,
+        upload_id: &str,
+        expired_by: Option<i64>,
+    ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed = sqlx::query(
+            "DELETE FROM multipart_uploads WHERE upload_id = ?1
+             AND (?2 IS NULL OR (kind = 'multipart' AND expires_at <= ?2))",
+        )
+        .bind(upload_id)
+        .bind(expired_by)
+        .execute(&mut *tx)
+        .await?;
+        if removed.rows_affected() == 0 {
+            return Ok(false);
+        }
         let ids = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM telegram_blocks WHERE staging_upload_id = ?1 AND state = 'staged'",
+            "UPDATE telegram_blocks SET staging_upload_id = NULL
+             WHERE staging_upload_id = ?1 AND state = 'staged' RETURNING id",
         )
         .bind(upload_id)
         .fetch_all(&mut *tx)
         .await?;
-        let removed = sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = ?1")
-            .bind(upload_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
         queue_unattached(&mut tx, &ids).await?;
         tx.commit().await?;
-        self.released(ids.len() + removed as usize);
-        Ok(removed != 0)
+        self.wake_gc();
+        Ok(true)
     }
 }

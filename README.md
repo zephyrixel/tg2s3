@@ -33,9 +33,9 @@ one. Each request can look ahead by one block. Disconnecting cancels that
 work. Later stream failures are logged with the request ID, block number and
 number of bytes produced.
 
-This is a single-process local service. All commands take an exclusive
-database ownership lock (`<database>.tg2s3.lock`); stop the server before
-running a separate `inspect`, `doctor`, or `gc` command on the same volume.
+This is a single-process local service. Stop the server before running
+`inspect`, `doctor` or `gc` on the same volume. Writers take an exclusive
+catalog lock (`<database>.tg2s3.lock`). Offline readers share the lock.
 Do not move or replace the database or lock file while it is open. Do not
 share one data directory between instances using different catalog paths.
 Back up your data directory and preserve each bot identity. Objects are stored
@@ -58,7 +58,8 @@ cargo run -- --config /etc/tg2s3/server.toml serve
 All commands read the same TOML file. Relative paths start in its directory.
 Unknown settings cause a startup error. Restart the process after changes.
 `init`, `doctor`, `inspect` and `gc --limit 100` also accept `-c PATH`.
-`inspect` works offline with just the catalog paths.
+`inspect` works offline with just the catalog paths. See
+[cleanup and recovery](#cleanup-and-recovery) for offline GC commands.
 
 **Upgrading from environment variables** — Stop the old service and back up
 the catalog and session files before the first start. Move your settings
@@ -115,7 +116,10 @@ chat_id = -1003333333333
   and GC worker. Each block retains its original store and backend. Changes
   to write routing leave existing documents in place. Keep the original
   storage settings available for reads and cleanup. Startup rejects missing
-  referenced stores and changes to the verified bot or chat of a binding.
+  stores with live blocks or unknown sends, and rejects changes to the
+  verified bot or chat of a binding. If only queued messages remain in a
+  retired store, missing settings block its cleanup and fail `doctor`.
+  No other store takes over those messages.
 - If all buckets specify their own storage, the global token and chat can
   be omitted on a new deployment. Creating arbitrary additional buckets
   through S3 requires global Telegram storage.
@@ -242,7 +246,8 @@ cache is involved. The default chunk size is 64 MiB when
 `telegram.chunk_size` is omitted; set it explicitly to tune memory and Telegram
 request behavior. Switching the backend does not move old messages. Existing
 blocks continue to use the backend stored in their metadata, so keep the
-grammers credentials available while a database contains grammers blocks.
+grammers credentials available while live blocks need MTProto reads or
+the configured deletion policy uses that protocol.
 
 ## Cloudreve and CDN delivery
 
@@ -428,9 +433,11 @@ access grants, tagging, retention or non-`STANDARD` storage are rejected.
 - A private Telegram supergroup or channel where the bot is an administrator
 - Automatic message deletion disabled in that chat
 
-The bot needs permission to post and delete messages. Public Bot API mode
-defaults to 16 MiB chunks because of the public `getFile` download limit. A
-colocated local Bot API Server can be selected with
+Grant the bot permission to post and delete messages. Missing post
+permission stops the writer. Missing deletion permission leaves affected
+jobs blocked and makes `doctor` fail. Public Bot API mode defaults to 16 MiB
+chunks because of the public `getFile` download limit. A colocated local
+Bot API Server can be selected with
 `telegram.local_bot_api=true` and a custom `telegram.api_url`.
 
 The grammers backend additionally needs an API ID/API hash and a persistent
@@ -472,51 +479,115 @@ Checksums and original multipart boundaries that were never recorded
 cannot be recovered from the catalog. Older multipart objects still support
 byte ranges and return `NotImplemented` for `partNumber`.
 
-## Telegram cleanup caveat
+The lifecycle migration replaces stored reference counts with indexed
+lookups in the object and multipart manifests. It preserves existing
+documents, parts, upload attempts, completion receipts and storage bindings.
+Existing multipart deadlines stay at seven days from creation. Old
+`orphan` jobs become `blocked` and keep their error and retry history. The migration
+queues unowned staged documents. Previously committed documents that have
+neither references nor a queue entry stay blocked as `legacy_untracked`
+for manual review.
 
-Deleting or overwriting an object commits the metadata change and queues
-unreferenced blocks in one SQLite transaction. A single worker wakes on
-release, skips blocks held by downloads and retries failed deletions on a
-timer. Bot API messages that are past the 48-hour deletion window are marked
-as orphans. The worker leaves the separate local Bot API data volume alone.
+For an upgrade, stop the service and back up the complete volume. Run
+`tg2s3 doctor` with the original storage configuration, then `tg2s3 inspect`.
+Check the integrity, foreign keys, reference anomalies and pending jobs
+before starting `serve` or running live GC. The migration itself sends no
+delete requests. Test on a copy first. After new writes or remote deletions,
+fix forward to avoid restoring stale message references.
 
-With the server stopped, `tg2s3 inspect` reports SQLite integrity, bucket
-count, uncertain sends, pending and orphaned blocks, the earliest scheduled
-GC attempt (if any) and retained upload spool bytes. Inspection requires an
-existing catalog and leaves the data directory unchanged. If SQLite has a
-nonempty write-ahead log, inspection uses temporary disk space for a copy
-of the catalog and log so SQLite can read the latest committed state.
+The original global store uses storage ID zero. Each dedicated store binds
+its verified numeric bot and chat IDs. A token rotation for the same bot is
+allowed. If a legacy catalog has stored data and no binding, independently
+confirm the original bot and chat, then run `tg2s3 --adopt-legacy-storage doctor`
+once. Mixed-chat legacy data and changes to existing identities are rejected.
 
-### Unknown writes and recovery
+## Cleanup and recovery
 
-Startup recovers interrupted ordinary PUTs and queues confirmed blocks left
-unattached by interrupted part uploads. Completed parts of resumable
-multipart uploads retain their seven-day lifetime.
-Unknown Telegram sends remain available for investigation.
+An S3 deletion takes effect at the SQLite commit. Removing the last object
+or multipart span queues the document in that same transaction. A copy of
+even a small range keeps the entire Telegram document alive. Downloads pin
+the blocks they read until they finish or disconnect.
 
-An identical multipart completion can repeat its original result for the
-same path, upload ID, ordered parts and conditions. The receipt records that
-the operation completed, not that the key still points to that object. The
-GC job expires these receipts after seven days.
+```toml
+[telegram]
+delete_backend = "original"
 
-Each Telegram send starts with a durable record of an unknown outcome.
-The catalog removes it atomically when adopting the message, or after a
-confirmed remote cleanup. A lost response, cancelled request or crash can
-leave this record for investigation. This does not mean the send failed or
-succeeded. The service does not replay that Telegram send automatically.
-`inspect` shows the count when the server is stopped; operators can use the
-attempt ID (document name `tg2s3-<attempt-id>.part`) and the recorded chat/backend
-to investigate. Retain the catalog and Telegram identity together.
+[gc]
+interval_secs = 300
+limit = 100
+multipart_ttl_hours = 24
+```
 
-The multi-bucket migration retains the original bot and chat as storage ID
-zero. Each dedicated storage binds its verified numeric bot and chat IDs.
-Rotating a token for the same bot is allowed. Before adopting a legacy catalog with
-stored blocks, independently confirm its original bot and chat, then run
-once with `--adopt-legacy-storage`.
-tg2s3 refuses mixed-chat legacy data and will not rebind an owned catalog.
+Each bucket can override `telegram.delete_backend`. The default `original`
+uses the protocol recorded when the block was uploaded. Select `bot_api` or
+`grammers` to choose a deletion protocol independently of writes and reads.
+Both protocols must verify the same bot and chat. If a protocol needed only
+for deletion is unavailable, `serve` warns and blocks affected jobs.
+`doctor` exits with an error. Required read and write protocols must verify
+before the server starts.
 
-The storage-core migrations are forward-only. Test them on a copy. Before
-admitting writes to the upgraded catalog, rolling back means restoring the
-previous binary and its pre-migration database backup. After admitting writes,
-do not restore that backup without reconciling new writes; stop writes and
-prefer fixing forward. Do not run both binaries against the same storage.
+The [Bot API deletion window](https://core.telegram.org/bots/api#deletemessage)
+ends at 48 hours. Jobs with an unknown message date go to Telegram for a
+decision. With `grammers`, the bot may attempt
+[MTProto deletion](https://core.telegram.org/method/channels.deleteMessages)
+of older messages. Telegram decides whether to allow it. Message deletion
+provides no guarantee of physical erasure. The worker leaves the local
+Bot API file cache alone.
+
+One worker groups jobs by storage, chat and deletion protocol. Each batch
+contains at most [100 messages](https://core.telegram.org/bots/api#deletemessages).
+Success and explicit absence complete a job. Transient failures back off
+from 30 seconds to one hour. Telegram rate limits pause all stores using
+the same bot, including after a restart. Permission errors, an expired
+window and other permanent failures stay blocked until operator action.
+
+### Offline inspection and operator commands
+
+```sh
+tg2s3 inspect
+tg2s3 inspect --blocked --limit 50
+tg2s3 inspect --blocked --storage-id 0 --reason permission_denied --after 123 --limit 50
+tg2s3 gc --dry-run --limit 100
+tg2s3 gc retry --storage-id 0 --reason permission_denied
+tg2s3 gc ack-deleted --storage-id 0 --chat-id=-1001234567890 --message-id 123
+tg2s3 gc --limit 100
+```
+
+- `inspect` checks SQLite integrity, foreign keys, queue and reference
+  consistency. It reports bucket count, unknown sends, pending and blocked
+  jobs, the earliest pending time and spool bytes. `--blocked` lists message
+  locators and reasons. Pass the last `block_id` as `--after` for the next page.
+- `gc --dry-run` shows currently due candidates and local routing decisions.
+  It omits future maintenance work and cannot verify remote access. Both
+  inspection and preview require an existing database. They skip migrations,
+  recovery, spool cleanup and network access. An uncheckpointed WAL requires
+  temporary space for a private copy of the catalog and log.
+- `gc retry` requeues only unreferenced blocked messages matching both the
+  storage and reason. Fix the permission, configuration or policy first.
+  **Only use `gc ack-deleted` after independently confirming remote deletion.**
+  It forgets one queued, unreferenced message matching all three identifiers.
+  Both commands take the writer lock and update local state only.
+- `gc` without a subcommand or `--dry-run` is live. It performs normal startup
+  recovery and may delete remote messages. It reports completed, retried,
+  blocked and skipped work, expired uploads and newly queued stale blocks.
+  `gc.limit` sets separate budgets for maintenance and remote work. The
+  background worker also wakes when references are released or retries are due.
+
+### Upload recovery
+
+New multipart uploads expire 24 hours after creation by default. The stored
+deadline stays fixed if configuration changes. UploadPart, UploadPartCopy
+and CompleteMultipartUpload hold a lease against automatic expiry while
+active. The maintenance timer skips ordinary PUTs. Identical completion
+requests can replay a receipt for seven days, even if the key changes.
+
+Before sending each Telegram document, tg2s3 records the attempt in SQLite.
+Once the message ID is confirmed, the catalog adopts the document or queues
+it for cleanup. Startup aborts interrupted ordinary PUTs and queues confirmed
+blocks that an interrupted upload never attached to a part. Saved multipart
+parts remain resumable until expiration.
+
+A lost response can leave an unknown send. The service preserves that record
+and never resends or guesses a message ID. Use the recorded chat, backend and
+attempt ID from `telegram_upload_attempts` to investigate the document named
+`tg2s3-<attempt-id>.part`. Keep the catalog and bot identity together.

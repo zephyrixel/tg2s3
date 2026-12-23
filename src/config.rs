@@ -10,7 +10,7 @@ use url::Url;
 mod file;
 mod telegram;
 
-pub use telegram::TelegramConfig;
+pub use telegram::{DeleteBackend, TelegramConfig};
 
 const MAX_TELEGRAM_CONCURRENCY: usize = 1024;
 const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
@@ -20,6 +20,7 @@ const MAX_ACTIVE_TRANSFERS: usize = 1024;
 const MAX_LIMIT_WAIT_SECS: u64 = 60 * 60;
 const MAX_RATE_BPS: u64 = 1024 * 1024 * 1024 * 1024;
 pub const MAX_GC_LIMIT: usize = 100_000;
+pub const DEFAULT_MULTIPART_TTL_HOURS: u32 = 24;
 pub const DEFAULT_BOT_API_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 pub const DEFAULT_GRAMMERS_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_OBJECT_SIZE: i64 = 50 * 1024 * 1024 * 1024;
@@ -61,6 +62,7 @@ pub struct Config {
     pub cors: CorsConfiguration,
     pub gc_interval: u64,
     pub gc_limit: usize,
+    pub multipart_ttl_hours: u32,
     pub max_object_size: i64,
     pub max_spool_bytes: u64,
     pub max_active_transfers: usize,
@@ -132,6 +134,9 @@ impl Config {
             bail!(
                 "GC interval must be between 1 and {MAX_GC_INTERVAL_SECS} seconds and GC limit between 1 and {MAX_GC_LIMIT}"
             );
+        }
+        if self.multipart_ttl_hours == 0 {
+            bail!("gc.multipart_ttl_hours must be greater than zero");
         }
         if !(1..=MAX_OBJECT_SIZE as i64).contains(&self.max_object_size) {
             bail!("limits.max_object_size must be between 1 and {MAX_OBJECT_SIZE} bytes");
@@ -297,6 +302,27 @@ mod tests {
     fn validates_file_settings_and_backend_defaults() -> Result<()> {
         let parse = |s: &str| Config::parse(s, Path::new("."));
         let grammers = parse("telegram.backend = 'grammers'")?;
+        assert_eq!(grammers.telegram.delete_backend, DeleteBackend::Original);
+        assert_eq!(grammers.multipart_ttl_hours, 24);
+        let config = parse(
+            "telegram.delete_backend = 'grammers'\n[buckets.A.telegram]\nchat_id = -2\n[buckets.B.telegram]\ndelete_backend = 'original'",
+        )?;
+        assert_eq!(
+            config.buckets["A"]
+                .telegram
+                .as_ref()
+                .unwrap()
+                .delete_backend,
+            DeleteBackend::Grammers
+        );
+        assert_eq!(
+            config.buckets["B"]
+                .telegram
+                .as_ref()
+                .unwrap()
+                .delete_backend,
+            DeleteBackend::Original
+        );
         assert_eq!(grammers.telegram.chunk_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
         let large = "telegram.chunk_size = 3221225472";
         assert_eq!(
@@ -308,6 +334,8 @@ mod tests {
         for invalid in [
             large,
             "telegram.timeout_secs = 0",
+            "telegram.delete_backend = 'automatic'",
+            "gc.multipart_ttl_hours = 0",
             "s3.region = ' '",
             "s3.public_reed = []",
             "buckets.A.public_prefixes = ['']",

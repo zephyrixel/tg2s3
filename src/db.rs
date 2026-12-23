@@ -2,9 +2,9 @@
 mod attempts;
 #[path = "db/bucket.rs"]
 mod bucket;
+mod expiry;
 #[path = "db/gc.rs"]
 mod gc;
-#[path = "db/inspection.rs"]
 mod inspection;
 #[path = "db/multipart.rs"]
 mod multipart;
@@ -14,6 +14,7 @@ mod object;
 mod parts;
 #[path = "db/read.rs"]
 mod read;
+mod recovery;
 mod storage;
 #[path = "db/support.rs"]
 mod support;
@@ -27,18 +28,22 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
 
 pub(crate) use attempts::BlockAttempt;
-pub(crate) use read::ObjectRead;
-use std::time::Duration;
+pub use inspection::{BlockedPage, CatalogSnapshot};
+pub(crate) use read::{ObjectRead, ReadPin};
+pub use recovery::Recovery;
+pub(crate) use storage::StoreUsage;
 
 #[derive(sqlx::FromRow)]
 pub struct CatalogStats {
     pub buckets: i64,
     pub unknown_upload_attempts: i64,
     pub gc_pending: i64,
-    pub gc_orphans: i64,
+    pub gc_blocked: i64,
+    pub reference_anomalies: i64,
     pub gc_next_attempt: Option<i64>,
 }
 
@@ -47,6 +52,7 @@ pub struct Db {
     pub(super) pool: SqlitePool,
     _owner: Arc<File>,
     reads: Arc<read::ReadLeases>,
+    uploads: Arc<expiry::UploadLeases>,
     gc_ready: Arc<Notify>,
 }
 
@@ -82,6 +88,7 @@ impl Db {
             pool,
             _owner: Arc::new(owner),
             reads: Arc::default(),
+            uploads: Arc::default(),
             gc_ready: Arc::default(),
         };
         db.recover_interrupted_puts().await?;

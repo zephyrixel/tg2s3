@@ -81,6 +81,7 @@ impl Engine {
         condition: &ObjectCondition,
         fingerprint: &str,
     ) -> Result<MultipartCompletion> {
+        let _lease = self.db.pin_upload(upload_id)?;
         let spec = self.require_upload(bucket, key, upload_id).await?;
         let requested = &request.parts;
         // Both lists are in ascending part-number order. A single pass

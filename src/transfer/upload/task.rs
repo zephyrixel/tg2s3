@@ -1,51 +1,17 @@
 use super::{BlockRef, BlockSpec, UploadContext};
-use crate::block_store::UploadReader;
+use crate::block_store::{SentMessage, UploadReader};
 use crate::db::BlockAttempt;
-use crate::model::TelegramBackend;
-use anyhow::{Context, Result, anyhow, bail};
-
-/// A returned message belongs to the sender until the catalog adopts it.
-/// Even cancellation during the database write must release that message.
-struct UnconfirmedMessage<'a> {
-    context: &'a UploadContext,
-    attempt: &'a str,
-    adopted: bool,
-    backend: TelegramBackend,
-    message_id: i64,
-}
-
-impl Drop for UnconfirmedMessage<'_> {
-    fn drop(&mut self) {
-        if self.adopted {
-            return;
-        }
-        let attempt = self.attempt.to_owned();
-        let telegram = self.context.store.client.clone();
-        let db = self.context.db.clone();
-        let chat_id = self.context.store.chat_id;
-        let backend = self.backend;
-        let message_id = self.message_id;
-        tokio::spawn(async move {
-            if let Err(error) = telegram
-                .delete_message_by_id(backend, chat_id, message_id)
-                .await
-            {
-                tracing::warn!(message_id, %error, "failed to delete unconfirmed Telegram message");
-            } else if let Err(error) = db.forget_deleted_attempt(&attempt).await {
-                tracing::warn!(attempt, %error, "could not record Telegram message deletion");
-            }
-        });
-    }
-}
+use anyhow::{Context, Result, anyhow, ensure};
 
 pub(super) async fn upload_one(
     context: UploadContext,
     spec: BlockSpec,
     reader: UploadReader,
 ) -> Result<BlockRef> {
-    let _permit = context
+    let permit = context
         .upload_slots
-        .acquire()
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|_| anyhow!("upload semaphore closed"))?;
     let attempt = context
@@ -61,23 +27,48 @@ pub(super) async fn upload_one(
         })
         .await?;
     let filename = format!("tg2s3-{attempt}.part");
-    let document = context
+    let sent = context
         .store
         .client
         .upload_stream(reader, spec.size, &filename)
         .await
         .context("Telegram upload outcome could not be confirmed")?;
-    let mut message = UnconfirmedMessage {
-        context: &context,
-        attempt: &attempt,
-        adopted: false,
-        backend: document.backend,
-        message_id: document.message_id,
-    };
-    if document.file_size != 0 && document.file_size != spec.size as i64 {
-        bail!(
-            "Telegram stored chunk with size {}, expected {}",
-            document.file_size,
+    ensure!(
+        sent.message_id > 0,
+        "Telegram returned no usable message ID"
+    );
+    // JoinSet cancels upload tasks when the S3 body goes away. Once the
+    // message ID is known, detach only the short catalog handoff so it
+    // finishes even then. The last StagedBlocks guard releases unadopted IDs.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let message_id = sent.message_id;
+        let date = sent.message_date;
+        let result = record_message(&context, &spec, &attempt, sent).await;
+        if let Err(error) = &result {
+            tracing::warn!(attempt, message_id, %error, "could not adopt Telegram message");
+            // Media validation and a rolled-back adoption both leave the
+            // attempt intact. Only that attempt can authorize a GC record.
+            if let Err(error) = context.db.reject_block_attempt(&attempt, message_id, date).await {
+                tracing::error!(attempt, message_id, %error, "could not persist Telegram cleanup, inspect the unresolved send");
+            }
+        }
+        result
+    })
+    .await?
+}
+
+async fn record_message(
+    context: &UploadContext,
+    spec: &BlockSpec,
+    attempt: &str,
+    sent: SentMessage,
+) -> Result<BlockRef> {
+    let document = sent.document?;
+    if let Some(size) = document.file_size {
+        ensure!(
+            size == spec.size as i64,
+            "Telegram stored chunk with size {size}, expected {}",
             spec.size
         );
     }
@@ -90,15 +81,14 @@ pub(super) async fn upload_one(
         document_offset: 0,
         storage_id: context.store.id,
         chat_id: context.store.chat_id,
-        message_id: document.message_id,
-        backend: document.backend,
+        message_id: sent.message_id,
+        backend: context.store.client.active_backend(),
         document_id: document.document_id,
         file_id: document.file_id,
         file_unique_id: document.file_unique_id,
-        message_date: document.message_date,
+        message_date: sent.message_date,
     };
-    block.id = context.db.confirm_block_attempt(&attempt, &block).await?;
+    block.id = context.db.confirm_block_attempt(attempt, &block).await?;
     context.staged.register(block.id);
-    message.adopted = true;
     Ok(block)
 }

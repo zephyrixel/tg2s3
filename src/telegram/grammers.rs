@@ -1,13 +1,13 @@
 use super::download::exact_range_stream;
-use super::{ChatCheck, StoredDocument};
+use super::{ChatCheck, SentMessage, StoredDocument};
 use super::{DownloadStream, UploadReader};
+use crate::block_store::{BlockReason, DeleteError, DeleteResult};
 use crate::config::TelegramConfig;
-use crate::model::TelegramBackend;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::stream;
-use grammers_client::client::AutoSleep;
 use grammers_client::client::ClientConfiguration;
+use grammers_client::client::{AutoSleep, NoRetries};
 use grammers_client::media::Media;
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
@@ -22,6 +22,8 @@ const DOWNLOAD_CHUNK_SIZE: i32 = 512 * 1024;
 
 pub struct GrammersClient {
     client: Client,
+    single_attempt: Client,
+    timeout: Duration,
     peer: PeerRef,
     chat_id: i64,
 }
@@ -54,7 +56,16 @@ impl GrammersClient {
             }),
             auto_cache_peers: true,
         };
-        let client = Client::with_configuration(pool.handle, client_configuration);
+        let client = Client::with_configuration(pool.handle.clone(), client_configuration);
+        // Share the transport and session. Never replay an uncertain send,
+        // and leave deletion retries to the durable GC queue.
+        let single_attempt = Client::with_configuration(
+            pool.handle,
+            ClientConfiguration {
+                retry_policy: Box::new(NoRetries),
+                auto_cache_peers: false,
+            },
+        );
         // The pool delivers even our own updates via an unbounded channel.
         // This storage client uses RPC results only, so close the receiver.
         drop(pool.updates);
@@ -69,7 +80,7 @@ impl GrammersClient {
                 .map_err(invocation_error)?;
         }
         let me = client.get_me().await.map_err(invocation_error)?;
-        if me.id().bare_id() != Some(expected_bot_id) {
+        if !me.is_bot() || me.id().bare_id() != Some(expected_bot_id) {
             bail!(
                 "grammers session belongs to bot {}, expected bot {}",
                 me.id().bare_id().unwrap_or_default(),
@@ -79,6 +90,8 @@ impl GrammersClient {
         let peer = resolve_storage_peer(&client, config).await?;
         Ok(Self {
             client,
+            single_attempt,
+            timeout: Duration::from_secs(config.timeout_secs),
             peer,
             chat_id: config.chat_id,
         })
@@ -105,19 +118,15 @@ impl GrammersClient {
         if !permissions.is_admin() {
             bail!("grammers account must be an administrator of the storage chat");
         }
-        if let Some(rights) = channel.admin_rights() {
-            if !rights.delete_messages {
-                bail!("grammers account needs permission to delete storage messages");
-            }
-            if channel.kind() == Some(ChannelKind::Broadcast) && !rights.post_messages {
-                bail!("grammers account needs permission to post in the storage channel");
-            }
-        }
+        let rights = channel.admin_rights();
         Ok(ChatCheck {
             bot_id: me
                 .id()
                 .bare_id()
                 .context("could not verify Telegram bot identity")?,
+            can_post: channel.kind() != Some(ChannelKind::Broadcast)
+                || rights.as_ref().is_none_or(|r| r.post_messages),
+            can_delete: rights.as_ref().is_none_or(|r| r.delete_messages),
             title: channel.title().to_string(),
             kind: "channel".to_string(),
         })
@@ -128,7 +137,7 @@ impl GrammersClient {
         mut reader: UploadReader,
         size: u64,
         filename: &str,
-    ) -> Result<StoredDocument> {
+    ) -> Result<SentMessage> {
         let size = usize::try_from(size).context("grammers upload size does not fit usize")?;
         let uploaded = self
             .client
@@ -136,59 +145,31 @@ impl GrammersClient {
             .await
             .map_err(|error| anyhow!("grammers upload failed: {error}"))?;
         let message = self
-            .client
+            .single_attempt
             .send_message(self.peer, InputMessage::new().silent(true).file(uploaded))
             .await
             .map_err(invocation_error)?;
-        let message_id = message.id();
-        let (document_id, file_size) = match message.media() {
-            Some(Media::Document(document)) => {
-                let file_size = document
-                    .size()
-                    .and_then(|size| i64::try_from(size).ok())
-                    .ok_or_else(|| anyhow!("grammers document size is unavailable"));
-                match file_size {
-                    Ok(file_size) => (document.id(), file_size),
-                    Err(error) => {
-                        self.cleanup_sent_message(message_id).await;
-                        return Err(error);
-                    }
-                }
-            }
-            Some(_) => {
-                self.cleanup_sent_message(message_id).await;
-                bail!("grammers returned a non-document media");
-            }
-            None => {
-                self.cleanup_sent_message(message_id).await;
-                bail!("grammers returned a message without media");
-            }
+        if message.peer_id() != self.peer.id {
+            bail!("grammers returned a message from another chat");
+        }
+        let document = match message.media() {
+            Some(Media::Document(doc)) => doc
+                .size()
+                .and_then(|size| i64::try_from(size).ok())
+                .map(|size| StoredDocument {
+                    document_id: Some(doc.id()),
+                    file_id: String::new(),
+                    file_unique_id: doc.id().to_string(),
+                    file_size: Some(size),
+                })
+                .context("grammers document size is unavailable"),
+            _ => Err(anyhow!("grammers returned no document")),
         };
-        let expected_size = i64::try_from(size).context("grammers upload size is too large")?;
-        if file_size != expected_size {
-            self.cleanup_sent_message(message_id).await;
-            bail!("grammers stored chunk with size {file_size}, expected {expected_size}");
-        }
-        Ok(StoredDocument {
-            backend: TelegramBackend::Grammers,
-            message_id: i64::from(message_id),
-            document_id: Some(document_id),
-            file_id: String::new(),
-            file_unique_id: document_id.to_string(),
-            file_size,
+        Ok(SentMessage {
+            message_id: i64::from(message.id()),
             message_date: message.date().timestamp(),
+            document,
         })
-    }
-
-    async fn cleanup_sent_message(&self, message_id: i32) {
-        match self.client.delete_messages(self.peer, &[message_id]).await {
-            Ok(_) => {}
-            Err(error) => tracing::warn!(
-                message_id,
-                error = %invocation_error(error),
-                "failed to delete invalid Grammers upload message"
-            ),
-        }
     }
 
     pub async fn download_stream(
@@ -248,33 +229,46 @@ impl GrammersClient {
         Ok(exact_range_stream(source, skip_within_chunk, expected))
     }
 
-    pub async fn delete_message(&self, message_id: i64) -> Result<()> {
-        let message_id = i32::try_from(message_id).context("Telegram message ID is too large")?;
-        let deleted = self
-            .client
-            .delete_messages(self.peer, &[message_id])
-            .await
-            .map_err(invocation_error)?;
-        if deleted == 0 {
-            bail!("Telegram message not found");
-        }
-        Ok(())
+    pub(super) async fn delete_messages(&self, ids: &[i64]) -> DeleteResult {
+        let ids = ids
+            .iter()
+            .map(|id| i32::try_from(*id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| DeleteError::Blocked(BlockReason::InvalidMessage))?;
+        // Success covers every requested ID, including already absent messages.
+        tokio::time::timeout(
+            self.timeout,
+            self.single_attempt.delete_messages(self.peer, &ids),
+        )
+        .await
+        .map_err(|_| DeleteError::Transient)?
+        .map(|_| ())
+        .map_err(|error| match error {
+            grammers_client::InvocationError::Rpc(rpc) => {
+                delete_error(rpc.code, &rpc.name, rpc.value, ids.len() > 1)
+            }
+            _ => DeleteError::Transient,
+        })
     }
+}
 
-    /// Deletes messages in batches of up to 100; already-deleted messages are
-    /// skipped without failing the batch.
-    pub async fn delete_messages(&self, message_ids: &[i64]) -> Result<()> {
-        for chunk in message_ids.chunks(100) {
-            let ids = chunk
-                .iter()
-                .map(|id| i32::try_from(*id).context("Telegram message ID is too large"))
-                .collect::<Result<Vec<_>>>()?;
-            self.client
-                .delete_messages(self.peer, &ids)
-                .await
-                .map_err(invocation_error)?;
+fn delete_error(code: i32, name: &str, seconds: Option<u32>, batch: bool) -> DeleteError {
+    match name {
+        "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT" | "SLOWMODE_WAIT" => {
+            DeleteError::RateLimited(seconds.unwrap_or(30).into())
         }
-        Ok(())
+        "MSG_ID_INVALID" | "MESSAGE_ID_INVALID" | "MESSAGE_DELETE_FORBIDDEN" if batch => {
+            DeleteError::Split
+        }
+        "MSG_ID_INVALID" | "MESSAGE_ID_INVALID" | "MESSAGE_DELETE_FORBIDDEN" => {
+            DeleteError::Blocked(BlockReason::InvalidMessage)
+        }
+        "CHAT_ADMIN_REQUIRED" | "CHANNEL_PRIVATE" | "CHAT_WRITE_FORBIDDEN" => {
+            DeleteError::Blocked(BlockReason::PermissionDenied)
+        }
+        _ if code == 401 || code == 403 => DeleteError::Blocked(BlockReason::PermissionDenied),
+        _ if !(0..500).contains(&code) => DeleteError::Transient,
+        _ => DeleteError::Blocked(BlockReason::Rejected),
     }
 }
 
@@ -325,4 +319,33 @@ fn bot_id_from_token(token: &str) -> Result<i64> {
         .and_then(|(id, _)| id.parse().ok())
         .filter(|id: &i64| *id > 0)
         .ok_or_else(|| anyhow!("telegram.bot_token must start with a numeric bot id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_message_specific_rpc_errors_split_batches() {
+        assert_eq!(
+            delete_error(420, "FLOOD_WAIT", Some(83), true),
+            DeleteError::RateLimited(83)
+        );
+        assert_eq!(
+            delete_error(400, "CHAT_ADMIN_REQUIRED", None, true),
+            DeleteError::Blocked(BlockReason::PermissionDenied)
+        );
+        assert_eq!(
+            delete_error(400, "MSG_ID_INVALID", None, true),
+            DeleteError::Split
+        );
+        assert_eq!(
+            delete_error(400, "MSG_ID_INVALID", None, false),
+            DeleteError::Blocked(BlockReason::InvalidMessage)
+        );
+        assert_eq!(
+            delete_error(500, "INTERNAL", None, true),
+            DeleteError::Transient
+        );
+    }
 }

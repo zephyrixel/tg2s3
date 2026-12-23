@@ -461,7 +461,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .open_read(&object.bucket, &object.key, None, |_| Ok(6..14))
         .await?;
     assert_eq!(read.snapshot.blocks.len(), 2);
-    assert_eq!(read.snapshot.pin.len(), 2);
+    assert_eq!(read.snapshot.pin.ids.len(), 2);
     let mut stream = Box::pin(engine.range_stream(read));
     let mut result = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -1164,15 +1164,19 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             .is_err()
     );
     let before_foreign_gc = delete_count.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(engine.run_gc(100).await?, 1);
+    assert_eq!(engine.run_gc(100).await?.blocked, 1);
     assert_eq!(
         delete_count.load(std::sync::atomic::Ordering::SeqCst),
         before_foreign_gc
     );
     let retained = engine.db.gc_candidates(now() + 301, 10).await?;
-    assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0].chat_id, foreign.chat_id);
-    assert_eq!(retained[0].attempts, 1);
+    assert!(retained.is_empty());
+    let reason: String =
+        sqlx::query_scalar("SELECT reason FROM gc_queue WHERE block_id = ?1 AND state = 'blocked'")
+            .bind(foreign.id)
+            .fetch_one(engine.db.pool())
+            .await?;
+    assert_eq!(reason, "identity_mismatch");
 
     use sha2::{Digest, Sha256};
     let digest = hex::encode(Sha256::digest(b"expected"));
@@ -1227,7 +1231,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             .await?
     );
     assert!(engine.get_object("bucket", "content-check").await.is_err());
-    assert_eq!(engine.run_gc(100).await?, 0);
+    assert_eq!(engine.run_gc(100).await?.skipped, 1);
     let mut stream = Box::pin(engine.range_stream(pinned));
     let bytes = stream.next().await.expect("pinned bytes")?;
     assert_eq!(bytes, "expected");
@@ -1260,12 +1264,13 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .await?;
     assert_eq!(engine.db.queue_stale_blocks(now(), 1).await?, 1);
     let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(engine.run_gc(1).await?, 1);
+    let report = engine.run_gc(1).await?;
+    assert_eq!((report.completed, report.queued), (1, 1));
     assert_eq!(
         delete_count.load(std::sync::atomic::Ordering::SeqCst),
         before + 1
     );
-    assert_eq!(engine.db.queue_stale_blocks(now(), 10).await?, 1);
+    assert_eq!(engine.db.queue_stale_blocks(now(), 10).await?, 0);
     assert_eq!(engine.db.gc_candidates(now(), 1).await?[0].block_id, newer);
 
     let mut ids = Vec::new();

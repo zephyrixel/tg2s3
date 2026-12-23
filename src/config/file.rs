@@ -73,6 +73,7 @@ struct Limits {
 struct Gc {
     interval_secs: Option<u64>,
     limit: Option<usize>,
+    multipart_ttl_hours: Option<u32>,
 }
 
 impl Config {
@@ -163,6 +164,10 @@ impl Settings {
             cors: self.cors.resolve(),
             gc_interval: self.gc.interval_secs.unwrap_or(300),
             gc_limit: self.gc.limit.unwrap_or(100),
+            multipart_ttl_hours: self
+                .gc
+                .multipart_ttl_hours
+                .unwrap_or(DEFAULT_MULTIPART_TTL_HOURS),
             max_object_size: self
                 .limits
                 .max_object_size

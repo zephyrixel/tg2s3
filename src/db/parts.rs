@@ -101,7 +101,7 @@ impl Db {
             query.build().execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        self.released(removed.rows_affected() as usize);
+        self.released(removed.rows_affected() != 0);
         Ok(())
     }
 

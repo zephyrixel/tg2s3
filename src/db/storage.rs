@@ -1,21 +1,53 @@
 use super::Db;
+use crate::model::TelegramBackend;
 use anyhow::{Result, ensure};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(crate) struct StoreUsage {
+    pub id: i64,
+    pub has_attempts: bool,
+    pub reads: Vec<TelegramBackend>,
+    pub cleanup: Vec<TelegramBackend>,
+}
 
 impl Db {
-    /// Resolve storage requirements before connecting clients. An old block
-    /// must never be served or collected via a fallback bot.
-    pub(crate) async fn required_stores(&self) -> Result<Vec<(String, bool)>> {
-        Ok(sqlx::query_as(
-            "SELECT s.name, EXISTS(
-                SELECT 1 FROM telegram_blocks WHERE storage_id = s.id AND backend = 'grammers'
-             ) FROM (
-                 SELECT id, name FROM telegram_storage_binding UNION SELECT 0, ''
-             ) s
+    /// A store must remain bound even if all that survives is an unknown send.
+    /// A protocol used only by queued blocks need not block reads on startup.
+    pub(crate) async fn required_stores(&self) -> Result<HashMap<String, StoreUsage>> {
+        let rows = sqlx::query_as::<_, (i64, String, String, bool, bool, bool)>(
+            "WITH protocols(backend) AS (VALUES ('bot_api'), ('grammers'))
+             SELECT s.id, s.name, p.backend,
+               EXISTS(SELECT 1 FROM telegram_upload_attempts WHERE storage_id = s.id),
+               EXISTS(SELECT 1 FROM telegram_blocks b
+                      WHERE b.storage_id = s.id AND b.backend = p.backend
+                        AND NOT EXISTS(SELECT 1 FROM gc_queue q JOIN reclaimable_blocks r
+                                       ON r.id = q.block_id WHERE q.block_id = b.id)),
+               EXISTS(SELECT 1 FROM telegram_blocks b
+                      WHERE b.storage_id = s.id AND b.backend = p.backend)
+             FROM (SELECT id, name FROM telegram_storage_binding UNION SELECT 0, '') s
+             CROSS JOIN protocols p
              WHERE EXISTS(SELECT 1 FROM telegram_blocks WHERE storage_id = s.id)
                 OR EXISTS(SELECT 1 FROM telegram_upload_attempts WHERE storage_id = s.id)",
         )
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        let mut stores = HashMap::<String, StoreUsage>::new();
+        for (id, name, protocol, has_attempts, reads, stored) in rows {
+            let usage = stores.entry(name).or_insert_with(|| StoreUsage {
+                id,
+                has_attempts,
+                ..StoreUsage::default()
+            });
+            let backend = super::support::parse_backend(protocol)?;
+            if reads {
+                usage.reads.push(backend);
+            }
+            if stored {
+                usage.cleanup.push(backend);
+            }
+        }
+        Ok(stores)
     }
 
     /// Validate all verified identities before committing any new bindings.

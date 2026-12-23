@@ -1,0 +1,60 @@
+use super::lock_database;
+use crate::model::MessageLocator;
+use anyhow::{Context, Result, ensure};
+use sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
+use std::path::Path;
+
+/// Local operator actions take the writer lock, but never perform startup
+/// recovery, contact Telegram or create a new catalog.
+pub enum Recovery {
+    Retry { storage_id: i64, reason: String },
+    AckDeleted(MessageLocator),
+}
+
+impl Recovery {
+    pub async fn apply(self, path: &Path) -> Result<u64> {
+        let path = path.canonicalize().context("open existing catalog")?;
+        let _owner = lock_database(&path)?;
+        let mut connection = SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .connect()
+            .await?;
+        // Each action checks ownership and changes the queue in one statement.
+        let result = match self {
+            Self::Retry { storage_id, reason } => {
+                sqlx::query(
+                    "UPDATE gc_queue SET state='pending', next_attempt=unixepoch(),
+                        last_error=NULL, reason=NULL
+                 WHERE state='blocked' AND reason=?2 AND EXISTS (
+                     SELECT 1 FROM reclaimable_blocks WHERE id=gc_queue.block_id AND storage_id=?1
+                 )",
+                )
+                .bind(storage_id)
+                .bind(reason)
+                .execute(&mut connection)
+                .await?
+            }
+            Self::AckDeleted(message) => {
+                let result = sqlx::query(
+                    "DELETE FROM telegram_blocks WHERE id=(
+                        SELECT b.id FROM reclaimable_blocks b JOIN gc_queue q ON q.block_id=b.id
+                        WHERE b.storage_id=?1 AND b.chat_id=?2 AND b.message_id=?3
+                     )",
+                )
+                .bind(message.storage_id)
+                .bind(message.chat_id)
+                .bind(message.message_id)
+                .execute(&mut connection)
+                .await?;
+                ensure!(
+                    result.rows_affected() == 1,
+                    "no unreferenced queued message matches this storage, chat and message ID"
+                );
+                result
+            }
+        };
+        connection.close().await?;
+        Ok(result.rows_affected())
+    }
+}

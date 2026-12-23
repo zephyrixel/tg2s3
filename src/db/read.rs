@@ -9,25 +9,49 @@ use sqlx::{Executor, Row, Sqlite};
 use sqlx::{sqlite::SqliteRow, types::Json};
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use tokio::sync::{Notify, RwLock};
+
+/// Only readers that deferred actual GC work need to wake the worker.
+pub(crate) struct ReadPin {
+    pub ids: HashSet<i64>,
+    wake: OnceLock<Arc<Notify>>,
+}
+
+impl ReadPin {
+    pub(super) fn defers(&self, block: i64, worker: &Arc<Notify>) -> bool {
+        if !self.ids.contains(&block) {
+            return false;
+        }
+        self.wake.get_or_init(|| worker.clone());
+        true
+    }
+}
+
+impl Drop for ReadPin {
+    fn drop(&mut self) {
+        if let Some(worker) = self.wake.get() {
+            worker.notify_one();
+        }
+    }
+}
 
 /// Opening a snapshot and registering its lease must appear atomic to GC.
 /// Reads may open in parallel. The gate is never held during Telegram I/O.
 #[derive(Default)]
 pub(super) struct ReadLeases {
     gate: RwLock<()>,
-    pins: Mutex<Vec<Weak<HashSet<i64>>>>,
+    pins: Mutex<Vec<Weak<ReadPin>>>,
 }
 
 impl ReadLeases {
-    fn register(&self, ids: &Arc<HashSet<i64>>) {
+    fn register(&self, pin: &Arc<ReadPin>) {
         let mut pins = self.pins.lock().expect("read leases poisoned");
         pins.retain(|pin| pin.strong_count() != 0);
-        pins.push(Arc::downgrade(ids));
+        pins.push(Arc::downgrade(pin));
     }
 
-    pub(super) async fn active(&self) -> Vec<Arc<HashSet<i64>>> {
+    pub(super) async fn active(&self) -> Vec<Arc<ReadPin>> {
         let _selection = self.gate.write().await;
         self.pins
             .lock()
@@ -42,7 +66,7 @@ pub(crate) struct ObjectRead {
     pub head: ObjectHead,
     pub range: Range<i64>,
     pub blocks: Vec<BlockRef>,
-    pub pin: Arc<HashSet<i64>>,
+    pub pin: Arc<ReadPin>,
 }
 
 fn stored_part(row: &SqliteRow) -> Result<StoredPart> {
@@ -189,7 +213,10 @@ impl Db {
             blocks
         };
         tx.commit().await?;
-        let pin = Arc::new(validate_coverage(&blocks, &range, head.size)?);
+        let pin = Arc::new(ReadPin {
+            ids: validate_coverage(&blocks, &range, head.size)?,
+            wake: OnceLock::new(),
+        });
         self.reads.register(&pin);
         Ok(ObjectRead {
             head,

@@ -9,6 +9,7 @@ data_dir = "data"
 bot_token = ""                     # BotFather
 chat_id = -1001234567890           # Private supergroup or channel
 backend = "bot_api"
+delete_backend = "original"        # original, bot_api or grammers (same bot and chat)
 # api_url = "http://telegram-bot-api:8081"   # Local Bot API Compose overlay
 # local_bot_api = true
 # proxy_url = "http://127.0.0.1:8080"       # Optional HTTP proxy for the Bot API
@@ -16,7 +17,7 @@ backend = "bot_api"
 # chunk_size = 16_777_216          # Defaults to 16 MiB for Bot API or 64 MiB for grammers
 timeout_secs = 300
 
-# With backend = "grammers", use one channel selector and credentials from my.telegram.org.
+# For grammers reads, writes or deletion, use one channel selector and credentials from my.telegram.org.
 # [telegram.grammers]
 # api_id = 123456
 # api_hash = ""
@@ -72,3 +73,4 @@ download_rate_bps = 0
 [gc]
 interval_secs = 300
 limit = 100
+multipart_ttl_hours = 24           # Applied at initiation. Complete receipts last 7 days.

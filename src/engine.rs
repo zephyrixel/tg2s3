@@ -16,6 +16,7 @@ mod completion;
 mod copy;
 mod download;
 mod gc;
+pub use gc::GcReport;
 mod multipart;
 mod object;
 #[cfg(test)]
@@ -84,6 +85,10 @@ impl Engine {
         })
     }
 
+    pub fn check_cleanup(&self) -> Result<()> {
+        self.stores.check_cleanup()
+    }
+
     pub(crate) async fn ready(&self) -> Result<()> {
         self.db.ping().await
     }
@@ -96,7 +101,7 @@ impl Engine {
     }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

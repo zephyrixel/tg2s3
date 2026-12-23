@@ -1,21 +1,56 @@
-use crate::block_store::Stores;
-use crate::config::Config;
-use crate::db::Db;
+use crate::block_store::{BlockReason, Stores, deletion_route};
+use crate::config::{Config, TelegramConfig};
+use crate::db::{CatalogSnapshot, Db, StoreUsage};
 use crate::engine::{Engine, StorageInspection};
-use crate::model::TelegramBackend;
-use crate::telegram::TelegramClient;
+use crate::model::{GarbageRecord, TelegramBackend};
+use crate::telegram::{ChatCheck, TelegramClient};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-pub async fn inspect(config: &Config) -> Result<StorageInspection> {
+pub async fn inspect(config: &Config, snapshot: &CatalogSnapshot) -> Result<StorageInspection> {
     Ok(StorageInspection {
-        catalog: Db::inspect(&config.db_path).await?,
+        catalog: snapshot.stats().await?,
         spool_bytes: crate::transfer::spool_bytes(&config.data_dir).await?,
     })
 }
 
+/// Preview the same due candidates and local routing decisions as live GC.
+/// Verifying credentials or protocol availability would require remote I/O.
+pub async fn preview_gc(config: &Config, limit: usize) -> Result<Vec<(GarbageRecord, String)>> {
+    let snapshot = CatalogSnapshot::open(&config.db_path).await?;
+    let mut stores = HashMap::new();
+    for (id, name, chat_id) in snapshot.bindings().await? {
+        let settings = if name.is_empty() {
+            Some(&config.telegram)
+        } else {
+            config.buckets.get(&name).and_then(|b| b.telegram.as_ref())
+        };
+        if let Some(settings) = settings {
+            stores.insert(id, (chat_id, settings));
+        }
+    }
+    let now = crate::engine::now();
+    let mut result = Vec::new();
+    for job in snapshot.due(now, limit).await? {
+        let action = match stores.get(&job.message.storage_id) {
+            Some((chat, settings)) if *chat == settings.chat_id => {
+                match deletion_route(&job, *chat, settings.delete_backend, now) {
+                    Ok(backend) => format!("delete via {backend}"),
+                    Err(reason) => format!("block {}", reason.as_str()),
+                }
+            }
+            Some(_) => "block identity_mismatch".to_string(),
+            None => "block backend_unavailable (missing storage configuration)".to_string(),
+        };
+        result.push((job, action));
+    }
+    Ok(result)
+}
+
 pub async fn prepare(config: Config) -> Result<Engine> {
+    config.require_telegram()?;
     tracing::info!(
         data_dir = %config.data_dir.display(),
         database = %config.db_path.display(),
@@ -45,37 +80,99 @@ pub async fn prepare(config: Config) -> Result<Engine> {
 }
 
 async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
-    let mut required: HashMap<_, _> = db.required_stores().await?.into_iter().collect();
+    let mut required = db.required_stores().await?;
     let mut identities = Vec::new();
     let mut clients = Vec::new();
     for (name, settings) in config.storages() {
-        let has_grammers = required.remove(name).unwrap_or(false);
-        let client = TelegramClient::connect(
-            settings,
-            has_grammers || settings.backend == TelegramBackend::Grammers,
-        )
-        .await
-        .with_context(|| format!("connect Telegram storage {name:?}"))?;
-        let check = client
-            .verify()
+        let usage = required.remove(name).unwrap_or_default();
+        let (mut client, check) = TelegramClient::connect(settings)
             .await
             .with_context(|| format!("verify Telegram storage {name:?}"))?;
+        let issues = verify_protocols(&mut client, &check, settings, &usage)
+            .await
+            .with_context(|| format!("verify existing storage {name:?}"))?;
+        for (backend, reason) in &issues {
+            tracing::warn!(storage = name, %backend, reason = reason.as_str(), "affected Telegram deletes will be blocked");
+        }
         tracing::info!(storage = name, chat = %check.title, backend = %settings.backend,
             chunk_size = settings.chunk_size, "Telegram storage verified");
         identities.push((name, check.bot_id, settings.chat_id));
-        clients.push((name, settings, Arc::new(client)));
+        clients.push((name, settings, check.bot_id, Arc::new(client), issues));
     }
-    ensure!(
-        required.is_empty(),
-        "restore Telegram settings for referenced storages {:?} (empty name is global)",
-        required.keys()
-    );
+    // A retired store with only queued deletes can stay offline. Never
+    // route its messages through another bucket or the default client.
+    let mut stores = Stores::default();
+    for (name, usage) in required {
+        ensure!(
+            usage.reads.is_empty() && !usage.has_attempts,
+            "restore Telegram settings for referenced storage {name:?} (empty name is global)"
+        );
+        tracing::warn!(
+            storage = name,
+            id = usage.id,
+            "missing Telegram cleanup settings"
+        );
+        stores.offline.insert(usage.id, name);
+    }
     let ids = db
         .bind_stores(&identities, config.adopt_legacy_storage)
         .await?;
-    let mut stores = Stores::default();
-    for ((name, settings, client), id) in clients.into_iter().zip(ids) {
-        stores.insert(name, id, settings, client);
+    for ((name, settings, bot_id, client, issues), id) in clients.into_iter().zip(ids) {
+        stores.insert(name, id, bot_id, settings, client, issues);
     }
     Ok(stores)
+}
+
+async fn verify_protocols(
+    client: &mut TelegramClient,
+    check: &ChatCheck,
+    settings: &TelegramConfig,
+    usage: &StoreUsage,
+) -> Result<HashMap<TelegramBackend, BlockReason>> {
+    let other = match settings.backend {
+        TelegramBackend::BotApi => TelegramBackend::Grammers,
+        TelegramBackend::Grammers => TelegramBackend::BotApi,
+    };
+    let needs_delete = |backend| {
+        usage
+            .cleanup
+            .iter()
+            .copied()
+            .chain([settings.backend])
+            .any(|original| settings.delete_backend.resolve(original) == backend)
+    };
+    let mut issues = HashMap::new();
+    if needs_delete(settings.backend) && !check.can_delete {
+        issues.insert(settings.backend, BlockReason::PermissionDenied);
+    }
+    let read = usage.reads.contains(&other);
+    let delete = needs_delete(other);
+    if read || delete {
+        let verify = client.enable(settings, other, Some(check.bot_id));
+        let secondary = if read {
+            Some(
+                verify
+                    .await
+                    .with_context(|| format!("verify existing {other} blocks"))?,
+            )
+        } else {
+            // A secondary protocol needed only for cleanup must not stall startup.
+            tokio::time::timeout(Duration::from_secs(settings.timeout_secs.min(15)), verify)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        if delete {
+            match secondary {
+                Some(check) if check.can_delete => {}
+                Some(_) => {
+                    issues.insert(other, BlockReason::PermissionDenied);
+                }
+                None => {
+                    issues.insert(other, BlockReason::Unavailable);
+                }
+            }
+        }
+    }
+    Ok(issues)
 }

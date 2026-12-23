@@ -1,7 +1,7 @@
 use super::download::exact_range_stream;
-use super::{DownloadStream, UploadReader};
+use super::{DownloadStream, SentMessage, StoredDocument, UploadReader};
+use crate::block_store::{BlockReason, DeleteError, DeleteResult};
 use crate::config::TelegramConfig;
-use crate::model::{BlockRef, TelegramBackend};
 use anyhow::{Result, anyhow};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{Client, StatusCode};
@@ -26,24 +26,18 @@ pub struct BotApiClient {
 }
 
 #[derive(Clone, Debug)]
-pub struct UploadedDocument {
-    pub message_id: i64,
-    pub file_id: String,
-    pub file_unique_id: String,
-    pub file_size: i64,
-    pub message_date: i64,
-}
-
-#[derive(Clone, Debug)]
 pub struct ChatCheck {
     pub bot_id: i64,
     pub title: String,
     pub kind: String,
+    pub can_post: bool,
+    pub can_delete: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope<T> {
     ok: bool,
+    error_code: Option<u16>,
     result: Option<T>,
     description: Option<String>,
     parameters: Option<ApiParameters>,
@@ -77,19 +71,54 @@ fn retry_policy(error: &anyhow::Error, idempotent: bool) -> (bool, Option<Durati
     )
 }
 
-pub fn is_missing_message(error: &anyhow::Error) -> bool {
+fn delete_failure(error: &anyhow::Error, batch: bool) -> DeleteResult {
     let Some(failure) = error.downcast_ref::<TelegramFailure>() else {
-        return false;
+        return Err(DeleteError::Transient);
     };
+    let status = failure.status;
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(DeleteError::RateLimited(
+            failure.retry_after.map_or(30, |d| d.as_secs()),
+        ));
+    }
+    if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
+        return Err(DeleteError::Transient);
+    }
     let description = failure.description.to_ascii_lowercase();
-    failure.status == StatusCode::BAD_REQUEST
-        && description.contains("message")
-        && description.contains("not found")
+    let detail = description
+        .strip_prefix("bad request: ")
+        .unwrap_or(&description);
+    match (status, detail) {
+        (StatusCode::BAD_REQUEST, "message to delete not found") if !batch => Ok(()),
+        (
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND,
+            "method not found" | "unknown method",
+        ) if batch => Err(DeleteError::Split),
+        (
+            StatusCode::BAD_REQUEST,
+            "message to delete not found"
+            | "message identifier is not specified"
+            | "message_id_invalid"
+            | "message can't be deleted"
+            | "message can't be deleted for everyone",
+        ) => Err(if batch {
+            DeleteError::Split
+        } else {
+            DeleteError::Blocked(BlockReason::InvalidMessage)
+        }),
+        (StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED, _)
+        | (
+            StatusCode::BAD_REQUEST,
+            "not enough rights to delete messages" | "chat_admin_required",
+        ) => Err(DeleteError::Blocked(BlockReason::PermissionDenied)),
+        _ => Err(DeleteError::Blocked(BlockReason::Rejected)),
+    }
 }
 
 impl std::fmt::Display for TelegramFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Telegram {}: {}", self.status, self.description)
+        // A proxy can echo the request URL (including the token) in its reply.
+        write!(f, "Telegram request failed with {}", self.status)
     }
 }
 
@@ -115,13 +144,24 @@ struct ChatMember {
 #[derive(Debug, Deserialize)]
 struct Message {
     message_id: i64,
-    date: i64,
-    document: Option<Document>,
+    chat: Option<MessageChat>,
+    #[serde(default)]
+    date: serde_json::Value,
+    // Decode media only after recovering the message locator. A malformed
+    // document must not turn a known send into an unknown outcome.
+    document: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageChat {
+    id: i64,
 }
 
 #[derive(Debug, Deserialize)]
 struct Document {
+    #[serde(default)]
     file_id: String,
+    #[serde(default)]
     file_unique_id: String,
     file_size: Option<i64>,
 }
@@ -135,6 +175,7 @@ impl BotApiClient {
     pub fn new(config: &TelegramConfig) -> Result<Self> {
         let mut builder = Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .pool_max_idle_per_host(config.pool_size)
             .connect_timeout(Duration::from_secs(20));
         if let Some(proxy) = &config.proxy_url {
@@ -179,21 +220,6 @@ impl BotApiClient {
         if member.status != "administrator" && member.status != "creator" {
             return Err(anyhow!("bot must be an administrator of the storage chat"));
         }
-        if chat.kind == "channel" && !has_admin_permission(&member, member.can_post_messages) {
-            return Err(anyhow!(
-                "bot needs can_post_messages in the storage channel"
-            ));
-        }
-        if chat.kind == "supergroup" && !has_admin_permission(&member, member.can_delete_messages) {
-            return Err(anyhow!(
-                "bot needs can_delete_messages in the storage supergroup"
-            ));
-        }
-        if !has_admin_permission(&member, member.can_delete_messages) {
-            return Err(anyhow!(
-                "bot needs can_delete_messages for garbage collection"
-            ));
-        }
         if chat.message_auto_delete_time.unwrap_or(0) > 0 {
             return Err(anyhow!(
                 "storage chat has automatic message deletion enabled"
@@ -202,6 +228,9 @@ impl BotApiClient {
         Ok(ChatCheck {
             bot_id,
             title: chat.title,
+            can_post: chat.kind != "channel"
+                || has_admin_permission(&member, member.can_post_messages),
+            can_delete: has_admin_permission(&member, member.can_delete_messages),
             kind: chat.kind,
         })
     }
@@ -219,7 +248,7 @@ impl BotApiClient {
         reader: UploadReader,
         size: u64,
         filename: &str,
-    ) -> Result<UploadedDocument> {
+    ) -> Result<SentMessage> {
         let api_url = self.method_url("sendDocument");
         let progress = Arc::new(Notify::new());
         let signal = progress.clone();
@@ -252,28 +281,24 @@ impl BotApiClient {
                 _ = sleep(self.timeout) => return Err(anyhow!("Telegram upload stalled")),
             }
         };
-        let document = match message.document {
-            Some(document) => document,
-            None => {
-                if let Err(error) = self.delete_message(message.message_id).await {
-                    tracing::warn!(
-                        message_id = message.message_id,
-                        error = %error,
-                        "failed to delete Telegram message without a document"
-                    );
-                }
-                return Err(anyhow!("Telegram sendDocument returned no document"));
-            }
-        };
-        let file_size = document
-            .file_size
-            .unwrap_or_else(|| i64::try_from(size).unwrap_or(i64::MAX));
-        Ok(UploadedDocument {
+        if message.chat.is_some_and(|chat| chat.id != self.chat_id) {
+            return Err(anyhow!("Telegram returned a message from another chat"));
+        }
+        let document = message
+            .document
+            .and_then(|value| serde_json::from_value::<Document>(value).ok())
+            .filter(|d| !d.file_id.is_empty())
+            .map(|doc| StoredDocument {
+                document_id: None,
+                file_id: doc.file_id,
+                file_unique_id: doc.file_unique_id,
+                file_size: doc.file_size,
+            })
+            .ok_or_else(|| anyhow!("Telegram sendDocument returned no usable document"));
+        Ok(SentMessage {
             message_id: message.message_id,
-            file_id: document.file_id,
-            file_unique_id: document.file_unique_id,
-            file_size,
-            message_date: message.date,
+            message_date: message.date.as_i64().unwrap_or_default(),
+            document,
         })
     }
 
@@ -388,34 +413,30 @@ impl BotApiClient {
         Ok(exact_range_stream(source, skip, expected))
     }
 
-    pub async fn delete_message(&self, message_id: i64) -> Result<()> {
-        let _: bool = self
-            .call_post(
-                "deleteMessage",
-                &[
-                    ("chat_id", self.chat_id.to_string()),
-                    ("message_id", message_id.to_string()),
-                ],
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Deletes up to 100 messages per Bot API call; messages that no longer
-    /// exist are skipped silently by Telegram.
-    pub async fn delete_messages(&self, message_ids: &[i64]) -> Result<()> {
-        for chunk in message_ids.chunks(100) {
-            let _: bool = self
-                .call_post(
-                    "deleteMessages",
-                    &[
-                        ("chat_id", self.chat_id.to_string()),
-                        ("message_ids", serde_json::to_string(chunk)?),
-                    ],
-                )
-                .await?;
+    /// One attempt per batch. GC owns the durable retry schedule.
+    pub(super) async fn delete_messages(&self, ids: &[i64]) -> DeleteResult {
+        let (method, field, value) = match ids {
+            [id] => ("deleteMessage", "message_id", id.to_string()),
+            _ => (
+                "deleteMessages",
+                "message_ids",
+                serde_json::to_string(ids).expect("integer array"),
+            ),
+        };
+        let form = [("chat_id", self.chat_id.to_string()), (field, value)];
+        let response = self
+            .client
+            .post(self.method_url(method))
+            .timeout(self.timeout)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|_| DeleteError::Transient)?;
+        match self.decode::<bool>(response, method).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DeleteError::Blocked(BlockReason::Rejected)),
+            Err(error) => delete_failure(&error, ids.len() > 1),
         }
-        Ok(())
     }
 
     async fn call_get<T: DeserializeOwned>(
@@ -432,29 +453,6 @@ impl BotApiClient {
                 .collect();
             request = request.query(&query);
             let response = request.send().await?;
-            self.decode(response, method).await
-        })
-        .await
-    }
-
-    async fn call_post<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: &[(&str, String)],
-    ) -> Result<T> {
-        let url = self.method_url(method);
-        self.retry(method, true, || async {
-            let mut form: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-            for (key, value) in params {
-                form.insert(*key, value.as_str());
-            }
-            let response = self
-                .client
-                .post(&url)
-                .timeout(self.timeout)
-                .form(&form)
-                .send()
-                .await?;
             self.decode(response, method).await
         })
         .await
@@ -479,11 +477,24 @@ impl BotApiClient {
                     retry_after: None,
                 }));
             }
-            Err(error) => return Err(anyhow!("Telegram {method} invalid response: {error}")),
+            Err(error) => {
+                return Err(anyhow!(
+                    "Telegram {method} invalid response at line {}, column {}",
+                    error.line(),
+                    error.column()
+                ));
+            }
         };
         if !status.is_success() || !envelope.ok {
             let failure = TelegramFailure {
-                status,
+                status: if status.is_success() {
+                    envelope
+                        .error_code
+                        .and_then(|code| StatusCode::from_u16(code).ok())
+                        .unwrap_or(status)
+                } else {
+                    status
+                },
                 description: envelope
                     .description
                     .unwrap_or_else(|| "unknown Telegram error".to_string()),
@@ -559,27 +570,6 @@ fn has_admin_permission(member: &ChatMember, permission: Option<bool>) -> bool {
     member.status == "creator" || permission == Some(true)
 }
 
-impl From<UploadedDocument> for BlockRef {
-    fn from(document: UploadedDocument) -> Self {
-        Self {
-            id: 0,
-            ordinal: 0,
-            offset: 0,
-            size: document.file_size,
-            document_size: document.file_size,
-            document_offset: 0,
-            storage_id: 0,
-            chat_id: 0,
-            message_id: document.message_id,
-            backend: TelegramBackend::BotApi,
-            document_id: None,
-            file_id: document.file_id,
-            file_unique_id: document.file_unique_id,
-            message_date: document.message_date,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,8 +637,24 @@ mod tests {
             description: "Bad Request: message to delete not found".to_string(),
             retry_after: None,
         });
-        assert!(is_missing_message(&error));
-        assert!(!is_missing_message(&failure(StatusCode::BAD_REQUEST)));
+        assert_eq!(delete_failure(&error, false), Ok(()));
+        assert_eq!(delete_failure(&error, true), Err(DeleteError::Split));
+        assert_eq!(
+            delete_failure(&failure(StatusCode::BAD_REQUEST), false),
+            Err(DeleteError::Blocked(BlockReason::Rejected))
+        );
+        assert_eq!(
+            delete_failure(&failure(StatusCode::TOO_MANY_REQUESTS), true),
+            Err(DeleteError::RateLimited(3))
+        );
+        assert_eq!(
+            delete_failure(&failure(StatusCode::BAD_GATEWAY), true),
+            Err(DeleteError::Transient)
+        );
+        assert_eq!(
+            delete_failure(&failure(StatusCode::FORBIDDEN), true),
+            Err(DeleteError::Blocked(BlockReason::PermissionDenied))
+        );
     }
 
     #[tokio::test]
@@ -688,7 +694,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_a_message_when_send_document_has_no_document() -> Result<()> {
+    async fn reports_a_confirmed_message_with_unusable_media_to_the_catalog() -> Result<()> {
         async fn handler(
             State(deleted): State<Arc<AtomicUsize>>,
             request: Request<Body>,
@@ -731,12 +737,10 @@ mod tests {
             >(
                 Bytes::from_static(b"abc"),
             )])));
-        let error = client
-            .upload_stream(reader, 3, "test.bin")
-            .await
-            .expect_err("missing Telegram document should fail");
-        assert!(error.to_string().contains("no document"));
-        assert_eq!(deleted.load(Ordering::SeqCst), 1);
+        let sent = client.upload_stream(reader, 3, "test.bin").await?;
+        assert_eq!(sent.message_id, 7);
+        assert!(sent.document.is_err());
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }

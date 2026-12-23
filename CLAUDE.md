@@ -25,7 +25,7 @@ docker compose up -d --build
 docker compose -f compose.yaml -f compose.local-bot-api.yaml up -d --build   # with local Bot API server
 ```
 
-`inspect` skips Telegram verification. `serve` requires credentials or an explicit access policy. `src/config/file.rs` resolves TOML and per-bucket inheritance. See `config.example.toml` for the full list. Relative paths resolve from the file's directory.
+`inspect` and `gc --dry-run` read an offline snapshot. `gc retry` and `gc ack-deleted` take the catalog lock for local operator actions. `serve` requires credentials or an explicit access policy. `src/config/file.rs` resolves TOML and per-bucket inheritance. See `config.example.toml` for the full list. Relative paths resolve from the file's directory.
 
 ## Architecture
 
@@ -38,7 +38,7 @@ main.rs (CLI) → bootstrap::prepare() → s3/ (HTTP) → engine/ → { db/, tel
 - **`src/s3.rs` + `src/s3/`** — axum HTTP layer. `target.rs` parses the key and subresource. `route.rs` dispatches each supported method and resource pair. Access checks live in `s3/access.rs`, conditional reads in `s3/read.rs`. SigV4 verification lives in `src/auth.rs`, CORS in `s3/cors.rs` and XML in `s3/xml.rs`.
 - **`src/engine.rs` + `src/engine/`** — object operations and transfer admission. A plain PUT uses an internal upload with part number 0. The next catalog owner aborts incomplete plain PUTs and preserves resumable multipart uploads.
 - **`src/transfer/`** — bounded streaming. `upload/body.rs` validates, throttles and hashes request frames. Known-length uploads use 1 MiB pipes. Unknown-length uploads use anonymous, quota-reserved files per in-flight document. `db/read.rs` selects and pins only the required blocks. The S3 handler obtains the first nonempty chunk before emitting success headers.
-- **`src/telegram/`** — `TelegramClient` wraps two backends: `BotApiClient` (default, `bot_api.rs`) and grammers MTProto (`grammers.rs` + `session.rs`). Storage IDs and backends are recorded per block (`TelegramBackend` in `model.rs`), so switching backends must not break reads of existing blocks. `bootstrap` enables grammers when it is the configured backend *or* when the database already contains grammers blocks.
+- **`src/telegram/`** — `TelegramClient` wraps two backends: `BotApiClient` (default, `bot_api.rs`) and grammers MTProto (`grammers.rs` + `session.rs`). Storage IDs and backends are recorded per block (`TelegramBackend` in `model.rs`), so switching backends must not break reads of existing blocks. `bootstrap` verifies the active writer and all protocols needed by live blocks. A secondary protocol needed only for GC can fail independently. It must verify the same numeric bot and chat before use.
 - **`src/db.rs` + `src/db/`** — sqlx/SQLite (WAL mode). Migrations live in `migrations/` and are embedded via `sqlx::migrate!`; they are forward-only, and the baseline migration must adopt databases from older versions without data loss.
 - **`src/limits.rs`** — global transfer admission (`limits.max_active_transfers` → `503 SlowDown` + `Retry-After`), max object size (`413 EntityTooLarge`), and global upload/download byte-rate throttling.
 
@@ -46,7 +46,9 @@ Use `RequestError` for S3 failures. The HTTP layer maps typed errors to status c
 
 ### Cleanup / GC flow
 
-Catalog transactions decrement references and insert pending deletions into `gc_queue` atomically. A coalescing notification wakes one worker in `serve`. The worker skips live read leases, batches deletes by storage ID and backend, retries failures and marks expired Bot API blocks as orphans. Periodic maintenance bounds cleanup by `gc.limit`. A transfer retains its staged block guard until the catalog adopts the part. Unconfirmed sends remain in `telegram_upload_attempts`.
+The indexed `object_blocks` and `multipart_part_blocks` manifests own published and partial spans. `staging_upload_id` protects a confirmed upload until adoption. The `reclaimable_blocks` view excludes all three kinds of ownership. Deletion triggers insert into `gc_queue` on the last release. A part replacement checks for previously queued IDs before changing the old manifest.
+
+`serve` runs a single GC worker. It skips pinned reads and groups deletes by storage, chat and configured deletion protocol. Rate limits persist per bot. Permanent failures stay blocked for explicit recovery. Only GC performs remote deletion. Confirmed but unusable sends are queued, while unconfirmed sends remain in `telegram_upload_attempts`. New multipart uploads persist an expiry time at creation (24 hours by default). Active uploads hold leases against expiry. Receipts last seven days.
 
 ## Tests
 

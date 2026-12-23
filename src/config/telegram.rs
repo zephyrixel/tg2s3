@@ -8,6 +8,7 @@ pub(super) struct Telegram {
     bot_token: Option<String>,
     chat_id: Option<i64>,
     backend: Option<TelegramBackend>,
+    delete_backend: Option<DeleteBackend>,
     api_url: Option<String>,
     proxy_url: Option<String>,
     local_bot_api: Option<bool>,
@@ -29,11 +30,31 @@ struct Grammers {
     max_flood_wait_secs: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteBackend {
+    #[default]
+    Original,
+    BotApi,
+    Grammers,
+}
+
+impl DeleteBackend {
+    pub fn resolve(self, original: TelegramBackend) -> TelegramBackend {
+        match self {
+            Self::Original => original,
+            Self::BotApi => TelegramBackend::BotApi,
+            Self::Grammers => TelegramBackend::Grammers,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TelegramConfig {
     pub bot_token: String,
     pub chat_id: i64,
     pub backend: TelegramBackend,
+    pub delete_backend: DeleteBackend,
     pub api_url: String,
     pub proxy_url: Option<String>,
     pub local_bot_api: bool,
@@ -103,6 +124,10 @@ impl Telegram {
             bot_token: token.to_owned(),
             chat_id,
             backend,
+            delete_backend: self
+                .delete_backend
+                .or(parent.delete_backend)
+                .unwrap_or_default(),
             api_url: normalize_telegram_api_url(
                 self.api_url
                     .as_deref()
@@ -155,16 +180,21 @@ impl TelegramConfig {
             );
         }
         if self.backend == TelegramBackend::Grammers {
-            if self.grammers_api_id.is_none_or(|id| id <= 0) || self.grammers_api_hash.is_none() {
-                bail!(
-                    "grammers requires a positive telegram.grammers.api_id and telegram.grammers.api_hash"
-                );
-            }
-            if self.grammers_chat_username.is_some() == self.grammers_chat_access_hash.is_some() {
-                bail!(
-                    "configure exactly one of telegram.grammers.chat_username and telegram.grammers.chat_access_hash"
-                );
-            }
+            self.require_grammers()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_grammers(&self) -> Result<()> {
+        if self.grammers_api_id.is_none_or(|id| id <= 0) || self.grammers_api_hash.is_none() {
+            bail!(
+                "grammers requires a positive telegram.grammers.api_id and telegram.grammers.api_hash"
+            );
+        }
+        if self.grammers_chat_username.is_some() == self.grammers_chat_access_hash.is_some() {
+            bail!(
+                "configure exactly one of telegram.grammers.chat_username and telegram.grammers.chat_access_hash"
+            );
         }
         Ok(())
     }

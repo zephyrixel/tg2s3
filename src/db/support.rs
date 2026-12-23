@@ -117,7 +117,7 @@ pub(super) async fn queue_unattached(tx: &mut Transaction<'_, Sqlite>, ids: &[i6
     for batch in ids.chunks(ID_BATCH) {
         id_query(
             "INSERT OR IGNORE INTO gc_queue(block_id, next_attempt)
-                  SELECT id, unixepoch() FROM telegram_blocks WHERE ref_count = 0 AND id IN",
+                  SELECT id, unixepoch() FROM reclaimable_blocks WHERE id IN",
             batch,
         )
         .build()
@@ -151,15 +151,13 @@ pub(super) async fn insert_object_blocks(
     Ok(())
 }
 
-/// Deletes the object at `(bucket, key)` if it exists after checking
-/// `condition` against its ETag, decrementing its block references. Returns
-/// `None` when no such object exists.
+/// Cascades release spans. Callers only need to know whether to wake GC.
 pub(super) async fn remove_existing_object(
     tx: &mut Transaction<'_, Sqlite>,
     bucket: &str,
     key: &str,
     condition: &ObjectCondition,
-) -> Result<Option<usize>> {
+) -> Result<bool> {
     let old = sqlx::query("SELECT id, etag FROM objects WHERE bucket = ?1 AND object_key = ?2")
         .bind(bucket)
         .bind(key)
@@ -170,18 +168,14 @@ pub(super) async fn remove_existing_object(
         bail!(RequestError::PreconditionFailed);
     }
     let Some(row) = old else {
-        return Ok(None);
+        return Ok(false);
     };
     let object_id: i64 = row.get("id");
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM object_blocks WHERE object_id = ?1")
-        .bind(object_id)
-        .fetch_one(&mut **tx)
-        .await?;
     sqlx::query("DELETE FROM objects WHERE id = ?1")
         .bind(object_id)
         .execute(&mut **tx)
         .await?;
-    Ok(Some(count as usize))
+    Ok(true)
 }
 
 // A writer must not resurrect a block after GC has claimed it.

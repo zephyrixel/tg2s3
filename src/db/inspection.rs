@@ -1,4 +1,5 @@
-use super::{CatalogStats, Db, sidecar};
+use super::{CatalogStats, Db, gc::DUE_JOBS, sidecar};
+use crate::model::GarbageRecord;
 use anyhow::{Context, Result, bail};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -6,8 +7,23 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
 
-impl Db {
-    pub(crate) async fn inspect(path: &Path) -> Result<CatalogStats> {
+/// A read-only view retains the shared catalog lock and any private WAL
+/// copy until the last query finishes. Opening it never runs migrations.
+pub struct CatalogSnapshot {
+    pool: SqlitePool,
+    _owner: Option<File>,
+    _snapshot: Option<tempfile::TempDir>,
+}
+
+pub struct BlockedPage<'a> {
+    pub storage_id: Option<i64>,
+    pub reason: Option<&'a str>,
+    pub after: i64,
+    pub limit: usize,
+}
+
+impl CatalogSnapshot {
+    pub async fn open(path: &Path) -> Result<Self> {
         let path = path
             .canonicalize()
             .with_context(|| format!("open existing SQLite catalog {}", path.display()))?;
@@ -22,30 +38,71 @@ impl Db {
         // Keep the handle through the copy. SQLite's last connection may
         // finish checkpointing and unlink the WAL during pool shutdown.
         let wal = optional_sidecar(&path, "-wal")?;
-        let snapshot;
         let options = SqliteConnectOptions::new().read_only(true);
-        let options = if let Some(wal) = wal
+        let (options, snapshot) = if let Some(wal) = wal
             && wal.metadata()?.len() > 0
         {
-            snapshot = tempfile::tempdir()?;
+            let snapshot = tempfile::tempdir()?;
             let copy = snapshot.path().join("catalog.sqlite3");
             tokio::fs::copy(&path, &copy).await?;
             let mut log = tokio::fs::File::create(sidecar(&copy, "-wal")).await?;
             tokio::io::copy(&mut tokio::fs::File::from_std(wal), &mut log).await?;
-            options.filename(copy)
+            log.sync_all().await?;
+            (options.filename(copy), Some(snapshot))
         } else {
-            options.filename(path).immutable(true)
+            (options.filename(path).immutable(true), None)
         };
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await?;
-        check_integrity(&pool).await?;
-        let stats = catalog_stats(&pool).await?;
-        pool.close().await;
-        Ok(stats)
+        Ok(Self {
+            pool,
+            _owner: owner,
+            _snapshot: snapshot,
+        })
     }
 
+    pub async fn stats(&self) -> Result<CatalogStats> {
+        check_integrity(&self.pool).await?;
+        catalog_stats(&self.pool).await
+    }
+
+    pub async fn blocked(&self, page: BlockedPage<'_>) -> Result<Vec<GarbageRecord>> {
+        Ok(sqlx::query_as(
+            "SELECT q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend,
+                    b.message_date, q.attempts, q.reason
+             FROM gc_queue q JOIN telegram_blocks b ON b.id = q.block_id
+             WHERE q.state = 'blocked' AND q.block_id > ?1
+               AND (?2 IS NULL OR b.storage_id = ?2) AND (?3 IS NULL OR q.reason = ?3)
+             ORDER BY q.block_id LIMIT ?4",
+        )
+        .bind(page.after)
+        .bind(page.storage_id)
+        .bind(page.reason)
+        .bind(i64::try_from(page.limit)?)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn due(&self, now: i64, limit: usize) -> Result<Vec<GarbageRecord>> {
+        Ok(sqlx::query_as(DUE_JOBS)
+            .bind(now)
+            .bind(i64::try_from(limit)?)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub(crate) async fn bindings(&self) -> Result<Vec<(i64, String, i64)>> {
+        Ok(
+            sqlx::query_as("SELECT id, name, chat_id FROM telegram_storage_binding")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+}
+
+impl Db {
     pub(crate) async fn verify_integrity(&self) -> Result<()> {
         check_integrity(&self.pool).await
     }
@@ -70,15 +127,33 @@ async fn check_integrity(pool: &SqlitePool) -> Result<()> {
     if result != "ok" {
         bail!("SQLite integrity check failed: {result}");
     }
+    if sqlx::query("PRAGMA foreign_key_check")
+        .fetch_optional(pool)
+        .await?
+        .is_some()
+    {
+        bail!("SQLite foreign key check failed");
+    }
     Ok(())
 }
 
 async fn catalog_stats(pool: &SqlitePool) -> Result<CatalogStats> {
+    // The basic summary also works on a pre-upgrade catalog. Count the
+    // symmetric difference between queued and actually unowned blocks.
     Ok(sqlx::query_as(
-            "SELECT (SELECT count(*) FROM buckets) AS buckets,
-                    (SELECT count(*) FROM telegram_upload_attempts WHERE state = 'unknown') AS unknown_upload_attempts,
-                    (SELECT count(*) FROM gc_queue WHERE state = 'pending') AS gc_pending,
-                    (SELECT count(*) FROM gc_queue WHERE state = 'orphan') AS gc_orphans,
-                    (SELECT min(next_attempt) FROM gc_queue WHERE state = 'pending') AS gc_next_attempt"
-        ).fetch_one(pool).await?)
+        "SELECT (SELECT count(*) FROM buckets) AS buckets,
+                (SELECT count(*) FROM telegram_upload_attempts WHERE state = 'unknown') AS unknown_upload_attempts,
+                (SELECT count(*) FROM gc_queue WHERE state = 'pending') AS gc_pending,
+                (SELECT count(*) FROM gc_queue WHERE state IN ('blocked', 'orphan')) AS gc_blocked,
+                (SELECT count(*) FROM telegram_blocks b
+                 WHERE EXISTS(SELECT 1 FROM gc_queue WHERE block_id = b.id)
+                    <> (b.staging_upload_id IS NULL
+                        AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = b.id)
+                        AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id))
+                    OR (b.staging_upload_id IS NOT NULL AND
+                        (b.state <> 'staged' OR NOT EXISTS(
+                            SELECT 1 FROM multipart_uploads WHERE upload_id = b.staging_upload_id
+                        )))) AS reference_anomalies,
+                (SELECT min(next_attempt) FROM gc_queue WHERE state = 'pending') AS gc_next_attempt"
+    ).fetch_one(pool).await?)
 }

@@ -1,11 +1,19 @@
 use crate::model::GarbageRecord;
 use anyhow::Result;
 use futures_util::TryStreamExt;
-use sqlx::Row;
-use sqlx::sqlite::SqliteRow;
+use sqlx::types::Json;
 
 use super::Db;
-use super::support::{ID_BATCH, id_query, parse_backend, queue_unattached};
+use super::support::{ID_BATCH, id_query, queue_unattached};
+
+pub(super) const DUE_JOBS: &str =
+    "SELECT q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend,
+            b.message_date, q.attempts, q.reason
+     FROM gc_queue q JOIN reclaimable_blocks b ON b.id = q.block_id
+     LEFT JOIN telegram_storage_binding s ON s.id = b.storage_id
+     LEFT JOIN gc_bot_limits l ON l.bot_id = s.bot_id
+     WHERE q.state = 'pending' AND q.next_attempt <= ?1 AND coalesce(l.retry_at, 0) <= ?1
+     ORDER BY q.next_attempt, q.block_id LIMIT ?2";
 
 impl Db {
     pub(crate) async fn gc_notified(&self) {
@@ -16,50 +24,54 @@ impl Db {
         self.gc_ready.notify_one();
     }
 
-    pub(super) fn released(&self, count: usize) {
-        if count != 0 {
+    pub(super) fn released(&self, released: bool) {
+        if released {
             self.wake_gc();
         }
     }
 
     pub async fn gc_candidates(&self, timestamp: i64, limit: usize) -> Result<Vec<GarbageRecord>> {
+        Ok(self.select_gc(timestamp, limit).await?.0)
+    }
+
+    pub(crate) async fn select_gc(
+        &self,
+        timestamp: i64,
+        limit: usize,
+    ) -> Result<(Vec<GarbageRecord>, usize)> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
-        // Skip busy blocks as rows arrive instead of materializing the union
-        // of every live reader or allocating one row per pinned ID.
-        let mut rows = sqlx::query(
-            "SELECT q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend, b.document_id,
-                    b.file_id, b.file_unique_id, b.message_date,
-                    q.attempts, q.next_attempt, q.last_error
-             FROM gc_queue q JOIN telegram_blocks b ON b.id = q.block_id
-             WHERE q.state = 'pending' AND b.ref_count = 0 AND q.next_attempt <= ?1
-               AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = b.id)
-               AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id)
-             ORDER BY q.next_attempt, q.block_id",
-        )
-        .bind(timestamp)
-        .fetch(&self.pool);
+        // Stream past busy rows without materializing a union of all live pins.
+        let mut rows = sqlx::query_as::<_, GarbageRecord>(DUE_JOBS)
+            .bind(timestamp)
+            .bind(-1_i64)
+            .fetch(&self.pool);
+        let mut skipped = 0;
         let mut candidates = Vec::new();
         let mut row = rows.try_next().await?;
         if row.is_none() {
-            return Ok(candidates);
+            return Ok((candidates, skipped));
         }
         // The first row fixes the SQLite snapshot. Readers that start later
         // cannot see these unreferenced blocks. Only wait for readers already
         // opening a snapshot to register, then let new reads proceed.
         let pins = self.reads.active().await;
         while let Some(candidate) = row {
-            let id: i64 = candidate.get("block_id");
-            if !pins.iter().any(|pin| pin.contains(&id)) {
-                candidates.push(garbage_from_row(candidate)?);
+            if pins
+                .iter()
+                .any(|pin| pin.defers(candidate.block_id, &self.gc_ready))
+            {
+                skipped += 1;
+            } else {
+                candidates.push(candidate);
                 if candidates.len() == limit {
                     break;
                 }
             }
             row = rows.try_next().await?;
         }
-        Ok(candidates)
+        Ok((candidates, skipped))
     }
 
     pub async fn gc_success(&self, block_id: i64) -> Result<()> {
@@ -69,62 +81,76 @@ impl Db {
     pub(crate) async fn gc_success_batch(&self, ids: &[i64]) -> Result<()> {
         for batch in ids.chunks(ID_BATCH) {
             id_query(
-                "DELETE FROM telegram_blocks WHERE ref_count = 0
-                 AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = telegram_blocks.id)
-                 AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = telegram_blocks.id)
-                 AND id IN", batch,
-            ).build().execute(&self.pool).await?;
-        }
-        Ok(())
-    }
-
-    pub async fn gc_failure(&self, block_id: i64, error: &str, next_attempt: i64) -> Result<()> {
-        sqlx::query(
-            "UPDATE gc_queue SET attempts = attempts + 1, last_error = ?2, next_attempt = ?3
-             WHERE block_id = ?1",
-        )
-        .bind(block_id)
-        .bind(error)
-        .bind(next_attempt)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn gc_orphan(&self, block_id: i64, error: &str) -> Result<()> {
-        sqlx::query("UPDATE gc_queue SET state = 'orphan', last_error = ?2 WHERE block_id = ?1")
-            .bind(block_id)
-            .bind(error)
+                "DELETE FROM telegram_blocks WHERE id IN (
+                     SELECT b.id FROM reclaimable_blocks b JOIN gc_queue q ON q.block_id = b.id
+                     WHERE q.state = 'pending' AND b.id IN",
+                batch,
+            )
+            .push(")")
+            .build()
             .execute(&self.pool)
             .await?;
+        }
         Ok(())
     }
 
-    pub(crate) async fn expire_uploads(&self, before: i64, limit: usize) -> Result<usize> {
+    pub(crate) async fn gc_block(&self, ids: &[i64], reason: &str) -> Result<()> {
         sqlx::query(
-            "DELETE FROM multipart_receipts WHERE upload_id IN (
-            SELECT upload_id FROM multipart_receipts WHERE completed_at < ?1
-            ORDER BY completed_at LIMIT ?2)",
+            "UPDATE gc_queue SET state = 'blocked', reason = ?1, last_error = ?1
+             WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each(?2))",
         )
-        .bind(before)
-        .bind(limit as i64)
+        .bind(reason)
+        .bind(Json(ids))
         .execute(&self.pool)
         .await?;
-        let ids = sqlx::query(
-            "SELECT upload_id FROM multipart_uploads WHERE created_at < ?1
-            ORDER BY created_at LIMIT ?2",
-        )
-        .bind(before)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut count = 0;
-        for row in ids {
-            if self.abort_upload(row.get("upload_id")).await? {
-                count += 1;
-            }
+        Ok(())
+    }
+
+    pub(crate) async fn gc_retry(
+        &self,
+        ids: &[i64],
+        now: i64,
+        flood: Option<(i64, i64)>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if let Some((bot, retry_at)) = flood {
+            sqlx::query(
+                "INSERT INTO gc_bot_limits(bot_id, retry_at) VALUES(?1, ?2)
+                 ON CONFLICT(bot_id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)",
+            )
+            .bind(bot)
+            .bind(retry_at)
+            .execute(&mut *tx)
+            .await?;
         }
-        Ok(count)
+        // Each job keeps its own backoff even in a mixed batch.
+        sqlx::query(
+            "UPDATE gc_queue SET attempts = attempts + 1, reason = ?1, last_error = ?1,
+               next_attempt = coalesce(?2, ?3 + min(3600, 30 << min(attempts, 7)))
+             WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each(?4))",
+        )
+        .bind(if flood.is_some() {
+            "rate_limited"
+        } else {
+            "transient"
+        })
+        .bind(flood.map(|(_, retry_at)| retry_at))
+        .bind(now)
+        .bind(Json(ids))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn next_gc_retry(&self, now: i64) -> Result<Option<i64>> {
+        // Ignore already due rows (e.g. a pinned download) to avoid a busy loop.
+        Ok(sqlx::query_scalar(
+            "SELECT min(due) FROM (
+               SELECT min(next_attempt) AS due FROM gc_queue WHERE state = 'pending' AND next_attempt > ?1
+               UNION ALL SELECT min(retry_at) FROM gc_bot_limits WHERE retry_at > ?1
+             )",
+        ).bind(now).fetch_one(&self.pool).await?)
     }
 
     /// Only blocks still belonging to this failed transfer may be released.
@@ -134,11 +160,12 @@ impl Db {
         let mut released = 0;
         for batch in ids.chunks(ID_BATCH) {
             let owned = id_query(
-                "SELECT id FROM telegram_blocks WHERE state = 'staged' AND id IN",
+                "UPDATE telegram_blocks SET staging_upload_id = NULL WHERE state = 'staged' AND id IN",
                 batch,
             )
             .push(" AND staging_upload_id = ")
             .push_bind(upload_id)
+            .push(" RETURNING id")
             .build_query_scalar::<i64>()
             .fetch_all(&mut *tx)
             .await?;
@@ -146,7 +173,7 @@ impl Db {
             released += owned.len();
         }
         tx.commit().await?;
-        self.released(released);
+        self.released(released != 0);
         Ok(())
     }
 
@@ -180,13 +207,14 @@ impl Db {
     pub(crate) async fn queue_stale_blocks(&self, before: i64, limit: usize) -> Result<usize> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let ids = sqlx::query_scalar::<_, i64>(
-            "SELECT b.id FROM telegram_blocks b
+            "UPDATE telegram_blocks SET staging_upload_id = NULL WHERE id IN (
+             SELECT b.id FROM telegram_blocks b
              WHERE b.state = 'staged' AND b.created_at < ?1
                AND NOT EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = b.staging_upload_id)
                AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id)
                AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = b.id)
                AND NOT EXISTS(SELECT 1 FROM gc_queue WHERE block_id = b.id)
-             ORDER BY b.created_at, b.id LIMIT ?2",
+             ORDER BY b.created_at, b.id LIMIT ?2) RETURNING id",
         )
         .bind(before)
         .bind(i64::try_from(limit)?)
@@ -194,25 +222,7 @@ impl Db {
         .await?;
         queue_unattached(&mut tx, &ids).await?;
         tx.commit().await?;
-        self.released(ids.len());
+        self.released(!ids.is_empty());
         Ok(ids.len())
     }
-}
-
-fn garbage_from_row(row: SqliteRow) -> Result<GarbageRecord> {
-    let backend = parse_backend(row.get("backend"))?;
-    Ok(GarbageRecord {
-        block_id: row.get("block_id"),
-        storage_id: row.get("storage_id"),
-        chat_id: row.get("chat_id"),
-        message_id: row.get("message_id"),
-        backend,
-        document_id: row.get("document_id"),
-        file_id: row.get("file_id"),
-        file_unique_id: row.get("file_unique_id"),
-        message_date: row.get("message_date"),
-        attempts: row.get("attempts"),
-        next_attempt: row.get("next_attempt"),
-        last_error: row.get("last_error"),
-    })
 }

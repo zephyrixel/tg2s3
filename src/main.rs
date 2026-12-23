@@ -1,8 +1,11 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tg2s3::bootstrap;
-use tg2s3::config::Config;
+use tg2s3::config::{Config, MAX_GC_LIMIT};
+use tg2s3::db::{BlockedPage, CatalogSnapshot, Recovery};
+use tg2s3::engine::StorageInspection;
+use tg2s3::model::{GarbageRecord, MessageLocator};
 use tg2s3::s3;
 use tracing_subscriber::EnvFilter;
 
@@ -28,10 +31,50 @@ enum Command {
     Serve,
     #[command(alias = "check")]
     Doctor,
-    Inspect,
+    /// Inspect a stopped catalog without migration, recovery or Telegram access.
+    Inspect {
+        /// List blocked messages in ascending block ID order.
+        #[arg(long)]
+        blocked: bool,
+        #[arg(long, requires = "blocked")]
+        storage_id: Option<i64>,
+        #[arg(long, requires = "blocked")]
+        reason: Option<String>,
+        /// Resume after this block ID.
+        #[arg(long, requires = "blocked")]
+        after: Option<i64>,
+        #[arg(long, requires = "blocked")]
+        limit: Option<usize>,
+    },
+    /// Collect unreferenced messages or manage the local queue.
     Gc {
+        /// Preview due jobs and configured routes offline.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         limit: Option<usize>,
+        #[command(subcommand)]
+        action: Option<GcAction>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GcAction {
+    /// Requeue blocked jobs matching both filters, without deleting messages.
+    Retry {
+        #[arg(long)]
+        storage_id: i64,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Forget a queued message you have verified was already deleted remotely.
+    AckDeleted {
+        #[arg(long)]
+        storage_id: i64,
+        #[arg(long, allow_negative_numbers = true)]
+        chat_id: i64,
+        #[arg(long)]
+        message_id: i64,
     },
 }
 
@@ -40,50 +83,126 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut config = Config::load(&cli.config)?;
     config.adopt_legacy_storage = cli.adopt_legacy_storage;
-    if !matches!(cli.command, Command::Inspect) {
-        config.require_telegram()?;
-    }
-    if matches!(cli.command, Command::Serve) {
-        config.require_access()?;
-    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_new(&config.log)?)
         .with_target(false)
         .init();
     match cli.command {
         Command::Serve => serve(config).await,
-        Command::Init | Command::Doctor | Command::Inspect => {
+        Command::Init | Command::Doctor => {
             let path = config.db_path.clone();
-            let inspection = if matches!(cli.command, Command::Inspect) {
-                bootstrap::inspect(&config).await?
+            let engine = bootstrap::prepare(config).await?;
+            let inspection = engine.inspect().await?;
+            print_inspection(&inspection);
+            if matches!(cli.command, Command::Doctor) {
+                engine.check_cleanup()?;
+                ensure!(
+                    inspection.catalog.reference_anomalies == 0,
+                    "GC queue and block references disagree"
+                );
             } else {
-                bootstrap::prepare(config).await?.inspect().await?
-            };
-            let stats = inspection.catalog;
-            if matches!(cli.command, Command::Init) {
                 println!("initialized database: {}", path.display());
-            } else if matches!(cli.command, Command::Inspect) {
-                println!("database ready");
             }
-            println!("SQLite integrity: ok");
-            println!("buckets: {}", stats.buckets);
-            println!(
-                "Telegram upload attempts with unknown outcome: {}",
-                stats.unknown_upload_attempts
-            );
-            println!("pending GC blocks: {}", stats.gc_pending);
-            println!("orphaned GC blocks: {}", stats.gc_orphans);
-            if let Some(due) = stats.gc_next_attempt {
-                println!("earliest pending GC attempt (Unix seconds): {due}");
-            }
-            println!("upload spool bytes: {}", inspection.spool_bytes);
             Ok(())
         }
-        Command::Gc { limit } => gc(config, limit).await,
+        Command::Inspect {
+            blocked,
+            storage_id,
+            reason,
+            after,
+            limit,
+        } => {
+            let limit = checked_limit(limit, &config)?;
+            let snapshot = CatalogSnapshot::open(&config.db_path).await?;
+            if blocked {
+                let page = BlockedPage {
+                    storage_id,
+                    reason: reason.as_deref(),
+                    after: after.unwrap_or(0),
+                    limit,
+                };
+                for job in snapshot.blocked(page).await? {
+                    print_job(
+                        &job,
+                        &format!("reason={}", job.reason.as_deref().unwrap_or("unknown")),
+                    );
+                }
+            } else {
+                print_inspection(&bootstrap::inspect(&config, &snapshot).await?);
+            }
+            Ok(())
+        }
+        Command::Gc {
+            action: Some(action),
+            dry_run,
+            limit,
+        } => {
+            ensure!(
+                !dry_run && limit.is_none(),
+                "--dry-run and --limit are for gc without a subcommand"
+            );
+            let recovery = match action {
+                GcAction::Retry { storage_id, reason } => Recovery::Retry { storage_id, reason },
+                GcAction::AckDeleted {
+                    storage_id,
+                    chat_id,
+                    message_id,
+                } => Recovery::AckDeleted(MessageLocator {
+                    storage_id,
+                    chat_id,
+                    message_id,
+                }),
+            };
+            let count = recovery.apply(&config.db_path).await?;
+            println!("local GC records updated: {count}");
+            Ok(())
+        }
+        Command::Gc { limit, dry_run, .. } => gc(config, limit, dry_run).await,
     }
 }
 
+fn checked_limit(limit: Option<usize>, config: &Config) -> Result<usize> {
+    let limit = limit.unwrap_or(config.gc_limit);
+    ensure!(
+        (1..=MAX_GC_LIMIT).contains(&limit),
+        "limit must be between 1 and {MAX_GC_LIMIT}"
+    );
+    Ok(limit)
+}
+
+fn print_inspection(inspection: &StorageInspection) {
+    let stats = &inspection.catalog;
+    println!("SQLite integrity and foreign keys: ok");
+    println!("buckets: {}", stats.buckets);
+    println!(
+        "Telegram upload attempts with unknown outcome: {}",
+        stats.unknown_upload_attempts
+    );
+    println!("pending GC blocks: {}", stats.gc_pending);
+    println!("blocked GC blocks: {}", stats.gc_blocked);
+    println!("GC reference anomalies: {}", stats.reference_anomalies);
+    if let Some(due) = stats.gc_next_attempt {
+        println!("earliest pending GC attempt (Unix seconds): {due}");
+    }
+    println!("upload spool bytes: {}", inspection.spool_bytes);
+}
+
+fn print_job(job: &GarbageRecord, status: &str) {
+    println!(
+        "block_id={} storage_id={} chat_id={} message_id={} original={} message_date={} attempts={} {}",
+        job.block_id,
+        job.message.storage_id,
+        job.message.chat_id,
+        job.message.message_id,
+        job.backend,
+        job.message_date,
+        job.attempts,
+        status
+    );
+}
+
 async fn serve(config: Config) -> Result<()> {
+    config.require_access()?;
     let listen = config.listen;
     let engine = bootstrap::prepare(config).await?;
     let app = s3::router(engine.clone());
@@ -96,11 +215,26 @@ async fn serve(config: Config) -> Result<()> {
     Ok(())
 }
 
-async fn gc(config: Config, limit: Option<usize>) -> Result<()> {
-    let limit = limit.unwrap_or(config.gc_limit);
-    let engine = bootstrap::prepare(config).await?;
-    let processed = engine.run_gc(limit).await?;
-    println!("processed {processed} garbage records");
+async fn gc(config: Config, limit: Option<usize>, dry_run: bool) -> Result<()> {
+    let limit = checked_limit(limit, &config)?;
+    if dry_run {
+        let jobs = bootstrap::preview_gc(&config, limit).await?;
+        println!("due GC candidates: {}", jobs.len());
+        for (job, action) in jobs {
+            print_job(&job, &action);
+        }
+        return Ok(());
+    }
+    let report = bootstrap::prepare(config).await?.run_gc(limit).await?;
+    println!(
+        "completed={} retried={} blocked={} skipped={} expired_uploads={} queued={}",
+        report.completed,
+        report.retried,
+        report.blocked,
+        report.skipped,
+        report.expired_uploads,
+        report.queued
+    );
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 use super::Db;
-use super::support::now;
+use super::support::{now, queue_unattached};
 use crate::model::{BlockRef, TelegramBackend};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
@@ -62,16 +62,55 @@ impl Db {
         .ok_or_else(|| {
             anyhow!("Telegram block acknowledgment does not match its upload attempt")
         })?;
-        let block_id = insert_staged_block(&mut tx, block, Some(&owner)).await?;
+        // An explicit Abort or Complete may have won while Telegram was sending.
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = ?1)",
+        )
+        .bind(&owner)
+        .fetch_one(&mut *tx)
+        .await?;
+        let block_id = insert_staged_block(&mut tx, block, live.then_some(&owner)).await?;
+        if !live {
+            queue_unattached(&mut tx, &[block_id]).await?;
+            tx.commit().await?;
+            self.wake_gc();
+            bail!(RequestError::NoSuchUpload);
+        }
         tx.commit().await?;
         Ok(block_id)
     }
 
-    pub(crate) async fn forget_deleted_attempt(&self, id: &str) -> Result<()> {
+    /// A confirmed send with no usable document can only be a GC target.
+    /// Keep its message locator and never publish a read span for it.
+    pub(crate) async fn reject_block_attempt(
+        &self,
+        id: &str,
+        message_id: i64,
+        date: i64,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let Some(block_id) = sqlx::query_scalar(
+            "INSERT INTO telegram_blocks
+             (storage_id, chat_id, backend, message_id, message_date, file_id, size, created_at)
+             SELECT storage_id, chat_id, backend, ?2, ?3, '', size, unixepoch()
+             FROM telegram_upload_attempts WHERE attempt_id = ?1 RETURNING id",
+        )
+        .bind(id)
+        .bind(message_id)
+        .bind(date)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            // An abort that won the race already queued the confirmed send.
+            return Ok(());
+        };
+        queue_unattached(&mut tx, &[block_id]).await?;
         sqlx::query("DELETE FROM telegram_upload_attempts WHERE attempt_id = ?1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        self.wake_gc();
         Ok(())
     }
 
@@ -97,8 +136,8 @@ async fn insert_staged_block(
     Ok(sqlx::query_scalar(
         "INSERT INTO telegram_blocks
          (chat_id, message_id, backend, document_id, file_id, file_unique_id, size, message_date,
-          ref_count, state, created_at, staging_upload_id, storage_id)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 'staged', ?9, ?10, ?11) RETURNING id",
+          state, created_at, staging_upload_id, storage_id)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'staged', ?9, ?10, ?11) RETURNING id",
     )
     .bind(block.chat_id)
     .bind(block.message_id)

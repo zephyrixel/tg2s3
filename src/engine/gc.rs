@@ -1,35 +1,65 @@
 use super::{Engine, now};
+use crate::block_store::{BlockReason, DeleteError, Store};
 use crate::config::MAX_GC_LIMIT;
 use crate::model::{GarbageRecord, TelegramBackend};
-use anyhow::{Result, bail};
-use std::collections::HashMap;
+use anyhow::{Result, ensure};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{MissedTickBehavior, interval, sleep};
+
+const BATCH_SIZE: usize = 100;
+
+#[derive(Debug, Default)]
+pub struct GcReport {
+    /// Includes messages Telegram reports as already absent.
+    pub completed: usize,
+    pub blocked: usize,
+    pub retried: usize,
+    pub skipped: usize,
+    pub expired_uploads: usize,
+    pub queued: usize,
+}
+
+impl GcReport {
+    fn processed(&self) -> usize {
+        self.completed + self.retried + self.blocked
+    }
+}
 
 impl Engine {
-    /// A single worker serves both periodic maintenance and coalesced wakeups.
-    /// The durable queue holds the work, so a slow backend never accumulates
-    /// tasks or block manifests in memory.
+    /// One worker wakes on release, on the next durable retry or on the
+    /// maintenance timer. No SQLite transaction spans a Telegram request.
     pub async fn run_background_gc(self) {
         let mut timer = interval(Duration::from_secs(self.config.gc_interval));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let limit = self.config.gc_limit;
+        // A retry can become due during a long network call. Schedule from
+        // the start of the previous pass, ignoring pins already seen there.
+        let mut scanned_through = now();
         loop {
+            let retry = match self.db.next_gc_retry(scanned_through).await {
+                Ok(next) => next,
+                Err(error) => {
+                    tracing::error!(%error, "could not schedule next GC retry");
+                    None
+                }
+            };
+            let wait = retry.map_or(0, |at| (at - now()).max(0) as u64);
             let maintenance = tokio::select! {
                 _ = timer.tick() => true,
                 _ = self.db.gc_notified() => false,
+                _ = sleep(Duration::from_secs(wait)), if retry.is_some() => false,
             };
+            scanned_through = now();
             match self.collect(limit, maintenance).await {
-                Ok(processed) if processed > 0 => {
-                    tracing::info!(
-                        processed,
-                        "background Telegram garbage collection completed"
-                    );
-                    if processed == limit {
+                Ok(report) => {
+                    if report.processed() > 0 || report.queued > 0 || report.expired_uploads > 0 {
+                        tracing::info!(?report, "background Telegram garbage collection completed");
+                    }
+                    if report.processed() > 0 && report.processed() + report.skipped >= limit {
                         self.db.wake_gc();
                     }
                 }
-                Ok(_) => {}
                 Err(error) => {
                     tracing::error!(%error, "background Telegram garbage collection failed")
                 }
@@ -37,16 +67,17 @@ impl Engine {
         }
     }
 
-    pub async fn run_gc(&self, limit: usize) -> Result<usize> {
-        if limit == 0 || limit > MAX_GC_LIMIT {
-            bail!("GC limit must be between 1 and {MAX_GC_LIMIT}");
-        }
+    pub async fn run_gc(&self, limit: usize) -> Result<GcReport> {
+        ensure!(
+            (1..=MAX_GC_LIMIT).contains(&limit),
+            "GC limit must be between 1 and {MAX_GC_LIMIT}"
+        );
         self.collect(limit, true).await
     }
 
-    async fn collect(&self, limit: usize, maintenance: bool) -> Result<usize> {
+    async fn collect(&self, limit: usize, maintenance: bool) -> Result<GcReport> {
         let _gc_guard = self.gc_lock.lock().await;
-        let timestamp = now();
+        let mut report = GcReport::default();
         if maintenance {
             if self.limits.spool.has_retained_files() {
                 match crate::transfer::cleanup_stale_spools(&self.config.data_dir).await {
@@ -54,153 +85,125 @@ impl Engine {
                     Err(error) => tracing::warn!(%error, "could not recheck legacy upload spools"),
                 }
             }
-            self.db
-                .expire_uploads(timestamp - 7 * 24 * 3600, limit)
-                .await?;
+            let timestamp = now();
+            report.expired_uploads = self.db.expire_uploads(timestamp, limit).await?;
+            report.queued = self.db.queue_stale_blocks(timestamp - 3600, limit).await?;
         }
-        // Advance the durable queue before discovering new work; otherwise
-        // a full stale batch can repeatedly consume the entire GC budget.
-        let candidates = self.db.gc_candidates(timestamp, limit).await?;
-        let mut processed = self.process_gc_candidates(candidates, timestamp).await?;
-        let remaining = limit.saturating_sub(processed);
-        if maintenance && remaining > 0 {
-            processed += self
-                .db
-                .queue_stale_blocks(timestamp - 3600, remaining)
-                .await?;
-        }
-        Ok(processed)
-    }
-
-    /// Marks expired Bot API candidates as orphans, then deletes the rest in
-    /// per-backend batches, falling back to per-message deletion when a batch
-    /// call fails (for example against an older local Bot API server).
-    async fn process_gc_candidates(
-        &self,
-        candidates: Vec<GarbageRecord>,
-        timestamp: i64,
-    ) -> Result<usize> {
-        let mut processed = 0;
+        let timestamp = now();
+        let (jobs, skipped) = self.db.select_gc(timestamp, limit).await?;
+        report.skipped = skipped;
         let mut groups = HashMap::<_, Vec<GarbageRecord>>::new();
-        for candidate in candidates {
-            if let Err(error) = self
-                .stores
-                .client(candidate.storage_id)?
-                .ensure_storage_chat(candidate.chat_id)
-            {
-                self.db
-                    .gc_failure(candidate.block_id, &error.to_string(), timestamp + 300)
-                    .await?;
-                processed += 1;
-                continue;
+        let mut blocked = HashMap::<_, Vec<i64>>::new();
+        for job in jobs {
+            let storage = job.message.storage_id;
+            match self.stores.deletion_route(&job, timestamp) {
+                Ok(backend) => {
+                    groups.entry((storage, backend)).or_default().push(job);
+                }
+                Err(reason) => {
+                    blocked
+                        .entry(reason.as_str())
+                        .or_default()
+                        .push(job.block_id);
+                }
             }
-            if bot_api_delete_window_expired(candidate.backend, candidate.message_date, timestamp) {
-                self.db
-                    .gc_orphan(candidate.block_id, "Telegram deleteMessage 48 hour limit")
-                    .await?;
-                processed += 1;
-                continue;
-            }
-            groups
-                .entry((candidate.storage_id, candidate.backend))
-                .or_default()
-                .push(candidate);
         }
-        for ((storage, backend), group) in groups {
-            processed += self
-                .delete_candidate_group(storage, backend, group, timestamp)
+        for (reason, ids) in blocked {
+            self.db.gc_block(&ids, reason).await?;
+            report.blocked += ids.len();
+            tracing::warn!(reason, count = ids.len(), "Telegram cleanup blocked");
+        }
+        let mut cooling = HashSet::new();
+        for ((id, backend), group) in groups {
+            let store = self.stores.by_id(id)?;
+            if cooling.contains(&store.bot_id) {
+                report.skipped += group.len();
+                continue;
+            }
+            self.delete_group(store, backend, &group, &mut report, &mut cooling)
                 .await?;
         }
-        Ok(processed)
+        Ok(report)
     }
 
-    async fn delete_candidate_group(
+    async fn delete_group(
         &self,
-        storage: i64,
+        store: &Store,
         backend: TelegramBackend,
-        group: Vec<GarbageRecord>,
-        timestamp: i64,
-    ) -> Result<usize> {
-        if group.len() > 1 {
-            let message_ids: Vec<i64> = group.iter().map(|record| record.message_id).collect();
-            // All candidates have been checked against the configured chat.
-            match self
-                .stores
-                .client(storage)?
-                .delete_messages(backend, group[0].chat_id, &message_ids)
-                .await
-            {
+        mut group: &[GarbageRecord],
+        report: &mut GcReport,
+        cooling: &mut HashSet<i64>,
+    ) -> Result<()> {
+        let mut singles = 0;
+        while !group.is_empty() {
+            let len = if singles > 0 {
+                1
+            } else {
+                group.len().min(BATCH_SIZE)
+            };
+            let batch = &group[..len];
+            let ids: Vec<_> = batch.iter().map(|job| job.message.message_id).collect();
+            let result = store
+                .client
+                .delete_messages(backend, store.chat_id, &ids)
+                .await;
+            let blocks =
+                |jobs: &[GarbageRecord]| jobs.iter().map(|job| job.block_id).collect::<Vec<_>>();
+            match result {
                 Ok(()) => {
-                    let ids: Vec<_> = group.iter().map(|record| record.block_id).collect();
-                    self.db.gc_success_batch(&ids).await?;
-                    return Ok(ids.len());
+                    self.db.gc_success_batch(&blocks(batch)).await?;
+                    report.completed += len;
                 }
-                Err(error) => {
+                Err(DeleteError::Split) => {
+                    // Only a known message-specific error or an unsupported
+                    // batch endpoint warrants retrying the current batch singly.
+                    ensure!(len > 1, "single deletion cannot be split");
+                    singles = len;
+                    continue;
+                }
+                Err(DeleteError::RateLimited(seconds)) => {
+                    let timestamp = now();
+                    let deadline =
+                        timestamp.saturating_add(i64::try_from(seconds.max(1)).unwrap_or(i64::MAX));
+                    self.db
+                        .gc_retry(&blocks(batch), timestamp, Some((store.bot_id, deadline)))
+                        .await?;
+                    cooling.insert(store.bot_id);
+                    report.retried += len;
+                    report.skipped += group.len() - len;
+                    break;
+                }
+                Err(DeleteError::Transient) => {
+                    self.db.gc_retry(&blocks(group), now(), None).await?;
+                    report.retried += group.len();
+                    break;
+                }
+                Err(DeleteError::Blocked(reason)) => {
+                    // Only a store-wide failure applies to unattempted batches.
+                    let count = match reason {
+                        BlockReason::PermissionDenied
+                        | BlockReason::IdentityMismatch
+                        | BlockReason::Unavailable => group.len(),
+                        _ => len,
+                    };
+                    self.db
+                        .gc_block(&blocks(&group[..count]), reason.as_str())
+                        .await?;
                     tracing::warn!(
-                        count = message_ids.len(),
-                        error = %error,
-                        "batch Telegram message deletion failed; retrying per message"
+                        storage = store.id,
+                        reason = reason.as_str(),
+                        count,
+                        "Telegram cleanup blocked"
                     );
+                    report.blocked += count;
+                    if count == group.len() {
+                        break;
+                    }
                 }
             }
-        }
-        let mut processed = 0;
-        for candidate in group {
-            self.process_gc_candidate(candidate, timestamp).await?;
-            processed += 1;
-        }
-        Ok(processed)
-    }
-
-    async fn process_gc_candidate(&self, candidate: GarbageRecord, timestamp: i64) -> Result<()> {
-        let block = candidate.as_block_ref();
-        match self
-            .stores
-            .client(block.storage_id)?
-            .delete_message(&block)
-            .await
-        {
-            Ok(()) => self.db.gc_success(candidate.block_id).await?,
-            Err(error) => {
-                self.db
-                    .gc_failure(candidate.block_id, &error.to_string(), timestamp + 300)
-                    .await?
-            }
+            group = &group[len..];
+            singles = singles.saturating_sub(1);
         }
         Ok(())
-    }
-}
-
-fn bot_api_delete_window_expired(
-    backend: TelegramBackend,
-    message_date: i64,
-    timestamp: i64,
-) -> bool {
-    backend == TelegramBackend::BotApi && message_date > 0 && message_date < timestamp - 48 * 3600
-}
-
-#[cfg(test)]
-mod tests {
-    use super::bot_api_delete_window_expired;
-    use crate::model::TelegramBackend;
-
-    #[test]
-    fn only_bot_api_messages_are_limited_by_the_48_hour_window() {
-        let now = 200_000;
-        assert!(bot_api_delete_window_expired(
-            TelegramBackend::BotApi,
-            now - 48 * 3600 - 1,
-            now
-        ));
-        assert!(!bot_api_delete_window_expired(
-            TelegramBackend::BotApi,
-            now - 48 * 3600,
-            now
-        ));
-        assert!(!bot_api_delete_window_expired(
-            TelegramBackend::Grammers,
-            now - 90 * 24 * 3600,
-            now
-        ));
     }
 }

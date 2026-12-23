@@ -107,11 +107,7 @@ impl Engine {
         key: &str,
         condition: &ObjectCondition,
     ) -> Result<bool> {
-        Ok(self
-            .db
-            .delete_object(bucket, key, condition)
-            .await?
-            .is_some())
+        self.db.delete_object(bucket, key, condition).await
     }
 }
 
