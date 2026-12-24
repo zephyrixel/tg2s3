@@ -3,6 +3,7 @@ use super::{Rejection, invocation_error, rejection};
 use crate::request_error::RequestError;
 use anyhow::{Context, Result};
 use grammers_client::InvocationError;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout};
@@ -11,6 +12,7 @@ pub(super) struct Reads {
     timeout: Duration,
     max_wait: Duration,
     resume: Mutex<Instant>,
+    authorized_at: tokio::sync::Mutex<HashMap<i32, Instant>>,
 }
 
 impl Reads {
@@ -19,6 +21,7 @@ impl Reads {
             timeout,
             max_wait,
             resume: Mutex::new(Instant::now()),
+            authorized_at: Default::default(),
         }
     }
 
@@ -26,10 +29,24 @@ impl Reads {
         *self.resume.lock().unwrap() > Instant::now()
     }
 
-    pub async fn authorize(&self, login: impl Future<Output = Result<()>>) -> Result<()> {
-        timeout(self.timeout, login)
-            .await
-            .context("Telegram DC authorization timed out")?
+    pub async fn authorize(
+        &self,
+        dc: i32,
+        started: Instant,
+        login: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        timeout(self.timeout, async {
+            let mut last = self.authorized_at.lock().await;
+            // Only requests already in flight during a successful authorization
+            // can reuse it. A later rejection needs a fresh export/import.
+            if last.get(&dc).is_none_or(|&at| at <= started) {
+                login.await?;
+                last.insert(dc, Instant::now());
+            }
+            Ok(())
+        })
+        .await
+        .context("Telegram DC authorization timed out")?
     }
 
     pub async fn call<T, F: Future<Output = Result<T, InvocationError>>>(

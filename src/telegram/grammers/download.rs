@@ -16,13 +16,12 @@ use grammers_client::{
 };
 use grammers_session::types::PeerRef;
 use hashlink::LruCache;
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI32, Ordering},
 };
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 type GetFile = tl::functions::upload::GetFile;
 
@@ -61,17 +60,11 @@ pub(super) struct Telegram {
     client: Client,
     peer: PeerRef,
     home: i32,
-    authorized: tokio::sync::Mutex<HashSet<i32>>,
 }
 
 impl Telegram {
     pub fn new(client: Client, peer: PeerRef, home: i32) -> Self {
-        Self {
-            client,
-            peer,
-            home,
-            authorized: Default::default(),
-        }
+        Self { client, peer, home }
     }
 }
 
@@ -105,26 +98,21 @@ impl Origin for Telegram {
 
     async fn authorize(&self, dc: i32) -> Result<()> {
         ensure!(dc != self.home, "Telegram home session is unauthorized");
-        // Export/import is only needed on first use of a secondary DC.
-        let mut authorized = self.authorized.lock().await;
-        if !authorized.contains(&dc) {
-            let tl::enums::auth::ExportedAuthorization::Authorization(auth) = self
-                .client
-                .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
-                .await
-                .map_err(invocation_error)?;
-            self.client
-                .invoke_in_dc(
-                    dc,
-                    &tl::functions::auth::ImportAuthorization {
-                        id: auth.id,
-                        bytes: auth.bytes,
-                    },
-                )
-                .await
-                .map_err(invocation_error)?;
-            authorized.insert(dc);
-        }
+        let tl::enums::auth::ExportedAuthorization::Authorization(auth) = self
+            .client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
+            .await
+            .map_err(invocation_error)?;
+        self.client
+            .invoke_in_dc(
+                dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: auth.id,
+                    bytes: auth.bytes,
+                },
+            )
+            .await
+            .map_err(invocation_error)?;
         Ok(())
     }
 }
@@ -142,6 +130,14 @@ impl Location {
             message,
             current: tokio::sync::Mutex::new(file.map(Arc::new)),
         })
+    }
+
+    async fn invalidate(&self, stale: &Arc<File>) {
+        // Another segment may already have replaced this reference.
+        self.current
+            .lock()
+            .await
+            .take_if(|file| Arc::ptr_eq(file, stale));
     }
 }
 
@@ -181,26 +177,22 @@ impl<R: Origin> Downloads<R> {
         entry
     }
 
-    async fn resolve(&self, location: &Location, stale: Option<&Arc<File>>) -> Result<Arc<File>> {
+    async fn resolve(&self, location: &Location, id: Option<i64>, size: i64) -> Result<Arc<File>> {
         let mut current = location.current.lock().await;
-        if let Some(known) = &*current
-            && stale.is_none_or(|old| !Arc::ptr_eq(known, old))
-        {
-            return Ok(known.clone());
-        }
-        let file = self
-            .reads
-            .call(|| self.origin.locate(location.message))
-            .await?
-            .context("Telegram message or document not found")?;
-        if let Some(old) = stale {
-            ensure!(
-                old.id == file.id && old.size == file.size,
-                "Telegram document changed during refresh"
-            );
-        }
-        let file = Arc::new(file);
-        *current = Some(file.clone());
+        let file = match current.as_ref() {
+            Some(known) => known.clone(),
+            None => Arc::new(
+                self.reads
+                    .call(|| self.origin.locate(location.message))
+                    .await?
+                    .context("Telegram message or document not found")?,
+            ),
+        };
+        ensure!(
+            id.is_none_or(|id| id == file.id) && size == file.size,
+            "Telegram returned a different document than the indexed block"
+        );
+        current.get_or_insert_with(|| file.clone());
         Ok(file)
     }
 
@@ -216,12 +208,9 @@ impl<R: Origin> Downloads<R> {
         );
         let message = i32::try_from(doc.key.message_id).context("invalid Telegram message ID")?;
         let location = self.location(message);
-        let file = self.resolve(&location, None).await?;
+        let file = self.resolve(&location, doc.document_id, doc.size).await?;
         let id = file.id;
-        ensure!(
-            doc.document_id.is_none_or(|id| id == file.id) && doc.size == file.size,
-            "Telegram returned a different document than the indexed block"
-        );
+        let size = file.size;
         let reads = self.reads.clone();
         let reader = self.clone();
         Ok(range::ordered(
@@ -233,24 +222,31 @@ impl<R: Origin> Downloads<R> {
                 let location = location.clone();
                 async move {
                     let flights = reader.flights.clone();
-                    flight::share(&flights, (id, part), reader.fetch(location, part)).await
+                    flight::share(&flights, (id, part), reader.fetch(location, id, size, part))
+                        .await
                 }
             },
         ))
     }
 
-    async fn fetch(self: Arc<Self>, location: Arc<Location>, part: Part) -> Result<Bytes> {
-        let mut file = self.resolve(&location, None).await?;
+    async fn fetch(
+        self: Arc<Self>,
+        location: Arc<Location>,
+        id: i64,
+        size: i64,
+        part: Part,
+    ) -> Result<Bytes> {
         enum Reply {
             Data(Bytes),
             Refresh,
             Migrate(i32),
-            Authorize,
+            Authorize(Instant),
         }
         let mut refreshed = false;
         let mut migrated = false;
         let mut authorized = false;
         loop {
+            let file = self.resolve(&location, Some(id), size).await?;
             let dc = file.dc.load(Ordering::Relaxed);
             let request = GetFile {
                 precise: true,
@@ -262,18 +258,24 @@ impl<R: Origin> Downloads<R> {
             let reply = self
                 .reads
                 .call(|| async {
+                    let started = Instant::now();
                     match self.origin.get(dc, &request).await {
                         Ok(bytes) => Ok(Reply::Data(bytes)),
                         Err(InvocationError::Rpc(err)) => match (err.name.as_str(), err.value) {
-                            ("FILE_REFERENCE_INVALID" | "FILE_REFERENCE_EXPIRED", _)
-                                if !refreshed =>
-                            {
-                                Ok(Reply::Refresh)
+                            ("FILE_REFERENCE_INVALID" | "FILE_REFERENCE_EXPIRED", _) => {
+                                location.invalidate(&file).await;
+                                if refreshed {
+                                    Err(InvocationError::Rpc(err))
+                                } else {
+                                    Ok(Reply::Refresh)
+                                }
                             }
                             ("FILE_MIGRATE", Some(target)) if !migrated => {
                                 Ok(Reply::Migrate(target as i32))
                             }
-                            ("AUTH_KEY_UNREGISTERED", _) if !authorized => Ok(Reply::Authorize),
+                            ("AUTH_KEY_UNREGISTERED", _) if !authorized => {
+                                Ok(Reply::Authorize(started))
+                            }
                             _ => Err(InvocationError::Rpc(err)),
                         },
                         Err(error) => Err(error),
@@ -301,14 +303,13 @@ impl<R: Origin> Downloads<R> {
                     file.dc.store(target, Ordering::Relaxed);
                     migrated = true;
                 }
-                Reply::Authorize => {
-                    self.reads.authorize(self.origin.authorize(dc)).await?;
+                Reply::Authorize(started) => {
+                    self.reads
+                        .authorize(dc, started, self.origin.authorize(dc))
+                        .await?;
                     authorized = true;
                 }
-                Reply::Refresh => {
-                    file = self.resolve(&location, Some(&file)).await?;
-                    refreshed = true;
-                }
+                Reply::Refresh => refreshed = true,
             }
         }
     }

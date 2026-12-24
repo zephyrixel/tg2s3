@@ -334,11 +334,14 @@ impl Session for SqlxSession {
                 };
                 let subtype = match &peer {
                     PeerInfo::User { bot, is_self, .. } => {
-                        match (bot.unwrap_or_default(), is_self.unwrap_or_default()) {
-                            (true, true) => Some(PEER_USER_SELF | PEER_USER_BOT),
-                            (true, false) => Some(PEER_USER_BOT),
-                            (false, true) => Some(PEER_USER_SELF),
-                            (false, false) => None,
+                        match (bot, is_self) {
+                            (Some(true), Some(true)) => Some(PEER_USER_SELF | PEER_USER_BOT),
+                            (Some(true), _) => Some(PEER_USER_BOT),
+                            (_, Some(true)) => Some(PEER_USER_SELF),
+                            // NULL means unknown. Preserve both known false flags
+                            // so the next identical batch can skip this row.
+                            (Some(false), Some(false)) => Some(0),
+                            _ => None,
                         }
                     }
                     PeerInfo::Chat { .. } => None,
@@ -514,8 +517,15 @@ mod tests {
             Some(dc_option.clone())
         );
 
+        let member = PeerInfo::User {
+            id: 456,
+            auth: None,
+            bot: Some(false),
+            is_self: Some(false),
+        };
         session
             .cache_peers(vec![
+                member.clone(),
                 PeerInfo::User {
                     id: 123,
                     auth: Some(PeerAuth::from_hash(456)),
@@ -561,6 +571,7 @@ mod tests {
         drop(session);
 
         let reopened = SqlxSession::open(&path).await.expect("reopen session");
+        assert_eq!(reopened.peer(member.id()).await.unwrap(), Some(member));
         let community = PeerInfo::Channel {
             id: 77,
             auth: None,

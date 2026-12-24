@@ -48,11 +48,13 @@ request runs alone. As the reader continues, a second RPC can borrow a free
 `limits.download_concurrency` slot. One slot is enough for serial operation.
 The per-stream window holds at most 1 MiB of document data.
 
-Each grammers client keeps the 256 most recently used document references in
-memory. Expired references are refreshed once and checked against the original
-document ID and size. Readers requesting the same physical segment share
-the in-flight request. Disconnecting drops that reader's interest and the
-last disconnect releases pending work. Completed file data is not cached.
+Each grammers client keeps up to 256 document references in memory. A cache
+hit skips the Telegram message lookup, including when seeking within a video
+or reading another file from the same pack. The service checks the document
+ID and size and refreshes a rejected reference once per segment. Readers
+requesting the same physical segment share the in-flight request. The last
+disconnect stops further reads, though an RPC already submitted to grammers
+can still finish. Completed file data is not cached.
 
 This is a single-process local service. Stop the server before running
 `inspect`, `doctor`, `pack` or `gc` on the same volume. Writers take an exclusive

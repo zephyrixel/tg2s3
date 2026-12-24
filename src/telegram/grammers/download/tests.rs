@@ -1,12 +1,17 @@
 use super::*;
 use crate::model::{MessageLocator, TelegramBackend};
 use futures_util::{TryStreamExt, poll};
-use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicI64, AtomicUsize},
+    time::Duration,
+};
 
 const SIZE: i64 = 1024 * 1024 + 7;
 
 #[derive(Default)]
 struct Mock {
+    document_id: AtomicI64,
     lookups: AtomicUsize,
     authorizations: AtomicUsize,
     requests: Mutex<Vec<(i32, i64, i32)>>,
@@ -18,12 +23,13 @@ impl Origin for Mock {
     async fn locate(&self, _: i32) -> Result<Option<File>, InvocationError> {
         let generation = self.lookups.fetch_add(1, Ordering::Relaxed);
         tokio::task::yield_now().await;
+        let id = self.document_id.load(Ordering::Relaxed);
         Ok(Some(File {
-            id: 7,
+            id,
             size: SIZE,
             dc: AtomicI32::new(2),
             location: tl::types::InputDocumentFileLocation {
-                id: 7,
+                id,
                 access_hash: 9,
                 file_reference: vec![generation as u8],
                 thumb_size: String::new(),
@@ -69,8 +75,11 @@ impl Origin for Mock {
 }
 
 fn reader(errors: &[&'static str]) -> Arc<Downloads<Mock>> {
-    let origin = Mock::default();
-    origin.failures.lock().unwrap().extend(errors);
+    let origin = Mock {
+        document_id: 7.into(),
+        failures: Mutex::new(errors.iter().copied().collect()),
+        ..Mock::default()
+    };
     Arc::new(Downloads::new(
         origin,
         Arc::new(Reads::new(Duration::from_secs(2), Duration::ZERO)),
@@ -124,11 +133,43 @@ async fn clips_at_eof_and_reuses_the_migrated_dc() -> Result<()> {
         .await?;
     assert_eq!(chunks.concat(), [254, 255, 0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(reader.origin.authorizations.load(Ordering::Relaxed), 1);
-    let requests = reader.origin.requests.lock().unwrap();
     assert_eq!(
-        requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+        reader
+            .origin
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
         [2, 3, 3, 3]
     );
+    // A later loss of authorization needs one new import for both readers.
+    reader
+        .origin
+        .failures
+        .lock()
+        .unwrap()
+        .extend(["AUTH_KEY_UNREGISTERED"; 2]);
+    let mut a = open(&reader, 0..1).await?;
+    let mut b = open(&reader, 1024..1025).await?;
+    tokio::try_join!(a.try_next(), b.try_next())?;
+    assert_eq!(reader.origin.authorizations.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mismatched_and_repeatedly_rejected_references_are_not_reused() -> Result<()> {
+    let reader = reader(&["FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID"]);
+    reader.origin.document_id.store(8, Ordering::Relaxed);
+    assert!(open(&reader, 0..1).await.is_err());
+    reader.origin.document_id.store(7, Ordering::Relaxed);
+    let mut stream = open(&reader, 0..1).await?;
+    assert!(stream.try_next().await.is_err());
+    assert_eq!(reader.origin.requests.lock().unwrap().len(), 2);
+    let mut retry = open(&reader, 0..1).await?;
+    assert_eq!(retry.try_next().await?.unwrap().as_ref(), &[0]);
+    assert_eq!(reader.origin.lookups.load(Ordering::Relaxed), 4);
     Ok(())
 }
 

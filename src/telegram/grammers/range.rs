@@ -147,4 +147,33 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn never_waits_for_a_spare_slot_and_releases_it_on_cancel() -> Result<()> {
+        let slots = Arc::new(Semaphore::new(1));
+        let busy = slots.try_acquire()?;
+        let mut chunks = ordered(
+            0..4 * MAX,
+            slots.clone(),
+            || false,
+            |part| async move {
+                if part.offset >= 2 * MAX {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Bytes::from(vec![0; part.limit as usize]))
+            },
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                futures_util::poll!(chunks.try_next()),
+                std::task::Poll::Ready(Ok(Some(_)))
+            ));
+        }
+        drop(busy);
+        assert!(futures_util::poll!(chunks.try_next()).is_pending());
+        assert_eq!(slots.available_permits(), 0);
+        drop(chunks);
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
 }
