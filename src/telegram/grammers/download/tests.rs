@@ -15,7 +15,7 @@ struct Mock {
     document_id: AtomicI64,
     window_dcs: Mutex<Vec<i32>>,
     lookups: AtomicUsize,
-    authorizations: AtomicUsize,
+    authorizations: Mutex<Vec<i32>>,
     requests: Mutex<Vec<(i32, i64, i32)>>,
     failures: Mutex<VecDeque<&'static str>>,
     started: tokio::sync::Notify,
@@ -79,8 +79,7 @@ impl Origin for Mock {
     }
 
     async fn authorize(&self, dc: i32) -> Result<()> {
-        assert_eq!(dc, 3);
-        self.authorizations.fetch_add(1, Ordering::Relaxed);
+        self.authorizations.lock().unwrap().push(dc);
         Ok(())
     }
 }
@@ -147,7 +146,7 @@ async fn clips_at_eof_and_reuses_the_migrated_dc() -> Result<()> {
         .try_collect::<Vec<_>>()
         .await?;
     assert_eq!(chunks.concat(), [254, 255, 0, 1, 2, 3, 4, 5, 6]);
-    assert_eq!(reader.origin.authorizations.load(Ordering::Relaxed), 1);
+    assert_eq!(*reader.origin.authorizations.lock().unwrap(), [3]);
     assert_eq!(
         reader
             .origin
@@ -169,7 +168,7 @@ async fn clips_at_eof_and_reuses_the_migrated_dc() -> Result<()> {
     let mut a = open(&reader, 0..1).await?;
     let mut b = open(&reader, 1024..1025).await?;
     tokio::try_join!(a.try_next(), b.try_next())?;
-    assert_eq!(reader.origin.authorizations.load(Ordering::Relaxed), 2);
+    assert_eq!(*reader.origin.authorizations.lock().unwrap(), [3, 3]);
     Ok(())
 }
 
@@ -214,5 +213,44 @@ async fn open_starts_only_the_first_segment_and_tracks_the_refreshed_dc() -> Res
     assert_eq!(stream.try_next().await?.unwrap().len(), 7);
     assert_eq!(reader.origin.lookups.load(Ordering::Relaxed), 2);
     assert_eq!(*reader.origin.window_dcs.lock().unwrap(), [2, 3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refreshed_reference_can_migrate_again_but_a_redirect_loop_stops() -> Result<()> {
+    let r = reader(&["FILE_MIGRATE_3", "FILE_REFERENCE_EXPIRED", "FILE_MIGRATE_3"]);
+    let mut stream = open(&r, 0..1).await?;
+    assert_eq!(stream.try_next().await?.unwrap().as_ref(), &[0]);
+    assert_eq!(r.origin.lookups.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        r.origin
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        [2, 3, 2, 3]
+    );
+
+    let r = reader(&["FILE_MIGRATE_3", "FILE_MIGRATE_2"]);
+    assert!(open(&r, 0..1).await?.try_next().await.is_err());
+    assert_eq!(r.origin.requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn authorization_is_retried_once_per_dc() -> Result<()> {
+    let r = reader(&[
+        "AUTH_KEY_UNREGISTERED",
+        "FILE_MIGRATE_3",
+        "AUTH_KEY_UNREGISTERED",
+    ]);
+    assert!(open(&r, 0..1).await?.try_next().await?.is_some());
+    assert_eq!(*r.origin.authorizations.lock().unwrap(), [2, 3]);
+
+    let r = reader(&["AUTH_KEY_UNREGISTERED", "AUTH_KEY_UNREGISTERED"]);
+    assert!(open(&r, 0..1).await?.try_next().await.is_err());
+    assert_eq!(*r.origin.authorizations.lock().unwrap(), [2]);
     Ok(())
 }

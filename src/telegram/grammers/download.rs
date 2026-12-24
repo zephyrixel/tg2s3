@@ -17,6 +17,7 @@ use grammers_client::{
 };
 use grammers_session::types::PeerRef;
 use hashlink::LruCache;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{
     Arc, Mutex,
@@ -272,11 +273,14 @@ impl<R: Origin> Downloads<R> {
         }
         let requested = Instant::now();
         let mut refreshed = false;
-        let mut migrated = false;
-        let mut authorized = false;
+        // A refreshed reference (possibly replaced by a parallel segment)
+        // can advertise the old route again. Authorization belongs to the DC.
+        let mut migrated = None;
+        let mut authorized = HashSet::new();
         loop {
             let file = self.resolve(&location, Some(id), size).await?;
             let dc = file.dc.load(Ordering::Relaxed);
+            let can_migrate = migrated.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &file));
             let request = GetFile {
                 precise: true,
                 cdn_supported: false,
@@ -299,10 +303,10 @@ impl<R: Origin> Downloads<R> {
                                     Ok(Reply::Refresh)
                                 }
                             }
-                            ("FILE_MIGRATE", Some(target)) if !migrated => {
+                            ("FILE_MIGRATE", Some(target)) if can_migrate => {
                                 Ok(Reply::Migrate(target as i32))
                             }
-                            ("AUTH_KEY_UNREGISTERED", _) if !authorized => {
+                            ("AUTH_KEY_UNREGISTERED", _) if !authorized.contains(&dc) => {
                                 Ok(Reply::Authorize(started))
                             }
                             _ => Err(InvocationError::Rpc(err)),
@@ -337,13 +341,13 @@ impl<R: Origin> Downloads<R> {
                 }
                 Reply::Migrate(target) => {
                     file.dc.store(target, Ordering::Relaxed);
-                    migrated = true;
+                    migrated = Some(file);
                 }
                 Reply::Authorize(started) => {
                     self.reads
                         .authorize(dc, started, self.origin.authorize(dc))
                         .await?;
-                    authorized = true;
+                    authorized.insert(dc);
                 }
                 Reply::Refresh => refreshed = true,
             }
