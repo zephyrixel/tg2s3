@@ -42,9 +42,7 @@ impl GrammersClient {
             timeout,
             Duration::from_secs(config.grammers_max_flood_wait_secs),
         ));
-        let primary = login
-            .open(&config.grammers_session_path, None, &reads)
-            .await?;
+        let primary = login.open(&config.grammers_session_path, None).await?;
         let peer = resolve_storage_peer(&primary.client, config, &reads).await?;
         let transport = Arc::new(Transport::new(config, &primary, login, reads.clone()));
         let origin = Telegram::new(primary.transfer.clone(), peer, transport.clone());

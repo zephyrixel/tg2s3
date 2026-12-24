@@ -8,13 +8,15 @@ use grammers_client::{
     sender::{ConnectionParams, NoRetries},
 };
 use grammers_session::Session;
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 pub(super) struct Login {
     pub api_id: i32,
     api_hash: String,
     token: String,
     bot_id: i64,
+    // Rate limits on authorization checks must not pause file downloads.
+    checks: Reads,
 }
 
 pub(super) struct Authorized {
@@ -36,10 +38,14 @@ impl Login {
                 .context("grammers.api_hash is required for grammers")?,
             token: config.bot_token.clone(),
             bot_id: bot_id_from_token(&config.bot_token)?,
+            checks: Reads::new(
+                Duration::from_secs(config.timeout_secs),
+                Duration::from_secs(config.grammers_max_flood_wait_secs),
+            ),
         })
     }
 
-    pub async fn open(&self, path: &Path, home: Option<i32>, reads: &Reads) -> Result<Authorized> {
+    pub async fn open(&self, path: &Path, home: Option<i32>) -> Result<Authorized> {
         let session = Arc::new(
             SqlxSession::open(path)
                 .await
@@ -71,8 +77,8 @@ impl Login {
         );
         drop(pool.updates);
         tokio::spawn(pool.runner.run());
-        let me = if reads.call(|| client.is_authorized()).await? {
-            reads.call(|| client.get_me()).await?
+        let me = if self.checks.call(|| client.is_authorized()).await? {
+            self.checks.call(|| client.get_me()).await?
         } else {
             client
                 .bot_sign_in(&self.token, &self.api_hash)

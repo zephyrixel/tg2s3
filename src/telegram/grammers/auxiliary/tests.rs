@@ -28,7 +28,7 @@ fn large_limits_grow_with_demand_and_reuse_idle_clients() {
         let selected = state.select();
         assigned.push(selected);
         if state.slots[selected].active > 1
-            && let Some(slot) = state.start_login(24, now)
+            && let Some(slot) = state.login_slot(24, now)
         {
             state.finish_login(slot, Ok(client()), now).unwrap();
         }
@@ -48,37 +48,106 @@ fn large_limits_grow_with_demand_and_reuse_idle_clients() {
 }
 
 #[test]
-fn grows_one_login_at_a_time_and_honors_the_entire_flood_wait() {
+fn honors_the_entire_login_flood_wait() {
     let mut state = State::new(client());
     let now = Instant::now();
     state.select();
-    assert_eq!(state.start_login(usize::MAX, now), None);
+    assert_eq!(state.login_slot(usize::MAX, now), None);
     state.select();
-    assert_eq!(state.start_login(usize::MAX, now), Some(1));
+    assert_eq!(state.login_slot(usize::MAX, now), Some(1));
     state.select();
-    assert_eq!(state.start_login(usize::MAX, now), None);
     let flood = super::super::login::login_error(rpc(420, "FLOOD_WAIT_2750"));
     assert!(state.finish_login(1, Err(flood), now).is_err());
-    assert_eq!(state.start_login(4, now + Duration::from_secs(2749)), None);
+    assert_eq!(state.login_slot(4, now + Duration::from_secs(2749)), None);
     assert_eq!(state.ready(), 1);
     let retry = now + Duration::from_secs(2750);
-    assert_eq!(state.start_login(4, retry), Some(1));
+    assert_eq!(state.login_slot(4, retry), Some(1));
     state.finish_login(1, Ok(client()), retry).unwrap();
-    assert_eq!(state.start_login(1, retry), None);
+    assert_eq!(state.login_slot(1, retry), None);
     assert_eq!(state.ready(), 2);
+}
+
+fn pool(dir: &std::path::Path) -> Arc<AuxiliaryPool> {
+    let config = Config::parse(
+        r#"
+        telegram.bot_token = '1:test'
+        [telegram.grammers]
+        api_id = 1
+        api_hash = 'test'
+        auxiliary_sessions = 1
+        max_flood_wait_secs = 0
+    "#,
+        dir,
+    )
+    .unwrap()
+    .telegram;
+    AuxiliaryPool::new(
+        &config,
+        1,
+        client(),
+        Login::new(&config).unwrap(),
+        Arc::new(Reads::new(BACKOFF, Duration::ZERO)),
+    )
+}
+
+#[tokio::test]
+async fn login_429_leaves_file_reads_available() -> anyhow::Result<()> {
+    use grammers_session::Session;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir()?;
+    let pool = pool(dir.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let session = super::super::SqlxSession::open(pool.dir.join("1.sqlite3")).await?;
+    let mut option = session.dc_option(pool.home)?.unwrap();
+    option.ipv4 =
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, listener.local_addr()?.port());
+    option.auth_key = Some([1; 256]);
+    session.set_home_dc_id(pool.home).await?;
+    session.set_dc_option(&option).await?;
+    drop(session);
+
+    let _primary = pool.checkout();
+    let _second = pool.checkout();
+    let job = pool.state.lock().unwrap().opening.take().unwrap();
+    timeout(Duration::from_secs(5), async {
+        let (mut socket, _) = listener.accept().await?;
+        let len = socket.read_i32_le().await?;
+        socket.read_exact(&mut vec![0; len as usize - 4]).await?;
+        socket.write_i32_le(-429).await?;
+        job.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(pool.state.lock().unwrap().login_after > Instant::now());
+    assert!(!pool.reads.cooling());
+    assert_eq!(pool.checkout().index, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_one_login_runs_and_dropping_the_pool_cancels_it() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = pool(dir.path());
+    // No await until shutdown, so the task cannot open a file or dial Telegram.
+    let pending: Vec<_> = (0..8).map(|_| pool.checkout()).collect();
+    let job = {
+        let mut state = pool.state.lock().unwrap();
+        assert_eq!(state.login_slot(1, Instant::now()), None);
+        state.opening.as_ref().unwrap().abort_handle()
+    };
+    drop(pending);
+    drop(pool);
+    tokio::task::yield_now().await;
+    assert!(job.is_finished());
+    assert_eq!(dir.path().read_dir()?.count(), 0);
+    Ok(())
 }
 
 #[tokio::test]
 async fn balances_ready_sessions_and_releases_on_cancel_and_failure() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let config = Config::parse("telegram.bot_token='1:test'\n[telegram.grammers]\napi_id=1\napi_hash='test'\nauxiliary_sessions=1", dir.path())?.telegram;
-    let pool = AuxiliaryPool::new(
-        &config,
-        1,
-        client(),
-        Login::new(&config)?,
-        Arc::new(Reads::new(BACKOFF, Duration::ZERO)),
-    );
+    let pool = pool(dir.path());
     {
         let mut state = pool.state.lock().unwrap();
         state.slots.push(Slot {
@@ -106,8 +175,8 @@ async fn balances_ready_sessions_and_releases_on_cancel_and_failure() -> anyhow:
     let mut state = pool.state.lock().unwrap();
     assert_eq!(state.ready(), 1);
     assert!(state.slots.iter().all(|s| s.active == 0));
-    assert_eq!(state.start_login(1, Instant::now()), None);
-    assert_eq!(state.start_login(1, Instant::now() + BACKOFF), Some(1));
+    assert_eq!(state.login_slot(1, Instant::now()), None);
+    assert_eq!(state.login_slot(1, Instant::now() + BACKOFF), Some(1));
     Ok(())
 }
 

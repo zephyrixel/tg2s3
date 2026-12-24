@@ -14,10 +14,11 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, timeout};
+use tokio_util::task::AbortOnDropHandle;
 
 pub(super) struct AuxiliaryPool {
     home: i32,
-    login: Login,
+    login: Arc<Login>,
     reads: Arc<Reads>,
     dir: PathBuf,
     limit: usize,
@@ -28,7 +29,7 @@ pub(super) struct AuxiliaryPool {
 struct State {
     slots: Vec<Slot>,
     next: usize,
-    opening: bool,
+    opening: Option<AbortOnDropHandle<()>>,
     login_after: Instant,
 }
 
@@ -81,7 +82,7 @@ impl State {
                 retry_at: now,
             }],
             next: 0,
-            opening: false,
+            opening: None,
             login_after: now,
         }
     }
@@ -103,8 +104,8 @@ impl State {
         index
     }
 
-    fn start_login(&mut self, limit: usize, now: Instant) -> Option<usize> {
-        if self.opening || now < self.login_after {
+    fn login_slot(&mut self, limit: usize, now: Instant) -> Option<usize> {
+        if self.opening.as_ref().is_some_and(|job| !job.is_finished()) || now < self.login_after {
             return None;
         }
         let vacant = self
@@ -127,7 +128,6 @@ impl State {
             }
             None => return None,
         };
-        self.opening = true;
         Some(index)
     }
 
@@ -137,7 +137,6 @@ impl State {
         result: anyhow::Result<Client>,
         now: Instant,
     ) -> anyhow::Result<()> {
-        self.opening = false;
         match result {
             Ok(client) => {
                 self.slots[index].client = Some(client);
@@ -164,7 +163,7 @@ impl AuxiliaryPool {
     ) -> Arc<Self> {
         Arc::new(Self {
             home,
-            login,
+            login: Arc::new(login),
             reads,
             dir: config.auxiliary_dir(),
             limit: config.grammers_auxiliary_sessions,
@@ -183,10 +182,9 @@ impl AuxiliaryPool {
         // Grow one session at a time, only if every ready client was busy.
         if state.slots[index].active > 1
             && !self.reads.cooling()
-            && let Some(slot) = state.start_login(self.limit, Instant::now())
+            && let Some(slot) = state.login_slot(self.limit, Instant::now())
         {
-            let pool = self.clone();
-            tokio::spawn(async move { pool.open(slot).await });
+            state.opening = Some(self.start_login(slot));
         }
         let client = state.slots[index].client.as_ref().unwrap().clone();
         tracing::debug!(
@@ -202,30 +200,36 @@ impl AuxiliaryPool {
         }
     }
 
-    async fn open(&self, index: usize) {
+    fn start_login(self: &Arc<Self>, index: usize) -> AbortOnDropHandle<()> {
+        // The pool owns the job. Closing it must release the primary and
+        // cancel any login still accessing this storage's session files.
+        let pool = Arc::downgrade(self);
+        let login = self.login.clone();
         let path = self.dir.join(format!("{index}.sqlite3"));
-        let result = timeout(
-            self.timeout,
-            self.login.open(&path, Some(self.home), &self.reads),
-        )
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("auxiliary login timed out")))
-        .map(|authorized| authorized.transfer);
-        let mut state = self.state.lock().unwrap();
-        match state.finish_login(index, result, Instant::now()) {
-            Ok(()) => tracing::info!(
-                dc = self.home,
-                session = index,
-                ready = state.ready(),
-                "Telegram auxiliary session ready"
-            ),
-            Err(error) => tracing::warn!(
-                dc = self.home,
-                session = index,
-                error = crate::diagnostic(&error),
-                "Telegram auxiliary login paused"
-            ),
-        }
+        let home = self.home;
+        let budget = self.timeout;
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            let result = timeout(budget, login.open(&path, Some(home)))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("auxiliary login timed out")))
+                .map(|authorized| authorized.transfer);
+            let Some(pool) = pool.upgrade() else { return };
+            let mut state = pool.state.lock().unwrap();
+            match state.finish_login(index, result, Instant::now()) {
+                Ok(()) => tracing::info!(
+                    dc = home,
+                    session = index,
+                    ready = state.ready(),
+                    "Telegram auxiliary session ready"
+                ),
+                Err(error) => tracing::warn!(
+                    dc = home,
+                    session = index,
+                    error = crate::diagnostic(&error),
+                    "Telegram auxiliary login paused"
+                ),
+            }
+        }))
     }
 
     pub async fn invoke<R: FileRpc>(
