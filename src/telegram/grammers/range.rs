@@ -62,8 +62,7 @@ impl Iterator for Parts {
 pub(super) fn ordered<F>(
     range: Range<i64>,
     slots: Arc<Semaphore>,
-    window: usize,
-    cooling: impl Fn() -> bool + Send + 'static,
+    window: impl Fn() -> usize + Send + 'static,
     fetch: impl Fn(Part) -> F + Send + 'static,
 ) -> DownloadStream
 where
@@ -83,10 +82,9 @@ where
         }
         // The active block owns the head slot. Each speculative result,
         // including out-of-order completions, keeps a slot until promoted.
-        while !first
-            && queue.len() < window
+        let limit = if first { 1 } else { window() };
+        while queue.len() < limit
             && !parts.0.is_empty()
-            && !cooling()
             && let Ok(permit) = slots.clone().try_acquire_owned()
         {
             extra.push(permit);
@@ -130,8 +128,7 @@ mod tests {
         let mut chunks = ordered(
             0..5 * MAX,
             slots.clone(),
-            4,
-            || false,
+            || 4,
             move |part| {
                 let signal = signal.clone();
                 async move {
@@ -159,14 +156,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adjusts_prefetch_as_sessions_join_and_cool_down() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slots = Arc::new(Semaphore::new(4));
+        let window = Arc::new(AtomicUsize::new(2));
+        let current = window.clone();
+        let mut chunks = ordered(
+            0..10 * MAX,
+            slots.clone(),
+            move || current.load(Ordering::Relaxed),
+            |part| async move { Ok(Bytes::from(vec![0; part.limit as usize])) },
+        );
+        for (width, free) in [(2, 4), (2, 4), (6, 1), (1, 2), (1, 3), (1, 4)] {
+            window.store(width, Ordering::Relaxed);
+            assert!(chunks.try_next().await?.is_some());
+            assert_eq!(slots.available_permits(), free);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn never_waits_for_a_spare_slot_and_releases_it_on_cancel() -> Result<()> {
         let slots = Arc::new(Semaphore::new(1));
         let busy = slots.try_acquire()?;
         let mut chunks = ordered(
             0..4 * MAX,
             slots.clone(),
-            4,
-            || false,
+            || 4,
             |part| async move {
                 if part.offset >= 2 * MAX {
                     std::future::pending::<()>().await;

@@ -1,34 +1,32 @@
+mod auxiliary;
 mod download;
 mod flight;
+mod login;
 mod media;
 mod range;
 mod reads;
+mod transport;
 use super::session::SqlxSession;
 use super::{ChatCheck, DownloadStream, Rejection, SentMessage, StoredDocument};
 use crate::block_store::{BlockReason, DeleteError, DeleteResult, PartKind};
 use crate::config::TelegramConfig;
 use anyhow::{Context, Result, anyhow, bail};
 use download::{Downloads, Telegram};
-use grammers_client::client::ClientConfiguration;
+use grammers_client::Client;
 use grammers_client::media::{Media, Uploaded};
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
-use grammers_client::sender::{ConnectionParams, NoRetries};
-use grammers_client::{Client, SenderPool};
-use grammers_session::{
-    Session,
-    types::{ChannelKind, PeerId, PeerRef},
-};
-use media::MediaPool;
+use grammers_session::types::{ChannelKind, PeerId, PeerRef};
+use login::Login;
 use reads::Reads;
 use std::sync::Arc;
 use std::time::Duration;
+use transport::Transport;
 
 pub struct GrammersClient {
     client: Client,
     transfer: Client,
-    home: i32,
-    media: Arc<MediaPool>,
+    transport: Arc<Transport>,
     reads: Arc<Reads>,
     downloads: Arc<Downloads>,
     timeout: Duration,
@@ -38,82 +36,23 @@ pub struct GrammersClient {
 
 impl GrammersClient {
     pub async fn connect(config: &TelegramConfig) -> Result<Self> {
-        let expected_bot_id = bot_id_from_token(&config.bot_token)?;
-        let api_id = config
-            .grammers_api_id
-            .ok_or_else(|| anyhow!("grammers.api_id is required for grammers"))?;
-        let api_hash = config
-            .grammers_api_hash
-            .as_deref()
-            .ok_or_else(|| anyhow!("grammers.api_hash is required for grammers"))?;
-        let session = Arc::new(
-            SqlxSession::open(&config.grammers_session_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "open grammers session {}",
-                        config.grammers_session_path.display()
-                    )
-                })?,
-        );
-        // Retry policy is pool-wide in grammers 0.12. A lost send response
-        // must never trigger a second send. Read retries live above the pool.
-        let pool = SenderPool::with_configuration(
-            session.clone(),
-            api_id,
-            ConnectionParams {
-                retry_policy: Box::new(NoRetries),
-                ..Default::default()
-            },
-        );
-        let client = Client::new(pool.handle.clone());
-        let transfer = Client::with_configuration(
-            pool.handle,
-            ClientConfiguration {
-                auto_cache_peers: false,
-            },
-        );
+        let login = Login::new(config)?;
         let timeout = Duration::from_secs(config.timeout_secs);
         let reads = Arc::new(Reads::new(
             timeout,
             Duration::from_secs(config.grammers_max_flood_wait_secs),
         ));
-        drop(pool.updates);
-        tokio::spawn(async move {
-            pool.runner.run().await;
-            tracing::debug!("grammers sender pool stopped");
-        });
-        if !reads.call(|| client.is_authorized()).await? {
-            client
-                .bot_sign_in(&config.bot_token, api_hash)
-                .await
-                .map_err(invocation_error)?;
-        }
-        let me = reads.call(|| client.get_me()).await?;
-        if !me.is_bot() || me.id().bare_id() != Some(expected_bot_id) {
-            bail!(
-                "grammers session belongs to bot {}, expected bot {}",
-                me.id().bare_id().unwrap_or_default(),
-                expected_bot_id
-            );
-        }
-        let peer = resolve_storage_peer(&client, config, &reads).await?;
-        let home = session.home_dc_id()?;
-        let limit = config.grammers_media_connections;
-        let media = Arc::new(MediaPool::new(
-            transfer.clone(),
-            session,
-            api_id,
-            limit,
-            timeout,
-        ));
-        let origin = Telegram::new(transfer.clone(), peer, home, media.clone());
+        let primary = login
+            .open(&config.grammers_session_path, None, &reads)
+            .await?;
+        let peer = resolve_storage_peer(&primary.client, config, &reads).await?;
+        let transport = Arc::new(Transport::new(config, &primary, login, reads.clone()));
+        let origin = Telegram::new(primary.transfer.clone(), peer, transport.clone());
         Ok(Self {
-            downloads: Arc::new(Downloads::new(origin, reads.clone(), limit.max(2))),
-            client,
-            transfer,
-            home,
-            media,
+            downloads: Arc::new(Downloads::new(origin, reads.clone())),
+            client: primary.client,
+            transfer: primary.transfer,
+            transport,
             timeout,
             reads,
             peer,
@@ -178,7 +117,7 @@ impl GrammersClient {
                         file_part,
                         bytes,
                     };
-                    return self.media.invoke(self.home, request).await;
+                    return self.transport.invoke(self.transport.home, request).await;
                 }
                 PartKind::Big(total) => total,
                 PartKind::Streaming => -1,
@@ -189,11 +128,11 @@ impl GrammersClient {
                 file_total_parts,
                 bytes,
             };
-            self.media.invoke(self.home, request).await
+            self.transport.invoke(self.transport.home, request).await
         };
         let saved = tokio::time::timeout(self.timeout, save)
             .await?
-            .map_err(|error| match media::transport_limit(&error) {
+            .map_err(|error| match transport::transport_limit(&error) {
                 Some(limit) => invocation_error(error).context(limit),
                 None => upload_error(error),
             })?;

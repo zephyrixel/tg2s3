@@ -89,6 +89,16 @@ impl SqlxSession {
             std::fs::create_dir_all(parent)?;
         }
 
+        // SQLite inherits the file's permissions for its WAL and shared memory.
+        #[cfg(unix)]
+        if !path.exists() {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+        }
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -491,6 +501,11 @@ mod tests {
         let directory = tempdir().expect("create temporary session directory");
         let path = directory.path().join("grammers.session.sqlite3");
         let session = SqlxSession::open(&path).await.expect("open session");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
 
         let default_home_dc = session.home_dc_id().expect("read home DC");
         session

@@ -21,6 +21,10 @@ struct Mock {
 }
 
 impl Origin for Mock {
+    fn window(&self, _: i32) -> usize {
+        4
+    }
+
     async fn locate(&self, _: i32) -> Result<Option<File>, InvocationError> {
         let generation = self.lookups.fetch_add(1, Ordering::Relaxed);
         tokio::task::yield_now().await;
@@ -87,7 +91,6 @@ fn reader(errors: &[&'static str]) -> Arc<Downloads<Mock>> {
     Arc::new(Downloads::new(
         origin,
         Arc::new(Reads::new(Duration::from_secs(2), Duration::ZERO)),
-        4,
     ))
 }
 

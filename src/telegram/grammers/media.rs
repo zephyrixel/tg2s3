@@ -2,25 +2,17 @@
 //! The ordinary SenderPool owns the persistent session and all control traffic.
 mod connections;
 
-use super::{Rejection, SqlxSession};
-use connections::Dc;
-use grammers_client::{
-    Client, InvocationError,
-    sender::ConnectionParams,
-    tl::{self, functions::upload},
+use super::{
+    SqlxSession,
+    transport::{BACKOFF, FileRpc, transport_limit},
 };
-use grammers_mtproto::{mtp::DeserializeError, transport};
+use connections::Dc;
+use grammers_client::{Client, InvocationError, sender::ConnectionParams, tl};
 use grammers_session::Session;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 const CONNECT: Duration = Duration::from_secs(5);
-const BACKOFF: Duration = Duration::from_secs(30);
-
-pub(super) trait FileRpc: tl::RemoteCall {}
-impl FileRpc for upload::GetFile {}
-impl FileRpc for upload::SaveFilePart {}
-impl FileRpc for upload::SaveBigFilePart {}
 
 pub(super) struct MediaPool {
     main: Client,
@@ -37,19 +29,6 @@ struct Routes {
     expires: i64,
     addresses: HashMap<i32, SocketAddr>,
     active: HashMap<i32, Arc<Dc>>,
-}
-
-// A transport status read by Sender::step arrives wrapped in DeserializeError.
-// It says nothing about the outcome of a final message send.
-pub(super) fn transport_limit(error: &InvocationError) -> Option<Rejection> {
-    use transport::Error::BadStatus;
-    match error {
-        InvocationError::Transport(BadStatus { status: 429 })
-        | InvocationError::Deserialize(DeserializeError::Transport(BadStatus { status: 429 })) => {
-            Some(Rejection::RateLimited(BACKOFF.as_secs()))
-        }
-        _ => None,
-    }
 }
 
 fn media_address(option: &tl::types::DcOption) -> Option<SocketAddr> {
@@ -84,7 +63,10 @@ impl MediaPool {
 
     // grammers keeps only ordinary DC addresses. Discover file endpoints once
     // per config lifetime without ever writing them into the shared session.
-    async fn route(&self, id: i32) -> Result<Option<Arc<Dc>>, InvocationError> {
+    pub(super) async fn route(&self, id: i32) -> Result<Option<Arc<Dc>>, InvocationError> {
+        if self.limit == 0 {
+            return Ok(None);
+        }
         let mut routes = self.routes.lock().await;
         let now = crate::engine::now();
         if routes.expires <= now {
@@ -135,17 +117,23 @@ impl MediaPool {
         ))
     }
 
+    // After the first GetFile the route is normally cached. Prefetch must
+    // never block the reader on another request's config refresh.
+    pub fn window(&self, dc: i32) -> Option<usize> {
+        self.routes
+            .try_lock()
+            .ok()?
+            .active
+            .contains_key(&dc)
+            .then_some(self.limit)
+    }
+
     pub async fn invoke<R: FileRpc>(
         &self,
+        pool: Arc<Dc>,
         dc: i32,
         request: R,
     ) -> Result<R::Return, InvocationError> {
-        if self.limit == 0 {
-            return self.main.invoke_in_dc(dc, &request).await;
-        }
-        let Some(pool) = self.route(dc).await? else {
-            return self.main.invoke_in_dc(dc, &request).await;
-        };
         // A first visit to another DC establishes its key via the ordinary pool.
         let key = self
             .session
@@ -205,7 +193,9 @@ impl MediaPool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Rejection;
     use super::*;
+    use grammers_client::tl::functions::upload;
 
     #[tokio::test]
     async fn wire_429_pauses_media_dials_without_reclassifying_a_final_send() -> anyhow::Result<()>
@@ -221,9 +211,29 @@ mod tests {
         session.set_dc_option(&option).await?;
         // No ordinary sender runner. The only reachable endpoint is the local peer.
         let client = Client::new(grammers_client::SenderPool::new(session.clone(), 1).handle);
-        let mut media = MediaPool::new(client, session, 1, 1, CONNECT);
+        use super::super::{
+            login::{Authorized, Login},
+            reads::Reads,
+            transport::Transport,
+        };
+        let config = crate::config::Config::parse(
+            "telegram.bot_token='1:test'\n[telegram.grammers]\napi_id=1\napi_hash='test'\nmedia_connections=6",
+            dir.path(),
+        )?.telegram;
+        let primary = Authorized {
+            home: id,
+            session,
+            client: client.clone(),
+            transfer: client,
+        };
+        let mut transport = Transport::new(
+            &config,
+            &primary,
+            Login::new(&config)?,
+            Arc::new(Reads::new(CONNECT, Duration::ZERO)),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let routes = media.routes.get_mut();
+        let routes = transport.media.routes.get_mut();
         routes.expires = i64::MAX;
         routes.addresses.insert(id, listener.local_addr()?);
         let server = async {
@@ -238,7 +248,7 @@ mod tests {
             bytes: vec![1],
         };
         let (response, sent) = timeout(CONNECT, async {
-            tokio::join!(media.invoke(id, request), server)
+            tokio::join!(transport.invoke(id, request), server)
         })
         .await?;
         sent?;
@@ -248,7 +258,11 @@ mod tests {
             Some(Rejection::RateLimited(30))
         ));
         assert!(!crate::telegram::upload_error(error).is::<Rejection>());
-        let dc = media.route(id).await?.unwrap();
+        // The home media endpoint wins even with the auxiliary pool enabled.
+        assert_eq!(transport.window(id), 6);
+        assert_eq!(transport.window(id + 1), 2);
+        assert!(!config.auxiliary_dir().exists());
+        let dc = transport.media.route(id).await?.unwrap();
         assert!(dc.checkout(key).await?.is_none());
         Ok(())
     }

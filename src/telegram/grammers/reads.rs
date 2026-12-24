@@ -77,7 +77,7 @@ impl Reads {
                 Err(error) => error,
             };
             let Some(Rejection::RateLimited(seconds)) =
-                rejection(&error).or_else(|| super::media::transport_limit(&error))
+                rejection(&error).or_else(|| super::transport::transport_limit(&error))
             else {
                 return Err(invocation_error(error));
             };

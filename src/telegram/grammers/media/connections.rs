@@ -16,7 +16,7 @@ use tokio::{
 const IDLE: Duration = Duration::from_secs(60);
 type Socket = sender::Sender<Full, Encrypted>;
 
-pub(super) struct Dc {
+pub(in crate::telegram::grammers) struct Dc {
     pub(super) addr: SocketAddr,
     slots: Semaphore,
     connect_timeout: Duration,

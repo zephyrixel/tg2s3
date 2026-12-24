@@ -3,9 +3,9 @@
 use super::{
     flight::{self, Flights},
     invocation_error,
-    media::MediaPool,
     range::{self, Part},
     reads::Reads,
+    transport::Transport,
 };
 use crate::{block_store::DownloadStream, model::DocumentRef};
 use anyhow::{Context, Result, ensure};
@@ -45,6 +45,7 @@ impl File {
 }
 
 pub(super) trait Origin: Send + Sync + 'static {
+    fn window(&self, dc: i32) -> usize;
     fn locate(
         &self,
         message: i32,
@@ -60,22 +61,24 @@ pub(super) trait Origin: Send + Sync + 'static {
 pub(super) struct Telegram {
     client: Client,
     peer: PeerRef,
-    home: i32,
-    media: Arc<MediaPool>,
+    transport: Arc<Transport>,
 }
 
 impl Telegram {
-    pub fn new(client: Client, peer: PeerRef, home: i32, media: Arc<MediaPool>) -> Self {
+    pub fn new(client: Client, peer: PeerRef, transport: Arc<Transport>) -> Self {
         Self {
             client,
             peer,
-            home,
-            media,
+            transport,
         }
     }
 }
 
 impl Origin for Telegram {
+    fn window(&self, dc: i32) -> usize {
+        self.transport.window(dc)
+    }
+
     async fn locate(&self, message: i32) -> Result<Option<File>, InvocationError> {
         let messages = self
             .client
@@ -95,7 +98,7 @@ impl Origin for Telegram {
     }
 
     async fn get(&self, dc: i32, request: &GetFile) -> Result<Bytes, InvocationError> {
-        match self.media.invoke(dc, request.clone()).await? {
+        match self.transport.invoke(dc, request.clone()).await? {
             tl::enums::upload::File::File(file) => Ok(Bytes::from(file.bytes)),
             tl::enums::upload::File::CdnRedirect(_) => {
                 Err(InvocationError::Dropped("unexpected CDN redirect"))
@@ -104,7 +107,10 @@ impl Origin for Telegram {
     }
 
     async fn authorize(&self, dc: i32) -> Result<()> {
-        ensure!(dc != self.home, "Telegram home session is unauthorized");
+        ensure!(
+            dc != self.transport.home,
+            "Telegram home session is unauthorized"
+        );
         let tl::enums::auth::ExportedAuthorization::Authorization(auth) = self
             .client
             .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
@@ -150,17 +156,15 @@ impl Location {
 
 pub(super) struct Downloads<R = Telegram> {
     origin: R,
-    window: usize,
     reads: Arc<Reads>,
     locations: Mutex<LruCache<i32, Arc<Location>>>,
     flights: Arc<Mutex<Flights>>,
 }
 
 impl<R: Origin> Downloads<R> {
-    pub fn new(origin: R, reads: Arc<Reads>, window: usize) -> Self {
+    pub fn new(origin: R, reads: Arc<Reads>) -> Self {
         Self {
             origin,
-            window,
             reads,
             locations: Mutex::new(LruCache::new(256)),
             flights: Default::default(),
@@ -220,13 +224,18 @@ impl<R: Origin> Downloads<R> {
         let file = self.resolve(&location, doc.document_id, doc.size).await?;
         let id = file.id;
         let size = file.size;
-        let reads = self.reads.clone();
+        let prefetch = self.clone();
         let reader = self.clone();
         Ok(range::ordered(
             range,
             slots,
-            self.window,
-            move || reads.cooling(),
+            move || {
+                if prefetch.reads.cooling() {
+                    1
+                } else {
+                    prefetch.origin.window(file.dc.load(Ordering::Relaxed))
+                }
+            },
             move |part| {
                 let reader = reader.clone();
                 let location = location.clone();

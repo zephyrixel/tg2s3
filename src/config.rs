@@ -198,10 +198,20 @@ impl Config {
             }
         }
         let mut sessions = HashSet::new();
+        let mut auxiliary_dirs = HashSet::new();
         for (_, storage) in self.storages() {
             if !sessions.insert(&storage.grammers_session_path) {
                 bail!("independent Telegram storages need distinct grammers session paths");
             }
+            if storage.grammers_auxiliary_sessions > 0 {
+                auxiliary_dirs.insert(storage.auxiliary_dir());
+            }
+        }
+        if sessions
+            .iter()
+            .any(|p| p.ancestors().any(|dir| auxiliary_dirs.contains(dir)))
+        {
+            bail!("grammers session paths must be outside auxiliary session directories");
         }
         if self.allow_anonymous && (self.auth.has_keys() || self.has_public_reads()) {
             bail!(
@@ -324,6 +334,54 @@ mod tests {
         assert!(config.buckets["cloudreve"].allows_public_read("share/a"));
         assert!(!config.buckets["cloudreve"].allows_public_read("share-private/a"));
         config.require_telegram()?;
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_connections_resolve_locally_before_inheriting() -> Result<()> {
+        let parse = |s: &str| Config::parse(s, Path::new("."));
+        let limits =
+            |t: &TelegramConfig| (t.grammers_media_connections, t.grammers_auxiliary_sessions);
+        assert_eq!(limits(&parse("")?.telegram), (4, 4));
+        assert_eq!(
+            limits(&parse("telegram.grammers.media_connections=0")?.telegram),
+            (0, 4)
+        );
+        let config = parse(
+            r#"
+            [telegram.grammers]
+            extra_connections = 3
+            media_connections = 24
+            [buckets.A.telegram.grammers]
+            auxiliary_sessions = 0
+            [buckets.B.telegram.grammers]
+            extra_connections = 0
+            [buckets.C.telegram.grammers]
+            extra_connections = 8
+            auxiliary_sessions = 24
+            session_path = "private/channel.session.db"
+        "#,
+        )?;
+        let bucket = |name: &str| config.buckets[name].telegram.as_ref().unwrap();
+        assert_eq!(limits(&config.telegram), (24, 3));
+        assert_eq!(limits(bucket("A")), (24, 0));
+        assert_eq!(limits(bucket("B")), (0, 0));
+        assert_eq!(limits(bucket("C")), (8, 24));
+        assert_eq!(
+            bucket("C").auxiliary_dir(),
+            Path::new("./private/channel.session.db.aux")
+        );
+        assert_eq!(
+            limits(&parse("telegram.grammers.extra_connections = 32")?.telegram),
+            (32, 32)
+        );
+        for invalid in [
+            "telegram.grammers.auxiliary_sessions = -1",
+            "telegram.grammers.media_connections = 1025",
+            "buckets.A.telegram.grammers.session_path = 'a.db'\nbuckets.B.telegram.grammers.session_path = 'a.db.aux/1.sqlite3'",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 

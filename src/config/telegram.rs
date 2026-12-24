@@ -27,7 +27,9 @@ struct Grammers {
     session_path: Option<PathBuf>,
     chat_username: Option<String>,
     chat_access_hash: Option<i64>,
+    extra_connections: Option<usize>,
     media_connections: Option<usize>,
+    auxiliary_sessions: Option<usize>,
     max_flood_wait_secs: Option<u64>,
 }
 
@@ -69,6 +71,7 @@ pub struct TelegramConfig {
     pub grammers_chat_username: Option<String>,
     pub grammers_chat_access_hash: Option<i64>,
     pub grammers_media_connections: usize,
+    pub grammers_auxiliary_sessions: usize,
     pub grammers_max_flood_wait_secs: u64,
 }
 
@@ -101,6 +104,14 @@ impl Telegram {
             .trim();
         let g = &self.grammers;
         let defaults = &parent.grammers;
+        // A bucket's common setting overrides both inherited limits.
+        let connections = |specific: Option<usize>, inherited: Option<usize>| {
+            specific
+                .or(g.extra_connections)
+                .or(inherited)
+                .or(defaults.extra_connections)
+                .unwrap_or(4)
+        };
         let same_chat = Some(chat_id) == parent.chat_id
             && g.chat_username.is_none()
             && g.chat_access_hash.is_none();
@@ -166,10 +177,14 @@ impl Telegram {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             grammers_chat_access_hash: access_hash,
-            grammers_media_connections: g
-                .media_connections
-                .or(defaults.media_connections)
-                .unwrap_or(4),
+            grammers_media_connections: connections(
+                g.media_connections,
+                defaults.media_connections,
+            ),
+            grammers_auxiliary_sessions: connections(
+                g.auxiliary_sessions,
+                defaults.auxiliary_sessions,
+            ),
             grammers_max_flood_wait_secs: g
                 .max_flood_wait_secs
                 .or(defaults.max_flood_wait_secs)
@@ -179,6 +194,12 @@ impl Telegram {
 }
 
 impl TelegramConfig {
+    pub(crate) fn auxiliary_dir(&self) -> PathBuf {
+        let mut path = self.grammers_session_path.as_os_str().to_owned();
+        path.push(".aux");
+        path.into()
+    }
+
     pub(super) fn require_telegram(&self) -> Result<()> {
         if self.bot_token.is_empty() || self.chat_id == 0 {
             bail!(

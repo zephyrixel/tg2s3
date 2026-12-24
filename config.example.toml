@@ -25,7 +25,10 @@ timeout_secs = 300
 # chat_username = "storage_channel"
 # chat_access_hash = 1234567890123456789
 # session_path = "data/grammers.session.sqlite3"
-# media_connections = 4           # Per DC, shared by uploads and downloads. 0 uses the ordinary connection.
+# extra_connections = 4           # Common limit. Set to 0 without overrides for single-connection mode.
+# media_connections = 8           # Optional override for dedicated sockets per media DC.
+# auxiliary_sessions = 2          # Optional override for extra logins on the home DC without media.
+# Keep <session_path>.aux/ private and persistent alongside the primary session.
 # max_flood_wait_secs = 30         # Maximum wait for a grammers read. Zero fails fast.
 
 [s3]
@@ -72,7 +75,7 @@ max_age_seconds = 3600
 [limits]
 # Shared by all buckets and clients. Sizes in bytes, rates in bytes per second.
 upload_concurrency = 4            # Includes each in-flight grammers file part.
-download_concurrency = 4          # Includes spare slots used for read-ahead.
+download_concurrency = 8          # Includes read-ahead. Defaults to 4 when omitted.
 max_object_size = 53_687_091_200
 # Only the Bot API needs spool space for unknown lengths. Grammers streams them directly.
 # max_spool_bytes = 8_589_934_592  # Default 8 GiB. Zero disables unknown-length Bot API uploads.

@@ -357,7 +357,13 @@ api_hash = "replace-with-api-hash"
 chat_username = "storage_channel"
 # chat_access_hash = 1234567890123456789
 # session_path = "data/grammers.session.sqlite3"
-media_connections = 4
+extra_connections = 4
+# media_connections = 8
+# auxiliary_sessions = 2
+
+[limits]
+upload_concurrency = 4
+download_concurrency = 8  # Try 8 on high-latency links. The default is 4.
 ```
 
 Configure exactly one of `chat_username` and `chat_access_hash` under
@@ -368,26 +374,44 @@ both files together and restrict the session file permissions. The bot must
 be an administrator of the channel or supergroup, with message posting and
 deletion available.
 
-The optional `media_connections` setting caps dedicated TCP connections per
-data center (DC) for each grammers session. It defaults to 4 and supports
-bucket overrides. Set it to 0 to use the ordinary connection only. A value
-of 1 enables one dedicated connection. Authentication, message sends and
-deletions always use the ordinary connection.
+#### Parallel file transfers
 
-Uploads and downloads share the pool. Concurrent 512 KiB parts of a single
-document can use different sockets. Connections open on demand and are reused
-across files until idle for 60 seconds. Each socket adds about 2 MiB of
-grammers I/O buffers. Each in-flight upload part uses one global
-`limits.upload_concurrency` slot, including pack pre-uploads and repairs.
-Increasing the connection cap alone cannot increase the global transfer budgets.
+`extra_connections` defaults to 4 per grammers storage. It sets both limits
+below. An explicit limit overrides the common value in the same table.
+A bucket's `[buckets.NAME.telegram.grammers]` settings take precedence over
+global values, including a bucket's common value over either global limit.
 
-Only [dedicated media endpoints](https://core.telegram.org/api/datacenter#parallel-sessions)
-advertised by Telegram support parallel sockets here. Availability can differ
-between the bot's home DC for uploads and a document's DC for downloads.
-The `Telegram media routes` log shows `home_dc`, `media_dcs` and the configured
-cap. If no compatible endpoint is available or a connection cannot be opened,
-transfers can still use the existing ordinary connection. Telegram rate
-limits apply across the pool.
+| Setting | Where it applies | Default behavior |
+| --- | --- | --- |
+| `media_connections` | Each DC advertising a compatible [media endpoint](https://core.telegram.org/api/datacenter#parallel-sessions) | Up to 4 dedicated sockets, reused for 60 seconds after the last transfer |
+| `auxiliary_sessions` | Home DC when dedicated media is unavailable or disabled | Primary connection plus up to 4 independent bot logins |
+
+The two pools never stack on one DC. Other DCs without a media route use
+the ordinary connection. A failed media dial falls back to that connection.
+The primary session handles message sends, lookups, reference refreshes and
+deletes. Only file parts can use other connections.
+
+**Upgrading from single-connection mode** — `media_connections = 0` now
+disables only dedicated media sockets. Use `extra_connections = 0` with no
+overrides to disable both pools, or `auxiliary_sessions = 0` to keep only
+the previous media pool.
+
+Sessions start one at a time when all ready connections are busy. Uploads
+and downloads share these connections, including parts of a single document,
+pack pre-uploads and repairs. Global `limits.upload_concurrency` and
+`limits.download_concurrency` still bound in-flight parts. Raising a pool
+limit alone may have little effect. Compare throughput and latency with
+your own DC and workload.
+
+Keep `<session_path>.aux/` with the primary session, including in backups.
+Each numbered SQLite file holds an independent authorization. Protect these
+files like the bot token. Never copy a primary session into an auxiliary
+slot. Reducing the limit leaves unused files in place for later reuse.
+
+The logs show the home DC, available media routes and the ready session
+count. A login flood wait pauses further logins while established clients
+continue transferring. File rate limits apply across sessions. Enable
+`tg2s3::telegram::grammers::auxiliary=debug` to see individual assignments.
 
 In grammers mode each upload block is sent as a Telegram document and reads
 use MTProto range downloads. No Bot API `getFile` call or local Bot API file
@@ -622,8 +646,8 @@ chunks because of the public `getFile` download limit. A colocated local
 Bot API Server can be selected with
 `telegram.local_bot_api=true` and a custom `telegram.api_url`.
 
-The grammers backend additionally needs an API ID/API hash and a persistent
-session file. It defaults to 128 MiB chunks when `telegram.chunk_size` is omitted
+The grammers backend additionally needs an API ID/API hash and persistent
+session storage. It defaults to 128 MiB chunks when `telegram.chunk_size` is omitted
 and does not use the local Bot API cache.
 
 ## Storage boundaries and Multipart listing
