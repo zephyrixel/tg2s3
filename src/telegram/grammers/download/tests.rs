@@ -16,6 +16,7 @@ struct Mock {
     authorizations: AtomicUsize,
     requests: Mutex<Vec<(i32, i64, i32)>>,
     failures: Mutex<VecDeque<&'static str>>,
+    started: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
@@ -48,7 +49,10 @@ impl Origin for Mock {
         let mut end = SIZE.min(start + i64::from(request.limit));
         let action = self.failures.lock().unwrap().pop_front();
         match action {
-            Some("hold") => self.release.notified().await,
+            Some("hold") => {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
             Some("short") => end -= 1,
             Some(name) => {
                 tokio::task::yield_now().await;
@@ -109,6 +113,7 @@ async fn shared_ranges_survive_one_disconnect_and_retain_no_data() -> Result<()>
     let (mut a, mut b) = tokio::try_join!(open(&reader, 3..8), open(&reader, 7..10))?;
     assert!(poll!(a.try_next()).is_pending());
     assert!(poll!(b.try_next()).is_pending());
+    reader.origin.started.notified().await;
     drop(a);
     reader.origin.release.notify_one();
     assert_eq!(b.try_next().await?.unwrap().as_ref(), &[7, 8, 9]);
@@ -116,6 +121,7 @@ async fn shared_ranges_survive_one_disconnect_and_retain_no_data() -> Result<()>
     assert_eq!(*reader.origin.requests.lock().unwrap(), [(2, 0, 1024)]);
     let mut cancelled = open(&reader, 3..8).await?;
     assert!(poll!(cancelled.try_next()).is_pending());
+    reader.origin.started.notified().await;
     drop(cancelled);
     assert_eq!(
         open(&reader, 3..8).await?.try_next().await?.unwrap().len(),

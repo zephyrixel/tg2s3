@@ -193,7 +193,10 @@ impl GrammersClient {
         };
         let saved = tokio::time::timeout(self.timeout, save)
             .await?
-            .map_err(upload_error)?;
+            .map_err(|error| match media::transport_limit(&error) {
+                Some(limit) => invocation_error(error).context(limit),
+                None => upload_error(error),
+            })?;
         anyhow::ensure!(saved, "Telegram did not store the temporary file part");
         Ok(())
     }

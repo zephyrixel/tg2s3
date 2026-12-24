@@ -76,7 +76,9 @@ impl Reads {
                 Ok(data) => return Ok(data),
                 Err(error) => error,
             };
-            let Some(Rejection::RateLimited(seconds)) = rejection(&error) else {
+            let Some(Rejection::RateLimited(seconds)) =
+                rejection(&error).or_else(|| super::media::transport_limit(&error))
+            else {
                 return Err(invocation_error(error));
             };
             let until = {

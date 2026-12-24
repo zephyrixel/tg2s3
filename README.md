@@ -534,8 +534,11 @@ the wait for progress. Downloads time out while waiting for headers or the
 next chunk. Time spent serving a slow S3 reader is excluded. Bot API control
 requests keep a total deadline per attempt.
 
-For grammers, `telegram.timeout_secs` also bounds each download RPC. Readers
-on the same client share a Telegram flood cooldown. A read can wait up to
+For grammers, `telegram.timeout_secs` bounds each download and temporary
+upload RPC. Endpoint discovery and dialing each use at most a third of that
+budget, capped at five seconds. A transport-level 429 pauses new media
+connections to the affected DC for 30 seconds. Readers on the same client
+share a Telegram flood cooldown. A read can wait up to
 `telegram.grammers.max_flood_wait_secs` (default 30) and retry once. Longer
 waits or a repeated flood return `503 SlowDown` with `Retry-After` before
 headers are sent. A failure after headers interrupts the stream. An ambiguous

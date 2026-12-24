@@ -294,9 +294,10 @@ async fn unknown_length_streams_before_eof_and_packs_a_short_last_document() -> 
 async fn segment_flood_interrupts_a_stalled_unknown_length_body() -> Result<()> {
     let dir = tempdir()?;
     let (engine, client) = streamed_engine(&dir).await?;
-    *client.segment_failure.lock().unwrap() = Some((0, Rejection::RateLimited(1).into()));
+    // Part zero stays blocked. Part one must surface the flood immediately.
+    *client.segment_failure.lock().unwrap() = Some((1, Rejection::RateLimited(1).into()));
     let frames =
-        stream::iter([Ok(Bytes::from(vec![1; SEGMENT as usize + 1]))]).chain(stream::pending());
+        stream::iter([Ok(Bytes::from(vec![1; 2 * SEGMENT as usize + 1]))]).chain(stream::pending());
     let result = timeout(
         Duration::from_secs(3),
         engine.put_object(

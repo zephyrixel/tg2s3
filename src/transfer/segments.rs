@@ -3,8 +3,9 @@ use crate::block_store::{PartKind, Store, UploadReader};
 use crate::db::Db;
 use crate::telegram::PreparedDocument;
 use anyhow::{Result, ensure};
-use futures_util::{TryStreamExt, stream::FuturesOrdered};
+use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use md5::{Digest, Md5};
+use std::collections::BTreeSet;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
@@ -127,7 +128,10 @@ impl StreamUpload {
         kind: PartKind,
     ) -> Result<Vec<u8>> {
         let id = self.id;
-        let mut pending = FuturesOrdered::new();
+        // A slow earlier part must not hide a later rejection or stall the
+        // other sockets. Only the contiguous prefix is safe to resume from.
+        let mut pending = FuturesUnordered::new();
+        let mut outstanding = BTreeSet::new();
         let mut index = self.next;
         let mut tail = Vec::new();
         while remaining > 0 {
@@ -146,8 +150,8 @@ impl StreamUpload {
                 tokio::select! {
                     biased;
                     ack = pending.try_next(), if !pending.is_empty() => {
-                        ack?;
-                        self.next += 1;
+                        outstanding.remove(&ack?.expect("nonempty upload queue"));
+                        self.next = outstanding.first().copied().unwrap_or(index);
                     }
                     data = &mut next, if pending.len() < sender.window => break data?,
                 }
@@ -157,14 +161,21 @@ impl StreamUpload {
                 break;
             };
             remaining -= bytes.len() as u64;
-            pending.push_back(async move {
+            outstanding.insert(index);
+            pending.push(async move {
                 let _slot = slot;
-                sender.store.client.save_part(id, index, kind, bytes).await
+                sender
+                    .store
+                    .client
+                    .save_part(id, index, kind, bytes)
+                    .await?;
+                Ok::<_, anyhow::Error>(index)
             });
             index += 1;
         }
-        while pending.try_next().await?.is_some() {
-            self.next += 1;
+        while let Some(ack) = pending.try_next().await? {
+            outstanding.remove(&ack);
+            self.next = outstanding.first().copied().unwrap_or(index);
         }
         Ok(tail)
     }

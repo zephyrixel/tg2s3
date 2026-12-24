@@ -1,11 +1,12 @@
 //! Share only outstanding physical reads. No detached task or retained payload.
 use super::range::Part;
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, WeakShared};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tokio_util::task::AbortOnDropHandle;
 
 type Key = (i64, Part);
 type Fetch = BoxFuture<'static, Result<Bytes, Arc<anyhow::Error>>>;
@@ -51,9 +52,18 @@ pub(super) async fn share(
                 key,
                 generation,
             };
-            let task = async move {
+            // A reader may pause while a speculative segment is refreshing
+            // a shared reference or authorization. Keep that work moving and
+            // cancel the whole fetch when its last reader goes away.
+            let job = AbortOnDropHandle::new(tokio::spawn(async move {
                 let _entry = entry;
-                fetch.await.map_err(Arc::new)
+                fetch.await
+            }));
+            let task = async move {
+                job.await
+                    .context("Telegram read task stopped")
+                    .and_then(|r| r)
+                    .map_err(Arc::new)
             }
             .boxed()
             .shared();
