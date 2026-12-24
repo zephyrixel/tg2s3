@@ -17,6 +17,7 @@ pub struct GcReport {
     pub retried: usize,
     pub skipped: usize,
     pub expired_uploads: usize,
+    pub expired_receipts: usize,
     pub queued: usize,
 }
 
@@ -56,7 +57,11 @@ impl Engine {
             scanned_through = now();
             match self.collect(limit, maintenance).await {
                 Ok(report) => {
-                    if report.processed() > 0 || report.queued > 0 || report.expired_uploads > 0 {
+                    if report.processed() > 0
+                        || report.queued > 0
+                        || report.expired_uploads > 0
+                        || report.expired_receipts > 0
+                    {
                         tracing::info!(
                             completed = report.completed,
                             retried = report.retried,
@@ -64,10 +69,19 @@ impl Engine {
                             skipped = report.skipped,
                             queued = report.queued,
                             expired_uploads = report.expired_uploads,
+                            expired_receipts = report.expired_receipts,
                             "background Telegram garbage collection completed"
                         );
                     }
-                    if report.processed() > 0 && report.processed() + report.skipped >= limit {
+                    // Continue full maintenance batches without waiting an entire
+                    // interval. A manual GC invocation still does just one batch.
+                    if report.expired_receipts == limit
+                        || report.expired_uploads == limit
+                        || report.queued == limit
+                    {
+                        timer.reset_immediately();
+                    } else if report.processed() > 0 && report.processed() + report.skipped >= limit
+                    {
                         self.db.wake_gc();
                     }
                 }
@@ -105,6 +119,7 @@ impl Engine {
                 }
             }
             let timestamp = now();
+            report.expired_receipts = self.db.expire_receipts(timestamp, limit).await?;
             report.expired_uploads = self.db.expire_uploads(timestamp, limit).await?;
             report.queued = self.db.queue_stale_blocks(timestamp - 3600, limit).await?;
         }

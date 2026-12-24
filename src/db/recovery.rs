@@ -1,4 +1,4 @@
-use super::lock_database;
+use super::{Db, MIGRATOR, lock_database};
 use crate::model::MessageLocator;
 use anyhow::{Context, Result, ensure};
 use sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
@@ -79,5 +79,42 @@ impl Recovery {
         };
         connection.close().await?;
         Ok(result.rows_affected())
+    }
+}
+
+impl Db {
+    /// Explicit offline maintenance. Avoid the time and temporary disk
+    /// space of VACUUM on ordinary opens, including after an upgrade.
+    pub async fn compact(path: &Path) -> Result<(i64, i64)> {
+        let path = path.canonicalize().context("open existing catalog")?;
+        let _owner = lock_database(&path)?;
+        let mut connection = SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .connect()
+            .await?;
+        let catalog: bool = sqlx::query_scalar(
+            "SELECT count(*) = 2 FROM sqlite_schema WHERE type='table'
+             AND name IN ('objects', 'telegram_blocks')",
+        )
+        .fetch_one(&mut connection)
+        .await?;
+        ensure!(catalog, "not a tg2s3 catalog");
+        let size = "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size";
+        let before = sqlx::query_scalar(size).fetch_one(&mut connection).await?;
+        MIGRATOR
+            .run(&mut connection)
+            .await
+            .context("upgrade catalog before compaction")?;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut connection)
+            .await?;
+        sqlx::query("VACUUM")
+            .execute(&mut connection)
+            .await
+            .context("compact SQLite catalog")?;
+        let after = sqlx::query_scalar(size).fetch_one(&mut connection).await?;
+        connection.close().await?;
+        Ok((before, after))
     }
 }

@@ -57,7 +57,7 @@ disconnect stops further reads, though an RPC already submitted to grammers
 can still finish. Completed file data is not cached.
 
 This is a single-process local service. Stop the server before running
-`inspect`, `doctor`, `pack` or `gc` on the same volume. Writers take an exclusive
+`inspect`, `doctor`, `compact`, `pack` or `gc` on the same volume. Writers take an exclusive
 catalog lock (`<database>.tg2s3.lock`). Offline readers share the lock.
 Do not move or replace the database or lock file while it is open. Do not
 share one data directory between instances using different catalog paths.
@@ -649,6 +649,23 @@ to support local placement. Allow disk space for the table copies and WAL
 during the upgrade even with packing disabled. Existing document IDs and
 byte offsets are preserved. No Telegram re-upload is needed.
 
+The compact manifest migration rebuilds the object and multipart tables.
+It keeps existing object IDs, byte ranges, S3 part numbers and checksums.
+It stores object spans in byte order and uses integer references for pending
+part spans. Ordinary PUTs now publish their final manifest directly. A small
+reservation protects the bucket and tracks staged sends until publication.
+Allow space for the table copies and WAL during the first upgrade.
+
+SQLite reuses free pages after migration or deletion. To return that space
+to the filesystem, stop the service, back up the volume and run
+`tg2s3 compact` with the same configuration. This optional offline command
+applies any pending catalog migrations, checkpoints the WAL, runs SQLite
+[`VACUUM`](https://www.sqlite.org/lang_vacuum.html) and reports the catalog
+size before and after in bytes. Allow up to twice the database size in
+free space for the vacuum step. The command does not contact Telegram,
+run recovery or touch pack files. If compaction fails after migrations
+commit, those upgrades remain in place.
+
 For an upgrade, stop the service and back up the complete volume. Run
 `tg2s3 doctor` with the original storage configuration, then `tg2s3 inspect`.
 Check the integrity, foreign keys, reference anomalies and pending jobs
@@ -735,9 +752,10 @@ tg2s3 gc --limit 100
   Both commands take the writer lock and update local state only.
 - `gc` without a subcommand or `--dry-run` is live. It performs normal startup
   recovery and may delete remote messages. It reports completed, retried,
-  blocked and skipped work, expired uploads and newly queued stale blocks.
+  blocked and skipped work, expired uploads and receipts, and newly queued stale blocks.
   `gc.limit` sets separate budgets for maintenance and remote work. The
-  background worker also wakes when references are released or retries are due.
+  background worker continues full maintenance batches without waiting a full
+  interval. It also wakes when references are released or retries are due.
 
 ### Pack recovery
 

@@ -162,7 +162,7 @@ async fn insert_staged_block(
     .bind(block.backend.as_str())
     .bind(document.document_id)
     .bind(&document.file_id)
-    .bind(&document.file_unique_id)
+    .bind(document.stored_unique_id())
     .bind(block.size)
     .bind(document.message_date)
     .bind(now())

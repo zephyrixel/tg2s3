@@ -2,7 +2,7 @@ use crate::db::Db;
 use std::sync::Mutex;
 
 /// Each in-flight block owns a share of this guard. When the last task exits,
-/// any acknowledged IDs not adopted by save_part go to the durable queue.
+/// any acknowledged IDs not adopted by publication go to the durable queue.
 pub(super) struct StagedBlocks {
     db: Db,
     upload_id: String,

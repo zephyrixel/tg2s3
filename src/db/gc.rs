@@ -121,7 +121,7 @@ impl Db {
 
     pub(crate) async fn gc_block(&self, ids: &[i64], reason: &str) -> Result<()> {
         sqlx::query(
-            "UPDATE gc_queue SET state = 'blocked', reason = ?1, last_error = ?1
+            "UPDATE gc_queue SET state = 'blocked', reason = ?1, last_error = NULL
              WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each(?2))",
         )
         .bind(reason)
@@ -147,7 +147,7 @@ impl Db {
         }
         // Each job keeps its own backoff even in a mixed batch.
         sqlx::query(
-            "UPDATE gc_queue SET attempts = attempts + 1, reason = ?1, last_error = ?1,
+            "UPDATE gc_queue SET attempts = attempts + 1, reason = ?1, last_error = NULL,
                next_attempt = coalesce(?2, ?3 + min(3600, 30 << min(attempts, 7)))
              WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each(?4))",
         )
@@ -176,7 +176,7 @@ impl Db {
     }
 
     /// Only blocks still belonging to this failed transfer may be released.
-    /// Adoption clears staging_upload_id in the same transaction as save_part.
+    /// The transaction publishing a part or PUT clears staging_upload_id.
     pub(crate) async fn release_staged(&self, upload_id: &str, ids: &[i64]) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut released = 0;

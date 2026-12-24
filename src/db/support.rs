@@ -62,7 +62,7 @@ pub(super) async fn load_object_blocks_tx(
                 b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
                 ob.document_offset, b.size AS document_size, b.storage_id, b.local_token
          FROM object_blocks ob JOIN readable_blocks b ON b.id = ob.block_id
-         WHERE ob.object_id = ?1 ORDER BY ob.ordinal",
+         WHERE ob.object_id = ?1 ORDER BY ob.byte_offset",
     )
     .bind(object_id)
     .fetch(&mut **tx);
@@ -85,13 +85,22 @@ pub(super) fn block_from_row(row: SqliteRow) -> Result<BlockRef> {
         backend,
         location: match row.try_get::<Option<&str>, _>("local_token")? {
             Some(token) => BlockLocation::Local(token.parse()?),
-            None => BlockLocation::Telegram(RemoteDocument {
-                message_id: row.try_get("message_id")?,
-                document_id: row.get(7),
-                file_id: row.try_get("file_id")?,
-                file_unique_id: row.get(9),
-                message_date: row.try_get("message_date")?,
-            }),
+            None => {
+                let document_id: Option<i64> = row.get(7);
+                let mut file_unique_id: String = row.get(9);
+                if file_unique_id.is_empty()
+                    && let Some(id) = document_id
+                {
+                    file_unique_id = id.to_string();
+                }
+                BlockLocation::Telegram(RemoteDocument {
+                    message_id: row.try_get("message_id")?,
+                    document_id,
+                    file_id: row.try_get("file_id")?,
+                    file_unique_id,
+                    message_date: row.try_get("message_date")?,
+                })
+            }
         },
         document_offset: row.get("document_offset"),
         document_size: row.get("document_size"),
@@ -165,6 +174,14 @@ pub(super) async fn remove_existing_object(
     key: &str,
     condition: &ObjectCondition,
 ) -> Result<bool> {
+    if condition.is_unconditional() {
+        let removed = sqlx::query("DELETE FROM objects WHERE bucket = ?1 AND object_key = ?2")
+            .bind(bucket)
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(removed.rows_affected() != 0);
+    }
     let old = sqlx::query("SELECT id, etag FROM objects WHERE bucket = ?1 AND object_key = ?2")
         .bind(bucket)
         .bind(key)

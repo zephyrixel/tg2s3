@@ -1,5 +1,6 @@
 use super::Db;
 use crate::config::PackingConfig;
+use crate::db::UploadTarget;
 use crate::model::{BlockLocation, BlockRef, PartRecord};
 use crate::packing::{Append, Destination, now_ms};
 use crate::request_error::RequestError;
@@ -97,13 +98,14 @@ impl Db {
         })
     }
 
-    pub(crate) async fn attach_spans(
+    pub(crate) async fn attach_spans<T: UploadTarget>(
         &self,
         plan: &[Append],
         dest: &Destination,
-        part: &mut PartRecord,
+        mut part: PartRecord,
         config: &PackingConfig,
-    ) -> Result<()> {
+        target: T,
+    ) -> Result<T::Output> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = now_ms();
         let idle = now + config.idle_secs as i64 * 1000;
@@ -154,9 +156,6 @@ impl Db {
             }
             offset += append.size as i64;
         }
-        let released = Self::save_part_tx(&mut tx, part, None).await?;
-        tx.commit().await?;
-        self.released(released);
-        Ok(())
+        self.finish_upload(target, part, tx).await
     }
 }

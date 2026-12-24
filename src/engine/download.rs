@@ -20,7 +20,6 @@ impl Engine {
         key: &str,
         part: Option<i32>,
     ) -> Result<ObjectHead> {
-        self.require_bucket(bucket).await?;
         self.db.object_head(bucket, key, part).await
     }
 
@@ -31,7 +30,6 @@ impl Engine {
         marker: i32,
         limit: usize,
     ) -> Result<(ObjectHead, Vec<StoredPart>)> {
-        self.require_bucket(bucket).await?;
         self.db.object_attributes(bucket, key, marker, limit).await
     }
 
@@ -42,7 +40,6 @@ impl Engine {
         part: Option<i32>,
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<OpenRead> {
-        self.require_bucket(bucket).await?;
         let permit = self.limits.admission.acquire().await?;
         let snapshot = self.db.pin_object(bucket, key, part, select).await?;
         Ok(OpenRead { snapshot, permit })

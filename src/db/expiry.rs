@@ -4,6 +4,8 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+pub(super) const RECEIPT_TTL: i64 = 7 * 86400;
+
 /// Shared leases count in-flight part uploads, copies and completions.
 /// A zero count reserves an idle upload for the expiry transaction.
 #[derive(Default)]
@@ -54,16 +56,20 @@ impl Db {
         })
     }
 
-    pub(crate) async fn expire_uploads(&self, now: i64, limit: usize) -> Result<usize> {
-        sqlx::query(
+    pub(crate) async fn expire_receipts(&self, now: i64, limit: usize) -> Result<usize> {
+        let deleted = sqlx::query(
             "DELETE FROM multipart_receipts WHERE upload_id IN (
                  SELECT upload_id FROM multipart_receipts WHERE completed_at <= ?1
                  ORDER BY completed_at LIMIT ?2)",
         )
-        .bind(now - 7 * 86400)
+        .bind(now - RECEIPT_TTL)
         .bind(limit as i64)
         .execute(&self.pool)
         .await?;
+        Ok(deleted.rows_affected() as usize)
+    }
+
+    pub(crate) async fn expire_uploads(&self, now: i64, limit: usize) -> Result<usize> {
         // Look past busy uploads even with a one-item maintenance budget.
         let busy = self.uploads.0.lock().expect("upload leases poisoned").len();
         let ids = sqlx::query_scalar::<_, String>(

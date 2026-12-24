@@ -1,16 +1,16 @@
 use super::Engine;
+use crate::db::UploadTarget;
 use crate::engine::UploadInput;
-use crate::model::PartRecord;
 use anyhow::Result;
 
 impl Engine {
-    pub(super) async fn store_part(
+    pub(super) async fn store_upload<T: UploadTarget>(
         &self,
         bucket: &str,
         upload_id: &str,
-        part_number: i32,
+        target: T,
         body: UploadInput,
-    ) -> Result<PartRecord> {
+    ) -> Result<T::Output> {
         let context = crate::transfer::UploadContext::new(
             &self.db,
             upload_id,
@@ -19,6 +19,6 @@ impl Engine {
             self.limits.clone(),
             self.upload_slots.clone(),
         );
-        crate::transfer::upload(&context, bucket, upload_id, part_number, body).await
+        crate::transfer::upload(&context, bucket, upload_id, target, body).await
     }
 }

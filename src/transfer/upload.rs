@@ -8,10 +8,10 @@ mod tests;
 use super::segments::{SEGMENT, StreamUpload};
 use crate::block_store::{Store, UploadReader};
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{Db, UploadTarget};
 use crate::engine::UploadInput;
 use crate::limits::TransferLimits;
-use crate::model::{BlockRef, PartRecord, TelegramBackend};
+use crate::model::{BlockRef, TelegramBackend};
 use crate::packing::Destination;
 use anyhow::{Result, anyhow};
 use body::UploadBody;
@@ -63,13 +63,14 @@ struct BlockSpec {
     size: u64,
 }
 
-pub(crate) async fn upload(
+pub(crate) async fn upload<T: UploadTarget>(
     context: &UploadContext,
     bucket: &str,
     upload_id: &str,
-    part_number: i32,
+    target: T,
     body: UploadInput,
-) -> Result<PartRecord> {
+) -> Result<T::Output> {
+    let part_number = target.number();
     let config = &context.config;
     let expected_length = body.length;
     let mut input = UploadBody::new(body, context.limits.clone());
@@ -151,7 +152,7 @@ pub(crate) async fn upload(
                 source = Some(Box::pin(std::io::Cursor::new(bytes)));
             }
             if let Some(permit) = context.db.packs.admit(dest, config).await? {
-                return packed::store(context, permit, input, source, uploads).await;
+                return packed::store(context, permit, input, source, uploads, target).await;
             }
         }
 
@@ -174,9 +175,9 @@ pub(crate) async fn upload(
         ordinal += 1;
     }
     let part = input.finish(upload_id, part_number, uploads.finish().await?)?;
-    context.db.save_part(&part, None).await?;
+    let result = context.db.finish_remote(target, part).await?;
     context.staged.adopted();
-    Ok(part)
+    Ok(result)
 }
 
 async fn spool_input(

@@ -10,20 +10,37 @@ use super::Db;
 use super::support::{load_object_blocks_tx, now, parse_metadata, remove_existing_object};
 
 impl Db {
-    pub(crate) async fn etag(&self, bucket: &str, key: &str) -> Result<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT etag FROM objects WHERE bucket = ?1 AND object_key = ?2")
-                .bind(bucket)
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?,
+    /// Fail conditional writes before reading their bodies. The writer
+    /// repeats this check in the publishing transaction.
+    pub(crate) async fn check_write(
+        &self,
+        bucket: &str,
+        key: &str,
+        condition: &ObjectCondition,
+    ) -> Result<()> {
+        if condition.is_unconditional() {
+            return Ok(());
+        }
+        let etag = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT o.etag FROM buckets b LEFT JOIN objects o
+             ON o.bucket=b.name AND o.object_key=?2 WHERE b.name=?1",
         )
+        .bind(bucket)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(RequestError::NoSuchBucket)?;
+        anyhow::ensure!(
+            condition.allows(etag.as_deref()),
+            RequestError::PreconditionFailed
+        );
+        Ok(())
     }
 
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectRecord>> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT id, generation, size, etag, metadata_json, created_at, modified_at
+            "SELECT id, lower(hex(generation)) AS generation, size, etag, metadata_json, created_at, modified_at
              FROM objects WHERE bucket = ?1 AND object_key = ?2",
         )
         .bind(bucket)
@@ -136,7 +153,7 @@ impl Db {
         // The generation distinguishes an overwritten source even if SQLite
         // reused its row ID. Keep both manifests entirely inside SQLite.
         let same_key: bool = sqlx::query_scalar(
-            "SELECT bucket = ?1 AND object_key = ?2 FROM objects WHERE id = ?3 AND generation = ?4",
+            "SELECT bucket = ?1 AND object_key = ?2 FROM objects WHERE id = ?3 AND generation = unhex(?4)",
         )
         .bind(bucket)
         .bind(key)
@@ -155,7 +172,7 @@ impl Db {
                 anyhow::bail!(RequestError::PreconditionFailed);
             }
             sqlx::query(
-                "UPDATE objects SET metadata_json = ?1, modified_at = ?2, generation = ?3
+                "UPDATE objects SET metadata_json = ?1, modified_at = ?2, generation = unhex(?3)
                  WHERE id = ?4",
             )
             .bind(serde_json::to_string(&metadata)?)
@@ -176,7 +193,7 @@ impl Db {
         let object_row = sqlx::query(
             "INSERT INTO objects
              (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, unhex(?7))
              RETURNING id",
         )
         .bind(bucket)
@@ -197,14 +214,16 @@ impl Db {
         .bind(source.id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO object_parts(object_id, part_number, byte_offset, size, etag, checksum_json)
-             SELECT ?1, part_number, byte_offset, size, etag, checksum_json FROM object_parts WHERE object_id = ?2",
-        )
-        .bind(object_id)
-        .bind(source.id)
-        .execute(&mut *tx)
-        .await?;
+        if source.metadata.part_count.is_some() {
+            sqlx::query(
+                "INSERT INTO object_parts(object_id, part_number, byte_offset, size, etag, checksum_json)
+                 SELECT ?1, part_number, byte_offset, size, etag, checksum_json FROM object_parts WHERE object_id = ?2",
+            )
+            .bind(object_id)
+            .bind(source.id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         self.released(released);
         Ok(ObjectHead {

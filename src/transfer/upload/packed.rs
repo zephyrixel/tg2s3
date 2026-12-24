@@ -1,4 +1,4 @@
-use super::{InFlight, PartRecord, UploadBody, UploadContext, UploadReader};
+use super::{InFlight, UploadBody, UploadContext, UploadReader, UploadTarget};
 use crate::model::TelegramBackend;
 use crate::packing::{APPEND_BUFFER, AppendFile, AppendPermit, Packs};
 use crate::transfer::segments::prefix_size;
@@ -6,13 +6,14 @@ use anyhow::{Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::sync::CancellationToken;
 
-pub(super) async fn store(
+pub(super) async fn store<T: UploadTarget>(
     context: &UploadContext,
     permit: AppendPermit,
     mut input: UploadBody,
     source: Option<UploadReader>,
     mut uploads: InFlight,
-) -> Result<PartRecord> {
+    target: T,
+) -> Result<T::Output> {
     let context = context.clone();
     let cancel = CancellationToken::new();
     let _on_disconnect = cancel.clone().drop_guard();
@@ -26,6 +27,7 @@ pub(super) async fn store(
                 permit,
                 &context.config.packing,
                 &cancel,
+                target,
                 async |dest, files| {
                     // A direct prefix and the local tail share one S3 digest and
                     // one catalog commit. Keep the staged prefix alive through both.

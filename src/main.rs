@@ -35,6 +35,8 @@ enum Command {
     Doctor,
     /// Inspect a stopped catalog without migration, recovery or Telegram access.
     Inspect(inspect::Inspect),
+    /// Upgrade and compact a stopped SQLite catalog offline. Requires temporary disk space.
+    Compact,
     /// Drain durable local packs or unblock a single failed send.
     Pack {
         #[command(subcommand)]
@@ -98,6 +100,11 @@ async fn main() -> Result<()> {
         .init();
     match cli.command {
         Command::Serve => serve(config).await,
+        Command::Compact => {
+            let (before, after) = tg2s3::db::Db::compact(&config.db_path).await?;
+            println!("catalog bytes before={before} after={after}");
+            Ok(())
+        }
         Command::Init | Command::Doctor => {
             let path = config.db_path.clone();
             let engine = bootstrap::prepare(config).await?;
@@ -244,12 +251,13 @@ async fn gc(config: Config, limit: Option<usize>, dry_run: bool) -> Result<()> {
     }
     let report = bootstrap::prepare(config).await?.run_gc(limit).await?;
     println!(
-        "completed={} retried={} blocked={} skipped={} expired_uploads={} queued={}",
+        "completed={} retried={} blocked={} skipped={} expired_uploads={} expired_receipts={} queued={}",
         report.completed,
         report.retried,
         report.blocked,
         report.skipped,
         report.expired_uploads,
+        report.expired_receipts,
         report.queued
     );
     Ok(())

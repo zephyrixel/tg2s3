@@ -1,6 +1,6 @@
 use super::{AppendFile, Destination, Packs, Pending, Writer};
 use crate::config::{Config, PackingConfig};
-use crate::db::Db;
+use crate::db::{Db, UploadTarget};
 use crate::model::PartRecord;
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow};
@@ -102,14 +102,15 @@ impl Packs {
 
     /// Only this handoff runs in a task that survives cancellation.
     /// Cancellation interrupts the input stream, never the commit or rollback.
-    pub async fn store(
+    pub async fn store<T: UploadTarget>(
         &self,
         db: &Db,
         permit: AppendPermit,
         config: &PackingConfig,
         cancel: &CancellationToken,
+        target: T,
         write: impl AsyncFnOnce(&Destination, &mut [AppendFile]) -> Result<PartRecord>,
-    ) -> Result<PartRecord> {
+    ) -> Result<T::Output> {
         let AppendPermit {
             mut state,
             writer,
@@ -123,11 +124,10 @@ impl Packs {
         drop(state);
 
         let result = async {
-            let mut part = self
+            let part = self
                 .append(&plan, cancel, async |files| write(&dest, files).await)
                 .await?;
-            db.attach_spans(&plan, &dest, &mut part, config).await?;
-            Ok(part)
+            db.attach_spans(&plan, &dest, part, config, target).await
         }
         .await;
 

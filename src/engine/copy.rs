@@ -30,12 +30,8 @@ impl Engine {
                 .copy_object(source, bucket, key, &metadata, condition)
                 .await;
         }
-        self.require_bucket(bucket).await?;
         check_size(Some(source.size), self.config.max_object_size)?;
-        ensure!(
-            condition.allows(self.db.etag(bucket, key).await?.as_deref()),
-            RequestError::PreconditionFailed
-        );
+        self.db.check_write(bucket, key, condition).await?;
         let read = self
             .open_read(source_bucket, source_key, None, |head| {
                 ensure!(
@@ -82,6 +78,7 @@ impl Engine {
         let size = range.end - range.start;
         check_size(Some(size), self.config.max_object_size)?;
         let head = &read.snapshot.head;
+        let source_id = head.id;
         let generation = head.generation.clone();
         // Concurrent copies of the same source must choose the same algorithm
         // even when only some ranges align with cached source parts.
@@ -97,7 +94,9 @@ impl Engine {
         {
             let mut body = self.copy_input(read);
             body.checksums.prepare(algorithm)?;
-            return self.store_part(bucket, upload_id, part_number, body).await;
+            return self
+                .store_upload(bucket, upload_id, crate::db::Part(part_number), body)
+                .await;
         }
 
         // A matching source part already has the exact MD5 and checksum.
@@ -149,7 +148,9 @@ impl Engine {
             size,
             blocks,
         };
-        self.db.save_part(&part, Some(&generation)).await?;
+        self.db
+            .save_part(&part, Some((source_id, &generation)))
+            .await?;
         Ok(part)
     }
 }

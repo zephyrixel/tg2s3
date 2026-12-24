@@ -39,7 +39,8 @@ impl Db {
     pub(crate) async fn next_pack_check(&self, since_ms: i64) -> Result<Option<i64>> {
         Ok(sqlx::query_scalar(
             "SELECT min(due) FROM (
-                SELECT min(deadline_ms) AS due FROM local_packs WHERE status='open' AND deadline_ms>?2
+                SELECT min(deadline_ms) AS due FROM local_packs INDEXED BY idx_pack_deadline
+                WHERE status='open' AND deadline_ms>?2
                 UNION ALL SELECT min(retry_at)*1000 FROM local_packs WHERE status IN ('open','ready') AND retry_at>?1
                 UNION ALL SELECT min(retry_at)*1000 FROM gc_bot_limits WHERE retry_at>?1
              )"
@@ -89,7 +90,7 @@ impl Db {
         sqlx::query(
             "UPDATE telegram_blocks SET message_id=?, message_date=?, document_id=?, file_id=?, file_unique_id=? WHERE id=?"
         ).bind(doc.message_id).bind(doc.message_date).bind(doc.document_id)
-            .bind(&doc.file_id).bind(&doc.file_unique_id).bind(id).execute(&mut *tx).await?;
+            .bind(&doc.file_id).bind(doc.stored_unique_id()).bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM telegram_upload_attempts WHERE attempt_id=?")
             .bind(attempt)
             .execute(&mut *tx)

@@ -43,23 +43,15 @@ impl Engine {
         } else {
             serde_json::to_vec(&(request, &condition.if_match, &condition.if_none_match))?
         };
-        let fingerprint = hex::encode(Sha256::digest(fingerprint));
-        if let Some(receipt) = self
-            .db
-            .multipart_receipt(upload_id, bucket, key, &fingerprint)
-            .await?
-        {
-            return Ok(receipt);
-        }
-
+        let fingerprint = Sha256::digest(fingerprint);
         let result = self
             .complete_live_upload(bucket, key, upload_id, request, condition, &fingerprint)
             .await;
         match result {
             Ok(receipt) => Ok(receipt),
             Err(error) => {
-                // Another identical completion may have consumed the upload
-                // between our metadata/part reads and the publication commit.
+                // Only a replay or concurrent completion needs a receipt lookup.
+                // The normal success path already has the result.
                 match self
                     .db
                     .multipart_receipt(upload_id, bucket, key, &fingerprint)
@@ -79,10 +71,10 @@ impl Engine {
         upload_id: &str,
         request: &CompletionRequest,
         condition: &ObjectCondition,
-        fingerprint: &str,
+        fingerprint: &[u8],
     ) -> Result<MultipartCompletion> {
         let _lease = self.db.pin_upload(upload_id)?;
-        let spec = self.require_upload(bucket, key, upload_id).await?;
+        let spec = self.db.upload_spec(bucket, key, upload_id, None).await?;
         let requested = &request.parts;
         // Both lists are in ascending part-number order. A single pass
         // selects the requested subset before any blocks are loaded.

@@ -1,20 +1,16 @@
-use crate::checksum::{Algorithm, Checksum, ChecksumSpec};
+use crate::checksum::{Checksum, ChecksumSpec};
 use crate::model::{
     MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord, UploadListing,
     UploadRecord, key_successor,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
-use sqlx::Row;
 use sqlx::types::Json;
-use uuid::Uuid;
+use sqlx::{QueryBuilder, Row};
 
 use super::Db;
-use super::parts::{record_object_parts, verify_parts_tx};
-use super::support::{
-    insert_object_blocks, now, queue_unattached, remove_existing_object, upload_from_row,
-    validate_parts_layout,
-};
+use super::parts::verify_parts_tx;
+use super::support::{queue_unattached, upload_from_row, validate_parts_layout};
 
 impl Db {
     pub async fn create_upload(&self, upload: &UploadRecord) -> Result<()> {
@@ -59,31 +55,38 @@ impl Db {
         row.map(upload_from_row).transpose()
     }
 
-    /// An initiation directive wins. Otherwise reuse an existing sibling's
-    /// algorithm, excluding the part being replaced and pre-migration rows.
-    pub(crate) async fn part_algorithm(
+    /// Check the bucket, upload identity and checksum policy in one lookup.
+    /// Only a new part can inherit the algorithm of an existing sibling.
+    pub(crate) async fn upload_spec(
         &self,
         bucket: &str,
         key: &str,
         upload: &str,
-        number: i32,
-    ) -> Result<Option<Algorithm>> {
-        let spec = sqlx::query_scalar::<_, Option<Json<ChecksumSpec>>>(
-            "SELECT coalesce(json_extract(u.metadata_json, '$.checksum_spec'), (
-                 SELECT json_extract(p.checksum_json, '$.spec') FROM multipart_parts p
-                 WHERE p.upload_id = u.upload_id AND p.part_number <> ?4
-                   AND p.checksum_json IS NOT NULL ORDER BY p.part_number LIMIT 1
-             )) FROM multipart_uploads u
-             WHERE u.upload_id = ?1 AND u.bucket = ?2 AND u.object_key = ?3 AND u.kind = 'multipart'",
+        replacing: Option<i32>,
+    ) -> Result<Option<ChecksumSpec>> {
+        let (found, spec) = sqlx::query_as::<_, (bool, Option<Json<ChecksumSpec>>)>(
+            "SELECT u.upload_id IS NOT NULL,
+                    coalesce(json_extract(u.metadata_json, '$.checksum_spec'),
+                    CASE WHEN ?4 IS NOT NULL THEN (
+                        SELECT json_extract(p.checksum_json, '$.spec') FROM multipart_parts p
+                        WHERE p.upload_id = u.upload_id AND p.part_number <> ?4
+                          AND p.checksum_json IS NOT NULL ORDER BY p.part_number LIMIT 1
+                    ) END)
+             FROM buckets b LEFT JOIN multipart_uploads u
+               ON u.bucket = b.name AND u.upload_id = ?1 AND u.object_key = ?3 AND u.kind = 'multipart'
+             WHERE b.name = ?2",
         )
         .bind(upload)
         .bind(bucket)
         .bind(key)
-        .bind(number)
+        .bind(replacing)
         .fetch_optional(&self.pool)
         .await?
-        .ok_or(RequestError::NoSuchUpload)?;
-        Ok(spec.map(|Json(s)| s.algorithm))
+        .ok_or(RequestError::NoSuchBucket)?;
+        if !found {
+            bail!(RequestError::NoSuchUpload);
+        }
+        Ok(spec.map(|Json(spec)| spec))
     }
 
     pub(crate) async fn part_page(
@@ -144,25 +147,32 @@ impl Db {
         after_upload: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<Vec<UploadListing>> {
-        let upper = key_successor(prefix);
-        let rows = sqlx::query(
+        // Bind a real upper bound so a narrow or empty prefix stops at
+        // its successor. A marker inside one key seeks by its full cursor.
+        let mut sql = QueryBuilder::new(
             "SELECT object_key, upload_id, created_at FROM multipart_uploads
-             WHERE bucket = ?1 AND kind = 'multipart'
-               AND object_key >= ?2 AND (?3 IS NULL OR object_key < ?3)
-               AND object_key >= ?4
-               AND (object_key > ?4 OR ?5 OR (created_at, upload_id) > (?6, ?7))
-             ORDER BY object_key, created_at, upload_id LIMIT ?8",
-        )
-        .bind(bucket)
-        .bind(prefix)
-        .bind(upper)
-        .bind(lower)
-        .bind(inclusive)
-        .bind(after_upload.map(|(created_at, _)| created_at))
-        .bind(after_upload.map(|(_, id)| id))
-        .bind(i64::try_from(limit)?)
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE kind='multipart' AND bucket = ",
+        );
+        sql.push_bind(bucket);
+        if prefix > lower || inclusive {
+            sql.push(" AND object_key >= ").push_bind(prefix.max(lower));
+        } else if let Some((time, id)) = after_upload {
+            sql.push(" AND (object_key, created_at, upload_id) > (")
+                .push_bind(lower)
+                .push(", ")
+                .push_bind(time)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        } else {
+            sql.push(" AND object_key > ").push_bind(lower);
+        }
+        if let Some(upper) = key_successor(prefix) {
+            sql.push(" AND object_key < ").push_bind(upper);
+        }
+        sql.push(" ORDER BY object_key, created_at, upload_id LIMIT ")
+            .push_bind(i64::try_from(limit)?);
+        let rows = sql.build().fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
             .map(|row| UploadListing {
@@ -192,7 +202,7 @@ impl Db {
         etag: &str,
         parts: Vec<PartRecord>,
         condition: &ObjectCondition,
-        completion: Option<(&str, Option<Checksum>)>,
+        completion: Option<(&[u8], Option<Checksum>)>,
     ) -> Result<Option<ObjectRecord>> {
         if validate_parts_layout(&parts)? != size {
             bail!("object storage layout is invalid");
@@ -206,86 +216,25 @@ impl Db {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(upload) = upload else {
-            tx.rollback().await?;
             return Ok(None);
         };
         let has_unused = verify_parts_tx(&mut tx, upload_id, &parts).await?;
-        let bucket: String = upload.get("bucket");
-        let key: String = upload.get("object_key");
-        let mut metadata = super::support::parse_metadata(upload.get("metadata_json"))?;
-        metadata.checksum_spec = None;
-        if let Some((_, checksum)) = &completion {
-            metadata.part_count = Some(parts.len());
-            metadata.checksum = checksum.clone();
-        } else {
-            metadata.checksum = parts.first().and_then(|part| part.checksum.clone());
-        }
-        let generation = Uuid::new_v4().simple().to_string();
-        let created_at: i64 = upload.get("created_at");
-        let released = remove_existing_object(&mut tx, &bucket, &key, condition).await?;
-        let modified_at = now();
-        let object_row = sqlx::query(
-            "INSERT INTO objects
-             (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             RETURNING id",
+        let (object, released) = super::publication::publish(
+            &mut tx,
+            upload_from_row(upload)?,
+            size,
+            etag,
+            parts,
+            condition,
+            completion,
         )
-        .bind(&bucket)
-        .bind(&key)
-        .bind(size)
-        .bind(etag)
-        .bind(serde_json::to_string(&metadata)?)
-        .bind(created_at)
-        .bind(modified_at)
-        .bind(&generation)
-        .fetch_one(&mut *tx)
         .await?;
-        let object_id: i64 = object_row.get("id");
-        if completion.is_some() {
-            record_object_parts(&mut tx, object_id, &parts).await?;
-        }
-        let mut offset = 0_i64;
-        let mut blocks = Vec::with_capacity(parts.iter().map(|part| part.blocks.len()).sum());
-        for mut block in parts.into_iter().flat_map(|part| part.blocks) {
-            block.ordinal = blocks.len() as i64;
-            block.offset = offset;
-            offset += block.size;
-            blocks.push(block);
-        }
-        insert_object_blocks(&mut tx, object_id, &blocks).await?;
-        if let Some((fingerprint, ref checksum)) = completion {
-            sqlx::query(
-                "INSERT INTO multipart_receipts
-                 (upload_id,bucket,object_key,fingerprint,etag,completed_at,checksum_json)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            )
-            .bind(upload_id)
-            .bind(&bucket)
-            .bind(&key)
-            .bind(fingerprint)
-            .bind(etag)
-            .bind(modified_at)
-            .bind(checksum.as_ref().map(Json))
-            .execute(&mut *tx)
-            .await?;
-        }
+        // Keep every source span live until the new manifest is installed.
         sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = ?1")
             .bind(upload_id)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let object = ObjectRecord {
-            id: object_id,
-            generation,
-            bucket,
-            key,
-            size,
-            etag: etag.to_string(),
-            metadata,
-            created_at,
-            modified_at,
-            blocks,
-        };
         self.released(released || has_unused);
         Ok(Some(object))
     }
@@ -295,16 +244,18 @@ impl Db {
         upload_id: &str,
         bucket: &str,
         key: &str,
-        fingerprint: &str,
+        fingerprint: &[u8],
     ) -> Result<Option<MultipartCompletion>> {
         let receipt = sqlx::query_as::<_, (String, Option<Json<Checksum>>)>(
             "SELECT etag, checksum_json FROM multipart_receipts
-             WHERE upload_id = ?1 AND bucket = ?2 AND object_key = ?3 AND fingerprint = ?4",
+             WHERE upload_id = ?1 AND bucket = ?2 AND object_key = ?3 AND fingerprint = ?4
+               AND completed_at > unixepoch() - ?5",
         )
         .bind(upload_id)
         .bind(bucket)
         .bind(key)
         .bind(fingerprint)
+        .bind(super::expiry::RECEIPT_TTL)
         .fetch_optional(&self.pool)
         .await?;
         Ok(receipt.map(|(etag, checksum)| MultipartCompletion {

@@ -875,3 +875,82 @@ async fn legacy_storage_adoption_never_rebinds_a_catalog() -> Result<()> {
     assert!(db.bind_stores(&[("", 1, -200)], true).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -> Result<()> {
+    use sqlx::{ConnectOptions, Connection, migrate::Migrate};
+
+    let dir = tempdir()?;
+    let path = dir.path().join("upgrade.sqlite3");
+    let mut old = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .connect()
+        .await?;
+    old.ensure_migrations_table().await?;
+    for migration in super::MIGRATOR
+        .iter()
+        .take_while(|m| m.version <= 20261223030000)
+    {
+        old.apply(migration).await?;
+    }
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO buckets VALUES('b',1);
+        INSERT INTO telegram_blocks(id,chat_id,message_id,file_id,file_unique_id,size,message_date,
+                                    state,created_at,backend,document_id)
+        VALUES(9,-100,31,'','42',5242882,1,'committed',1,'grammers',42);
+        INSERT INTO objects VALUES(7,'b','old',2,'original',
+            '{"content_type":null,"user":{"key":"value"},"part_count":1}',1,1,
+            '0123456789abcdef0123456789abcdef');
+        INSERT INTO object_blocks VALUES(7,0,9,0,2,1);
+        INSERT INTO object_parts VALUES(7,1,0,2,'original',NULL);
+        INSERT INTO multipart_uploads VALUES('a','b','new','{}','multipart',1,unixepoch()+60);
+        INSERT INTO multipart_parts VALUES('a',1,5242880,'one',1,NULL),('a',2,2,'two',1,NULL);
+        INSERT INTO multipart_part_blocks VALUES('a',1,0,9,0,5242880,0),('a',2,0,9,0,2,5242880);
+        INSERT INTO multipart_receipts VALUES('prior','b','old','abcd','receipt',unixepoch(),NULL);
+    "#,
+    )
+    .execute(&mut old)
+    .await?;
+    old.close().await?;
+    Db::compact(&path).await?;
+    let db = Db::open(&path).await?;
+    assert!(Db::compact(&path).await.is_err());
+    let original = db.get_object("b", "old").await?.unwrap();
+    assert_eq!(original.generation, "0123456789abcdef0123456789abcdef");
+    assert_eq!(original.metadata.user["key"], "value");
+    assert_eq!(original.blocks[0].remote()?.file_unique_id, "42");
+    assert_eq!(db.object_head("b", "old", Some(1)).await?.size, 2);
+    let receipt = || db.multipart_receipt("prior", "b", "old", &[0xab, 0xcd]);
+    assert_eq!(receipt().await?.unwrap().etag, "receipt");
+    sqlx::query("UPDATE multipart_receipts SET completed_at = 1")
+        .execute(db.pool())
+        .await?;
+    assert!(receipt().await?.is_none());
+    assert_eq!(db.expire_receipts(now(), 1).await?, 1);
+
+    let parts = db.get_parts("a", false).await?;
+    let new = db
+        .publish_upload(
+            "a",
+            5242882,
+            "combined",
+            parts,
+            &ObjectCondition::default(),
+            Some((&[1, 2], None)),
+        )
+        .await?
+        .unwrap();
+    assert_eq!(new.blocks.len(), 1);
+    let second = db.object_head("b", "new", Some(2)).await?.part.unwrap();
+    assert_eq!((second.offset, second.size), (5242880, 2));
+    db.delete_object("b", "old", &ObjectCondition::default())
+        .await?;
+    assert!(db.gc_candidates(now(), 1).await?.is_empty());
+    db.delete_object("b", "new", &ObjectCondition::default())
+        .await?;
+    assert_eq!(db.gc_candidates(now(), 1).await?[0].block_id, 9);
+    db.verify_integrity().await
+}

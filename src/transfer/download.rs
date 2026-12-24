@@ -42,18 +42,9 @@ pub(crate) fn range_stream(
     mode: ReadMode,
     limits: Arc<TransferLimits>,
 ) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
-    // Adjacent multipart spans may now share one physical document. Merge
-    // only the read plan, leaving the stored part boundaries untouched.
-    read.blocks.dedup_by(|next, previous| {
-        if previous.id == next.id
-            && previous.document_offset + previous.size == next.document_offset
-        {
-            previous.size += next.size;
-            true
-        } else {
-            false
-        }
-    });
+    // Older manifests may retain a separate physical span for every S3 part.
+    read.blocks
+        .dedup_by(|next, previous| previous.append_contiguous(next));
     let state = Download {
         mode,
         reader,

@@ -81,7 +81,8 @@ impl Db {
 
     pub(crate) async fn seal_packs(&self, through_ms: i64, busy: &[i64]) -> Result<()> {
         sqlx::query(
-            "UPDATE local_packs SET status='ready' WHERE status='open' AND deadline_ms<=?
+            "UPDATE local_packs INDEXED BY idx_pack_deadline SET status='ready'
+             WHERE status='open' AND deadline_ms<=?
              AND block_id NOT IN (SELECT value FROM json_each(?))",
         )
         .bind(through_ms)

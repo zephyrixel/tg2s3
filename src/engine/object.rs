@@ -1,10 +1,10 @@
-use super::{Engine, now};
-use crate::db::Db;
+use super::Engine;
+use crate::db::{Db, Put};
 use crate::engine::UploadInput;
 use crate::limits::check_size;
-use crate::model::{ObjectCondition, ObjectMetadata, ObjectRecord, UploadRecord};
+use crate::model::{ObjectCondition, ObjectMetadata, ObjectRecord};
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow, bail};
+use anyhow::Result;
 use uuid::Uuid;
 
 // An ordinary PUT cannot be resumed. If its future is cancelled, release
@@ -42,12 +42,9 @@ impl Engine {
         metadata: ObjectMetadata,
         condition: ObjectCondition,
     ) -> Result<ObjectRecord> {
-        self.require_bucket(bucket).await?;
         body.checksums.prepare(None)?;
         check_size(body.length, self.config.max_object_size)?;
-        if !condition.allows(self.db.etag(bucket, key).await?.as_deref()) {
-            bail!(RequestError::PreconditionFailed);
-        }
+        self.db.check_write(bucket, key, &condition).await?;
         let _permit = self.limits.admission.acquire().await?;
         self.put_admitted(bucket, key, body, metadata, &condition)
             .await
@@ -66,25 +63,12 @@ impl Engine {
             db: self.db.clone(),
             id: Some(upload_id.clone()),
         };
-        self.db
-            .create_upload(&UploadRecord {
-                upload_id: upload_id.clone(),
-                bucket: bucket.to_string(),
-                key: key.to_string(),
-                metadata,
-                kind: "put".to_string(),
-                created_at: now(),
-            })
-            .await?;
-        let result = async {
-            let part = self.store_part(bucket, &upload_id, 0, body).await?;
-            let etag = part.etag.clone();
-            self.db
-                .commit_upload(&upload_id, part.size, &etag, vec![part], condition)
-                .await?
-                .ok_or_else(|| anyhow!("upload disappeared"))
-        }
-        .await;
+        self.db.reserve_put(&upload_id, bucket, key).await?;
+        let target = Put {
+            metadata,
+            condition: condition.clone(),
+        };
+        let result = self.store_upload(bucket, &upload_id, target, body).await;
         if result.is_err()
             && let Err(error) = self.db.abort_upload(&upload_id).await
         {
@@ -104,7 +88,7 @@ impl Engine {
             .db
             .get_object(bucket, key)
             .await?
-            .ok_or_else(|| anyhow!(RequestError::NoSuchKey))?;
+            .ok_or(RequestError::NoSuchKey)?;
         validate_object_layout(&object)?;
         Ok(object)
     }

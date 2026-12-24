@@ -3,7 +3,7 @@ use super::support::{block_from_row, load_object_blocks_tx, parse_metadata};
 use crate::checksum::Checksum;
 use crate::model::{BlockRef, ObjectHead, StoredPart, validate_coverage};
 use crate::request_error::RequestError;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
 use sqlx::{Executor, Row, Sqlite};
 use sqlx::{sqlite::SqliteRow, types::Json};
@@ -102,17 +102,21 @@ async fn head<'c>(
     part_number: Option<i32>,
 ) -> Result<ObjectHead> {
     let row = sqlx::query(
-        "SELECT o.id, o.generation, o.size, o.etag, o.metadata_json, o.modified_at,
+        "SELECT o.id, lower(hex(o.generation)) AS generation, o.size, o.etag, o.metadata_json, o.modified_at,
                 p.part_number, p.byte_offset, p.size AS part_size, p.etag AS part_etag, p.checksum_json
-         FROM objects o LEFT JOIN object_parts p ON p.object_id = o.id AND p.part_number = ?3
-         WHERE o.bucket = ?1 AND o.object_key = ?2",
+         FROM buckets b LEFT JOIN objects o ON o.bucket = b.name AND o.object_key = ?2
+         LEFT JOIN object_parts p ON p.object_id = o.id AND p.part_number = ?3
+         WHERE b.name = ?1",
     )
     .bind(bucket)
     .bind(key)
     .bind(part_number)
     .fetch_optional(connection)
     .await?
-    .ok_or_else(|| anyhow!(RequestError::NoSuchKey))?;
+    .ok_or(RequestError::NoSuchBucket)?;
+    let id = row
+        .get::<Option<i64>, _>("id")
+        .ok_or(RequestError::NoSuchKey)?;
     let size = row.get("size");
     ensure!(size >= 0, "object storage layout is invalid");
     let metadata = parse_metadata(row.get("metadata_json"))?;
@@ -129,7 +133,7 @@ async fn head<'c>(
     Ok(ObjectHead {
         generation: row.get("generation"),
         part,
-        id: row.get("id"),
+        id,
         size,
         etag: row.get("etag"),
         metadata,
@@ -153,9 +157,11 @@ impl Db {
         offset: i64,
         size: i64,
     ) -> Result<Option<StoredPart>> {
+        // Without statistics SQLite may instead scan every part of the object.
         let row = sqlx::query(
             "SELECT part_number, byte_offset, size AS part_size, etag AS part_etag, checksum_json
-             FROM object_parts WHERE object_id = ?1 AND byte_offset = ?2 AND size = ?3",
+             FROM object_parts INDEXED BY idx_object_part_offsets
+             WHERE object_id = ?1 AND byte_offset = ?2 AND size = ?3",
         )
         .bind(object)
         .bind(offset)

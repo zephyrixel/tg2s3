@@ -71,6 +71,10 @@ pub struct ObjectCondition {
 }
 
 impl ObjectCondition {
+    pub(crate) fn is_unconditional(&self) -> bool {
+        self.if_match.is_none() && self.if_none_match.is_none()
+    }
+
     pub fn allows(&self, etag: Option<&str>) -> bool {
         if let Some(value) = &self.if_match
             && !etag_matches(value, etag, false)
@@ -127,7 +131,9 @@ pub(crate) fn etag_matches(value: &str, etag: Option<&str>, weak: bool) -> bool 
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ObjectMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<Checksum>,
@@ -135,11 +141,15 @@ pub struct ObjectMetadata {
     pub checksum_spec: Option<ChecksumSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content_disposition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content_encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub user: std::collections::BTreeMap<String, String>,
 }
 
@@ -246,6 +256,19 @@ pub struct RemoteDocument {
     pub message_date: i64,
 }
 
+impl RemoteDocument {
+    pub(crate) fn stored_unique_id(&self) -> &str {
+        if self
+            .document_id
+            .is_some_and(|id| self.file_unique_id == id.to_string())
+        {
+            ""
+        } else {
+            &self.file_unique_id
+        }
+    }
+}
+
 /// A published document is immutable. Its identity and byte coordinates
 /// are shared by all object generations and parts that refer to it.
 #[derive(Clone, Copy, Debug)]
@@ -285,6 +308,19 @@ impl BlockRef {
             && self.document_offset >= 0
             && self.document_size >= self.size
             && self.document_offset <= self.document_size - self.size
+    }
+
+    /// The same document can appear repeatedly, including overlapping copies.
+    /// Merge only consecutive ranges in both coordinate systems.
+    pub(crate) fn append_contiguous(&mut self, next: &Self) -> bool {
+        if self.id != next.id
+            || self.offset + self.size != next.offset
+            || self.document_offset + self.size != next.document_offset
+        {
+            return false;
+        }
+        self.size += next.size;
+        true
     }
 
     pub(crate) fn clip(&mut self, range: &Range<i64>) {

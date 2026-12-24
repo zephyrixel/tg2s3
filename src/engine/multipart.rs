@@ -17,7 +17,6 @@ impl Engine {
         key: &str,
         metadata: ObjectMetadata,
     ) -> Result<String> {
-        self.require_bucket(bucket).await?;
         let initiated = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let created_at = i64::try_from(initiated.as_secs())?;
         // A client may continue from an upload that completed or was aborted
@@ -58,7 +57,8 @@ impl Engine {
         body.checksums.prepare(algorithm)?;
         check_size(body.length, self.config.max_object_size)?;
         let _permit = self.limits.admission.acquire().await?;
-        self.store_part(bucket, upload_id, part_number, body).await
+        self.store_upload(bucket, upload_id, crate::db::Part(part_number), body)
+            .await
     }
 
     pub(crate) async fn list_parts(
@@ -191,28 +191,15 @@ impl Engine {
             (1..=MAX_MULTIPART_PARTS as i32).contains(&number),
             RequestError::InvalidArgument
         );
-        self.require_bucket(bucket).await?;
-        self.db.part_algorithm(bucket, key, upload, number).await
-    }
-
-    pub(super) async fn require_upload(
-        &self,
-        bucket: &str,
-        key: &str,
-        upload_id: &str,
-    ) -> Result<Option<ChecksumSpec>> {
-        self.require_bucket(bucket).await?;
-        let upload = self
+        Ok(self
             .db
-            .get_upload(upload_id)
+            .upload_spec(bucket, key, upload, Some(number))
             .await?
-            .filter(|u| u.kind == "multipart" && u.bucket == bucket && u.key == key)
-            .ok_or(RequestError::NoSuchUpload)?;
-        Ok(upload.metadata.checksum_spec)
+            .map(|spec| spec.algorithm))
     }
 
     pub async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> Result<bool> {
-        self.require_upload(bucket, key, upload_id).await?;
+        self.db.upload_spec(bucket, key, upload_id, None).await?;
         self.db.abort_upload(upload_id).await
     }
 }

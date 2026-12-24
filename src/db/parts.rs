@@ -35,10 +35,10 @@ impl Db {
     pub(crate) async fn save_part(
         &self,
         part: &PartRecord,
-        source_generation: Option<&str>,
+        source: Option<(i64, &str)>,
     ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let released = Self::save_part_tx(&mut tx, part, source_generation).await?;
+        let released = Self::save_part_tx(&mut tx, part, source).await?;
         tx.commit().await?;
         self.released(released);
         Ok(())
@@ -47,7 +47,7 @@ impl Db {
     pub(super) async fn save_part_tx(
         tx: &mut Transaction<'_, Sqlite>,
         part: &PartRecord,
-        source_generation: Option<&str>,
+        source: Option<(i64, &str)>,
     ) -> Result<bool> {
         let PartRecord {
             upload_id,
@@ -55,12 +55,14 @@ impl Db {
             blocks,
             ..
         } = part;
-        if let Some(generation) = source_generation {
-            let current: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM objects WHERE generation = ?1)")
-                    .bind(generation)
-                    .fetch_one(&mut **tx)
-                    .await?;
+        if let Some((id, generation)) = source {
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1 AND generation = unhex(?2))",
+            )
+            .bind(id)
+            .bind(generation)
+            .fetch_one(&mut **tx)
+            .await?;
             if !current {
                 bail!(RequestError::PreconditionFailed);
             }
@@ -82,9 +84,9 @@ impl Db {
                 .bind(part_number)
                 .execute(&mut **tx)
                 .await?;
-        sqlx::query(
+        let part_id: i64 = sqlx::query_scalar(
             "INSERT INTO multipart_parts(upload_id, part_number, size, etag, modified_at, checksum_json)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
         )
         .bind(upload_id)
         .bind(part_number)
@@ -92,16 +94,15 @@ impl Db {
         .bind(&part.etag)
         .bind(now())
         .bind(part.checksum.as_ref().map(Json))
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
         let mut ordinal = 0_i64;
-        for batch in blocks.chunks(140) {
+        for batch in blocks.chunks(160) {
             let mut query = QueryBuilder::new(
-                "INSERT INTO multipart_part_blocks(upload_id, part_number, ordinal, block_id, byte_offset, size, document_offset) ",
+                "INSERT INTO multipart_part_blocks(part_id, ordinal, block_id, byte_offset, size, document_offset) ",
             );
             query.push_values(batch, |mut row, block| {
-                row.push_bind(upload_id)
-                    .push_bind(part_number)
+                row.push_bind(part_id)
                     .push_bind(ordinal)
                     .push_bind(block.id)
                     .push_bind(block.offset)
@@ -162,10 +163,11 @@ impl Db {
         let mut rows = sqlx::query(
             "SELECT b.id, pb.ordinal, pb.byte_offset, pb.size, b.chat_id, b.message_id,
                     b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
-                    pb.part_number, pb.document_offset, b.size AS document_size, b.storage_id, b.local_token
-             FROM multipart_part_blocks pb JOIN readable_blocks b ON b.id = pb.block_id
-             WHERE pb.upload_id = ?1 AND pb.part_number IN (SELECT value FROM json_each(?2))
-             ORDER BY pb.part_number, pb.ordinal",
+                    p.part_number, pb.document_offset, b.size AS document_size, b.storage_id, b.local_token
+             FROM multipart_parts p JOIN multipart_part_blocks pb ON pb.part_id = p.id
+             JOIN readable_blocks b ON b.id = pb.block_id
+             WHERE p.upload_id = ?1 AND p.part_number IN (SELECT value FROM json_each(?2))
+             ORDER BY p.part_number, pb.ordinal",
         )
         .bind(upload_id)
         .bind(part_numbers(parts)?)
@@ -236,9 +238,10 @@ pub(super) async fn verify_parts_tx(
     }
 
     let mut rows = sqlx::query(
-        "SELECT part_number, block_id, byte_offset, size, document_offset FROM multipart_part_blocks
-         WHERE upload_id = ?1 AND part_number IN (SELECT value FROM json_each(?2))
-         ORDER BY part_number, ordinal",
+        "SELECT p.part_number, pb.block_id, pb.byte_offset, pb.size, pb.document_offset
+         FROM multipart_parts p JOIN multipart_part_blocks pb ON pb.part_id = p.id
+         WHERE p.upload_id = ?1 AND p.part_number IN (SELECT value FROM json_each(?2))
+         ORDER BY p.part_number, pb.ordinal",
     )
     .bind(upload_id)
     .bind(part_numbers(parts)?)

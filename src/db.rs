@@ -13,6 +13,7 @@ mod object;
 mod packs;
 #[path = "db/parts.rs"]
 mod parts;
+mod publication;
 #[path = "db/read.rs"]
 mod read;
 mod recovery;
@@ -34,9 +35,12 @@ use tokio::sync::Notify;
 
 pub(crate) use attempts::BlockAttempt;
 pub use inspection::{BlockedPage, CatalogSnapshot, PackInfo, PackStats, UnknownAttempt};
+pub(crate) use publication::{Part, Put, UploadTarget};
 pub(crate) use read::{ObjectRead, ReadPin};
 pub use recovery::Recovery;
 pub(crate) use storage::StoreUsage;
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 #[derive(sqlx::FromRow)]
 pub struct CatalogStats {
@@ -87,10 +91,7 @@ impl Db {
             .connect_with(options)
             .await
             .with_context(|| format!("connect SQLite {}", path.display()))?;
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .context("run SQLite migrations")?;
+        MIGRATOR.run(&pool).await.context("run SQLite migrations")?;
         // No prior sender survived acquiring the exclusive catalog lock.
         sqlx::query(
             "UPDATE telegram_upload_attempts SET state = 'unknown' WHERE state = 'sending'",
