@@ -338,6 +338,16 @@ mod tests {
     }
 
     #[test]
+    fn download_concurrency_defaults_to_sixteen_and_respects_explicit_limits() -> Result<()> {
+        let config = Config::parse("", Path::new("."))?;
+        assert_eq!(config.download_concurrency, 16);
+        assert_eq!(config.upload_concurrency, 4);
+        let explicit = Config::parse("limits.download_concurrency = 1", Path::new("."))?;
+        assert_eq!(explicit.download_concurrency, 1);
+        Ok(())
+    }
+
+    #[test]
     fn transfer_connections_resolve_locally_before_inheriting() -> Result<()> {
         let parse = |s: &str| Config::parse(s, Path::new("."));
         let limits =

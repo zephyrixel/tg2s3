@@ -140,7 +140,7 @@ impl Settings {
             .map(|p| base.join(p))
             .unwrap_or_else(|| data_dir.join("tg2s3.sqlite3"));
         let upload_concurrency = self.limits.upload_concurrency.unwrap_or(4);
-        let download_concurrency = self.limits.download_concurrency.unwrap_or(4);
+        let download_concurrency = self.limits.download_concurrency.unwrap_or(16);
         let pool_size = upload_concurrency
             .saturating_add(download_concurrency)
             .max(8);

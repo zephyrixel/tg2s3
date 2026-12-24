@@ -75,7 +75,7 @@ max_age_seconds = 3600
 [limits]
 # Shared by all buckets and clients. Sizes in bytes, rates in bytes per second.
 upload_concurrency = 4            # Includes each in-flight grammers file part.
-download_concurrency = 8          # Includes read-ahead. Defaults to 4 when omitted.
+download_concurrency = 16         # Shared by downloads and read-ahead. Defaults to 16.
 max_object_size = 53_687_091_200
 # Only the Bot API needs spool space for unknown lengths. Grammers streams them directly.
 # max_spool_bytes = 8_589_934_592  # Default 8 GiB. Zero disables unknown-length Bot API uploads.

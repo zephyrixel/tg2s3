@@ -49,7 +49,7 @@ request runs alone. As the reader continues, one GET can use all spare
 `limits.download_concurrency` slots. Segments start as soon as they enter
 the queue and are delivered in order.
 
-Let `D` be the configured download concurrency (default 4). A completed
+Let `D` be the configured download concurrency (default 16). A completed
 grammers GET segment immediately frees its network slot. A separate pool
 bounds speculative data across all readers to `D - 1` segments of at most
 512 KiB each, including the first segment of the next block. This lets other
@@ -326,10 +326,10 @@ recommended volume ~= (unique block bytes likely retained locally
 
 The local Bot API working set is the important term. It is not bounded by
 tg2s3's transfer buffer or by the concurrency settings, because tg2s3 does
-not control Bot API/TDLib file eviction. For `D=4` and `U=4`, reserve about
-`8 MiB` plus SDK and filesystem overhead for tg2s3 transfer buffers, then add
-the unique data expected to be read through
-the local Bot API. For example, fully reading a 4 GiB object normally makes
+not control Bot API/TDLib file eviction. With the defaults of `D=16` and `U=4`,
+reserve about `20 MiB` plus SDK and filesystem overhead for tg2s3 transfer
+buffers, then add the unique data expected to be read through the local
+Bot API. For example, fully reading a 4 GiB object normally makes
 roughly 4 GiB of its blocks eligible for the local working directory, so a
 5-6 GiB volume is a practical minimum for that workload. If 100 GiB of unique
 objects may be read and retained, plan for at least 125 GiB and monitor the
@@ -371,7 +371,7 @@ extra_connections = 3
 
 [limits]
 upload_concurrency = 4
-download_concurrency = 8  # Try 8 on high-latency links. The default is 4.
+download_concurrency = 16  # Global limit, including read-ahead.
 ```
 
 Configure exactly one of `chat_username` and `chat_access_hash` under
@@ -410,9 +410,9 @@ pack pre-uploads and repairs. Global `limits.upload_concurrency` and
 `limits.download_concurrency` bound in-flight parts. Ordinary connections
 can carry multiple outstanding RPCs per session. Dedicated media sockets
 serve one request at a time, so a single read there is also bounded by
-`media_connections`. On high-latency links, try download concurrency 8
-and then 16 with the same large object. Compare throughput and rate-limit
-warnings before choosing a value.
+`media_connections`. If you see frequent rate-limit warnings, try lowering
+`download_concurrency` from 16 to 8. Compare throughput on the same large
+object after the auxiliary sessions are ready.
 
 Keep `<session_path>.aux/` with the primary session, including in backups.
 Each numbered SQLite file holds an independent authorization. Protect these
