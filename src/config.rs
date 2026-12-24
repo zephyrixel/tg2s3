@@ -342,15 +342,15 @@ mod tests {
         let parse = |s: &str| Config::parse(s, Path::new("."));
         let limits =
             |t: &TelegramConfig| (t.grammers_media_connections, t.grammers_auxiliary_sessions);
-        assert_eq!(limits(&parse("")?.telegram), (4, 4));
+        assert_eq!(limits(&parse("")?.telegram), (3, 3));
         assert_eq!(
             limits(&parse("telegram.grammers.media_connections=0")?.telegram),
-            (0, 4)
+            (0, 3)
         );
         let config = parse(
             r#"
             [telegram.grammers]
-            extra_connections = 3
+            extra_connections = 4
             media_connections = 24
             [buckets.A.telegram.grammers]
             auxiliary_sessions = 0
@@ -363,7 +363,7 @@ mod tests {
         "#,
         )?;
         let bucket = |name: &str| config.buckets[name].telegram.as_ref().unwrap();
-        assert_eq!(limits(&config.telegram), (24, 3));
+        assert_eq!(limits(&config.telegram), (24, 4));
         assert_eq!(limits(bucket("A")), (24, 0));
         assert_eq!(limits(bucket("B")), (0, 0));
         assert_eq!(limits(bucket("C")), (8, 24));
@@ -410,7 +410,7 @@ mod tests {
                 .delete_backend,
             DeleteBackend::Original
         );
-        assert_eq!(grammers.telegram.grammers_media_connections, 4);
+        assert_eq!(grammers.telegram.grammers_media_connections, 3);
         let connections = |bucket: &str| {
             config.buckets[bucket]
                 .telegram

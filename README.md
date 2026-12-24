@@ -357,7 +357,7 @@ api_hash = "replace-with-api-hash"
 chat_username = "storage_channel"
 # chat_access_hash = 1234567890123456789
 # session_path = "data/grammers.session.sqlite3"
-extra_connections = 4
+extra_connections = 3
 # media_connections = 8
 # auxiliary_sessions = 2
 
@@ -376,15 +376,15 @@ deletion available.
 
 #### Parallel file transfers
 
-`extra_connections` defaults to 4 per grammers storage. It sets both limits
+`extra_connections` defaults to 3 per grammers storage. It sets both limits
 below. An explicit limit overrides the common value in the same table.
 A bucket's `[buckets.NAME.telegram.grammers]` settings take precedence over
 global values, including a bucket's common value over either global limit.
 
 | Setting | Where it applies | Default behavior |
 | --- | --- | --- |
-| `media_connections` | Each DC advertising a compatible [media endpoint](https://core.telegram.org/api/datacenter#parallel-sessions) | Up to 4 dedicated sockets, reused for 60 seconds after the last transfer |
-| `auxiliary_sessions` | Home DC when dedicated media is unavailable or disabled | Primary connection plus up to 4 independent bot logins |
+| `media_connections` | Each DC advertising a compatible [media endpoint](https://core.telegram.org/api/datacenter#parallel-sessions) | Up to 3 dedicated sockets, reused for 60 seconds after the last transfer |
+| `auxiliary_sessions` | Home DC when dedicated media is unavailable or disabled | Primary connection plus up to 3 independent bot logins |
 
 The two pools never stack on one DC. Other DCs without a media route use
 the ordinary connection. A failed media dial falls back to that connection.

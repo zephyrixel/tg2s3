@@ -110,7 +110,7 @@ impl Telegram {
                 .or(g.extra_connections)
                 .or(inherited)
                 .or(defaults.extra_connections)
-                .unwrap_or(4)
+                .unwrap_or(3)
         };
         let same_chat = Some(chat_id) == parent.chat_id
             && g.chat_username.is_none()

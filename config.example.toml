@@ -25,7 +25,7 @@ timeout_secs = 300
 # chat_username = "storage_channel"
 # chat_access_hash = 1234567890123456789
 # session_path = "data/grammers.session.sqlite3"
-# extra_connections = 4           # Common limit. Set to 0 without overrides for single-connection mode.
+# extra_connections = 3           # Common limit. Set to 0 without overrides for single-connection mode.
 # media_connections = 8           # Optional override for dedicated sockets per media DC.
 # auxiliary_sessions = 2          # Optional override for extra logins on the home DC without media.
 # Keep <session_path>.aux/ private and persistent alongside the primary session.
