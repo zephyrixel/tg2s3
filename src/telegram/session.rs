@@ -18,6 +18,7 @@ const PEER_USER_BOT: i64 = 2;
 const PEER_MEGAGROUP: i64 = 4;
 const PEER_BROADCAST: i64 = 8;
 const PEER_GIGAGROUP: i64 = 12;
+const PEER_COMMUNITY: i64 = 16;
 
 struct Cache {
     home_dc: i32,
@@ -140,14 +141,17 @@ impl SqlxSession {
         })
     }
 
-    async fn load_peer(&self, peer: PeerId) -> Result<Option<PeerInfo>, SqlxSessionError> {
+    async fn load_peer(
+        db: &mut sqlx::SqliteConnection,
+        peer: PeerId,
+    ) -> Result<Option<PeerInfo>, SqlxSessionError> {
         let row = if let Some(peer_id) = peer.bot_api_dialog_id() {
             sqlx::query(
                 "SELECT peer_id, hash, subtype
                  FROM peer_info WHERE peer_id = ?1 LIMIT 1",
             )
             .bind(peer_id)
-            .fetch_optional(&self.database)
+            .fetch_optional(db)
             .await?
         } else {
             sqlx::query(
@@ -155,7 +159,7 @@ impl SqlxSession {
                  FROM peer_info WHERE subtype & ?1 LIMIT 1",
             )
             .bind(PEER_USER_SELF)
-            .fetch_optional(&self.database)
+            .fetch_optional(db)
             .await?
         };
 
@@ -181,7 +185,9 @@ impl SqlxSession {
                 id: peer.bare_id_unchecked(),
                 auth,
                 kind: subtype.and_then(|value| {
-                    if value & PEER_GIGAGROUP == PEER_GIGAGROUP {
+                    if value == PEER_COMMUNITY {
+                        Some(ChannelKind::Community)
+                    } else if value & PEER_GIGAGROUP == PEER_GIGAGROUP {
                         Some(ChannelKind::Gigagroup)
                     } else if value & PEER_BROADCAST != 0 {
                         Some(ChannelKind::Broadcast)
@@ -301,44 +307,59 @@ impl Session for SqlxSession {
     }
 
     fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, SqlxSessionError>> {
-        Box::pin(self.load_peer(peer))
+        Box::pin(async move { Self::load_peer(&mut *self.database.acquire().await?, peer).await })
     }
 
-    fn cache_peer(&self, peer: &PeerInfo) -> BoxFuture<'_, Result<(), SqlxSessionError>> {
-        let peer = peer.clone();
+    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), SqlxSessionError>> {
+        self.cache_peers(vec![peer])
+    }
+
+    fn cache_peers(&self, peers: Vec<PeerInfo>) -> BoxFuture<'_, Result<(), SqlxSessionError>> {
         Box::pin(async move {
+            if peers.is_empty() {
+                return Ok(());
+            }
             let _write_guard = self.write_lock.lock().await;
-            let peer = if let Some(mut existing) = self.load_peer(peer.id()).await? {
-                existing.extend_info(&peer);
-                existing
-            } else {
-                peer
-            };
-            let subtype = match &peer {
-                PeerInfo::User { bot, is_self, .. } => {
-                    match (bot.unwrap_or_default(), is_self.unwrap_or_default()) {
-                        (true, true) => Some(PEER_USER_SELF | PEER_USER_BOT),
-                        (true, false) => Some(PEER_USER_BOT),
-                        (false, true) => Some(PEER_USER_SELF),
-                        (false, false) => None,
+            let mut tx = self.database.begin().await?;
+            for peer in peers {
+                let peer = if let Some(existing) = Self::load_peer(&mut tx, peer.id()).await? {
+                    let mut merged = existing.clone();
+                    merged.extend_info(&peer);
+                    if merged == existing {
+                        continue;
                     }
-                }
-                PeerInfo::Chat { .. } => None,
-                PeerInfo::Channel { kind, .. } => kind.map(|kind| match kind {
-                    ChannelKind::Megagroup => PEER_MEGAGROUP,
-                    ChannelKind::Broadcast => PEER_BROADCAST,
-                    ChannelKind::Gigagroup => PEER_GIGAGROUP,
-                }),
-            };
-            sqlx::query(
-                "INSERT OR REPLACE INTO peer_info (peer_id, hash, subtype)
+                    merged
+                } else {
+                    peer
+                };
+                let subtype = match &peer {
+                    PeerInfo::User { bot, is_self, .. } => {
+                        match (bot.unwrap_or_default(), is_self.unwrap_or_default()) {
+                            (true, true) => Some(PEER_USER_SELF | PEER_USER_BOT),
+                            (true, false) => Some(PEER_USER_BOT),
+                            (false, true) => Some(PEER_USER_SELF),
+                            (false, false) => None,
+                        }
+                    }
+                    PeerInfo::Chat { .. } => None,
+                    PeerInfo::Channel { kind, .. } => kind.map(|kind| match kind {
+                        ChannelKind::Megagroup => PEER_MEGAGROUP,
+                        ChannelKind::Broadcast => PEER_BROADCAST,
+                        ChannelKind::Gigagroup => PEER_GIGAGROUP,
+                        ChannelKind::Community => PEER_COMMUNITY,
+                    }),
+                };
+                sqlx::query(
+                    "INSERT OR REPLACE INTO peer_info (peer_id, hash, subtype)
                  VALUES (?1, ?2, ?3)",
-            )
-            .bind(peer.id().bot_api_dialog_id_unchecked())
-            .bind(peer.auth().map(|auth| auth.hash()))
-            .bind(subtype)
-            .execute(&self.database)
-            .await?;
+                )
+                .bind(peer.id().bot_api_dialog_id_unchecked())
+                .bind(peer.auth().map(|auth| auth.hash()))
+                .bind(subtype)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
             Ok(())
         })
     }
@@ -494,14 +515,21 @@ mod tests {
         );
 
         session
-            .cache_peer(&PeerInfo::User {
-                id: 123,
-                auth: Some(PeerAuth::from_hash(456)),
-                bot: Some(true),
-                is_self: Some(true),
-            })
+            .cache_peers(vec![
+                PeerInfo::User {
+                    id: 123,
+                    auth: Some(PeerAuth::from_hash(456)),
+                    bot: Some(true),
+                    is_self: Some(true),
+                },
+                PeerInfo::Channel {
+                    id: 77,
+                    auth: None,
+                    kind: Some(ChannelKind::Community),
+                },
+            ])
             .await
-            .expect("cache self user");
+            .expect("cache peers");
         assert_eq!(
             session
                 .peer(PeerId::self_user())
@@ -533,6 +561,15 @@ mod tests {
         drop(session);
 
         let reopened = SqlxSession::open(&path).await.expect("reopen session");
+        let community = PeerInfo::Channel {
+            id: 77,
+            auth: None,
+            kind: Some(ChannelKind::Community),
+        };
+        assert_eq!(
+            reopened.peer(community.id()).await.unwrap(),
+            Some(community)
+        );
         assert_eq!(
             reopened.home_dc_id().expect("read persisted home DC"),
             default_home_dc + 1

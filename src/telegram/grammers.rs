@@ -1,3 +1,4 @@
+mod reads;
 use super::{ChatCheck, Rejection, SentMessage, StoredDocument};
 use super::{DownloadStream, UploadReader};
 use crate::block_store::{BlockReason, DeleteError, DeleteResult};
@@ -7,12 +8,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::stream;
 use grammers_client::client::ClientConfiguration;
-use grammers_client::client::{AutoSleep, NoRetries};
 use grammers_client::media::{Media, Uploaded};
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
+use grammers_client::sender::{ConnectionParams, NoRetries};
 use grammers_client::{Client, SenderPool};
 use grammers_session::types::{ChannelKind, PeerId, PeerRef};
+use reads::Reads;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +24,8 @@ const DOWNLOAD_CHUNK_SIZE: i32 = 512 * 1024;
 
 pub struct GrammersClient {
     client: Client,
-    single_attempt: Client,
+    transfer: Client,
+    reads: Arc<Reads>,
     timeout: Duration,
     peer: PeerRef,
     chat_id: i64,
@@ -48,38 +51,40 @@ impl GrammersClient {
                     )
                 })?,
         );
-        let pool = SenderPool::new(Arc::clone(&session), api_id);
-        let client_configuration = ClientConfiguration {
-            retry_policy: Box::new(AutoSleep {
-                threshold: Duration::from_secs(config.grammers_max_flood_wait_secs),
-                io_errors_as_flood_of: None,
-            }),
-            auto_cache_peers: true,
-        };
-        let client = Client::with_configuration(pool.handle.clone(), client_configuration);
-        // Share the transport and session. Never replay an uncertain send,
-        // and leave deletion retries to the durable GC queue.
-        let single_attempt = Client::with_configuration(
+        // Retry policy is pool-wide in grammers 0.12. A lost send response
+        // must never trigger a second send. Read retries live above the pool.
+        let pool = SenderPool::with_configuration(
+            session,
+            api_id,
+            ConnectionParams {
+                retry_policy: Box::new(NoRetries),
+                ..Default::default()
+            },
+        );
+        let client = Client::new(pool.handle.clone());
+        let transfer = Client::with_configuration(
             pool.handle,
             ClientConfiguration {
-                retry_policy: Box::new(NoRetries),
                 auto_cache_peers: false,
             },
         );
-        // The pool delivers even our own updates via an unbounded channel.
-        // This storage client uses RPC results only, so close the receiver.
+        let timeout = Duration::from_secs(config.timeout_secs);
+        let reads = Arc::new(Reads::new(
+            timeout,
+            Duration::from_secs(config.grammers_max_flood_wait_secs),
+        ));
         drop(pool.updates);
         tokio::spawn(async move {
             pool.runner.run().await;
             tracing::debug!("grammers sender pool stopped");
         });
-        if !client.is_authorized().await.map_err(invocation_error)? {
+        if !reads.call(|| client.is_authorized()).await? {
             client
                 .bot_sign_in(&config.bot_token, api_hash)
                 .await
                 .map_err(invocation_error)?;
         }
-        let me = client.get_me().await.map_err(invocation_error)?;
+        let me = reads.call(|| client.get_me()).await?;
         if !me.is_bot() || me.id().bare_id() != Some(expected_bot_id) {
             bail!(
                 "grammers session belongs to bot {}, expected bot {}",
@@ -87,11 +92,12 @@ impl GrammersClient {
                 expected_bot_id
             );
         }
-        let peer = resolve_storage_peer(&client, config).await?;
+        let peer = resolve_storage_peer(&client, config, &reads).await?;
         Ok(Self {
             client,
-            single_attempt,
-            timeout: Duration::from_secs(config.timeout_secs),
+            transfer,
+            timeout,
+            reads,
             peer,
             chat_id: config.chat_id,
         })
@@ -99,22 +105,23 @@ impl GrammersClient {
 
     pub async fn verify(&self) -> Result<ChatCheck> {
         let peer = self
-            .client
-            .resolve_peer(self.peer)
-            .await
-            .map_err(invocation_error)?;
+            .reads
+            .call(|| self.client.resolve_peer(self.peer))
+            .await?;
         let Peer::Channel(channel) = peer else {
             bail!("grammers storage peer must be a channel or supergroup");
         };
         if channel.id().bot_api_dialog_id() != Some(self.chat_id) {
             bail!("grammers storage peer does not match telegram.chat_id");
         }
-        let me = self.client.get_me().await.map_err(invocation_error)?;
+        let me = self.reads.call(|| self.client.get_me()).await?;
         let permissions = self
-            .client
-            .get_permissions(self.peer, PeerRef::from(&me.raw))
-            .await
-            .map_err(invocation_error)?;
+            .reads
+            .call(|| {
+                self.client
+                    .get_permissions(self.peer, PeerRef::from(&me.raw))
+            })
+            .await?;
         if !permissions.is_admin() {
             bail!("grammers account must be an administrator of the storage chat");
         }
@@ -144,7 +151,7 @@ impl GrammersClient {
         filename: &str,
     ) -> Result<Uploaded> {
         let size = usize::try_from(size).context("grammers upload size does not fit usize")?;
-        self.single_attempt
+        self.transfer
             .upload_stream(&mut reader, size, filename.to_owned())
             .await
             .map_err(
@@ -162,7 +169,7 @@ impl GrammersClient {
             file_total_parts: total,
             bytes,
         };
-        let saved = tokio::time::timeout(self.timeout, self.single_attempt.invoke(&request))
+        let saved = tokio::time::timeout(self.timeout, self.transfer.invoke(&request))
             .await?
             .map_err(upload_error)?;
         anyhow::ensure!(saved, "Telegram did not store the temporary file part");
@@ -172,7 +179,7 @@ impl GrammersClient {
     pub async fn send(&self, uploaded: Uploaded) -> Result<SentMessage> {
         let message = tokio::time::timeout(
             self.timeout,
-            self.single_attempt
+            self.transfer
                 .send_message(self.peer, InputMessage::new().silent(true).file(uploaded)),
         )
         .await?
@@ -195,7 +202,7 @@ impl GrammersClient {
         };
         Ok(SentMessage {
             message_id: i64::from(message.id()),
-            message_date: message.date().timestamp(),
+            message_date: message.date().as_second(),
             document,
         })
     }
@@ -211,10 +218,13 @@ impl GrammersClient {
         let message_id =
             i32::try_from(doc.key.message_id).context("Telegram message ID is too large")?;
         let message = self
-            .client
-            .get_messages_by_id(self.peer, &[message_id])
-            .await
-            .map_err(invocation_error)?
+            .reads
+            .call(|| async {
+                self.transfer
+                    .get_messages_by_id(self.peer, &[message_id])
+                    .await
+            })
+            .await?
             .into_iter()
             .next()
             .flatten()
@@ -236,15 +246,22 @@ impl GrammersClient {
         let skip = range.start / chunk_size;
         let iterator_offset = skip * chunk_size;
         let skip = i32::try_from(skip).context("Telegram download offset is too large")?;
-        let iterator = self
-            .client
-            .iter_download(&document)
-            .chunk_size(DOWNLOAD_CHUNK_SIZE)
-            .skip_chunks(skip);
-        let source = stream::try_unfold(iterator, |mut iterator| async move {
-            let next = iterator.next().await.map_err(invocation_error)?;
-            Ok(next.map(|chunk| (Bytes::from(chunk), iterator)))
-        });
+        let source = stream::try_unfold(
+            (self.transfer.clone(), self.reads.clone(), document, skip),
+            |(client, reads, document, index)| async move {
+                let next = reads
+                    .call(|| async {
+                        client
+                            .iter_download(&document)
+                            .chunk_size(DOWNLOAD_CHUNK_SIZE)
+                            .skip_chunks(index)
+                            .next()
+                            .await
+                    })
+                    .await?;
+                Ok(next.map(|chunk| (Bytes::from(chunk), (client, reads, document, index + 1))))
+            },
+        );
         let expected = (range.end - range.start) as u64;
         let skip_within_chunk = (range.start - iterator_offset) as u64;
         Ok(exact_range_stream(source, skip_within_chunk, expected))
@@ -257,19 +274,16 @@ impl GrammersClient {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| DeleteError::Blocked(BlockReason::InvalidMessage))?;
         // Success covers every requested ID, including already absent messages.
-        tokio::time::timeout(
-            self.timeout,
-            self.single_attempt.delete_messages(self.peer, &ids),
-        )
-        .await
-        .map_err(|_| DeleteError::Transient)?
-        .map(|_| ())
-        .map_err(|error| match error {
-            grammers_client::InvocationError::Rpc(rpc) => {
-                delete_error(rpc.code, &rpc.name, rpc.value, ids.len() > 1)
-            }
-            _ => DeleteError::Transient,
-        })
+        tokio::time::timeout(self.timeout, self.transfer.delete_messages(self.peer, &ids))
+            .await
+            .map_err(|_| DeleteError::Transient)?
+            .map(|_| ())
+            .map_err(|error| match error {
+                grammers_client::InvocationError::Rpc(rpc) => {
+                    delete_error(rpc.code, &rpc.name, rpc.value, ids.len() > 1)
+                }
+                _ => DeleteError::Transient,
+            })
     }
 }
 
@@ -293,12 +307,15 @@ fn delete_error(code: i32, name: &str, seconds: Option<u32>, batch: bool) -> Del
     }
 }
 
-async fn resolve_storage_peer(client: &Client, config: &TelegramConfig) -> Result<PeerRef> {
+async fn resolve_storage_peer(
+    client: &Client,
+    config: &TelegramConfig,
+    reads: &Reads,
+) -> Result<PeerRef> {
     let peer = if let Some(username) = &config.grammers_chat_username {
-        client
-            .resolve_username(username)
-            .await
-            .map_err(invocation_error)?
+        reads
+            .call(|| client.resolve_username(username))
+            .await?
             .ok_or_else(|| anyhow!("grammers storage username was not found"))?
     } else if let Some(access_hash) = config.grammers_chat_access_hash {
         let peer_id = PeerId::from_bot_api_dialog_id(config.chat_id)
@@ -310,10 +327,9 @@ async fn resolve_storage_peer(client: &Client, config: &TelegramConfig) -> Resul
             channel_id,
             access_hash,
         };
-        client
-            .resolve_peer(PeerRef::from(&input))
-            .await
-            .map_err(invocation_error)?
+        reads
+            .call(|| client.resolve_peer(PeerRef::from(&input)))
+            .await?
     } else {
         bail!("grammers storage username or access hash is required")
     };
