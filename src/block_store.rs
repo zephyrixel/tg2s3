@@ -84,13 +84,13 @@ pub(crate) type SharedBlockStore = Arc<dyn BlockStore>;
 
 /// Read a half-open byte range of one immutable remote document. A cache
 /// can wrap this interface independently of S3 manifests, uploads and GC.
-/// The caller already holds one slot. Extra reads may only borrow spare slots.
+/// The window supplies the first slot. Extra reads may only borrow spare slots.
 pub(crate) trait DocumentReader: Send + Sync {
     fn read<'a>(
         &'a self,
         document: DocumentRef<'a>,
         range: Range<i64>,
-        slots: Arc<tokio::sync::Semaphore>,
+        window: crate::limits::ReadWindow,
     ) -> BoxFuture<'a, Result<DownloadStream>>;
 }
 
@@ -156,12 +156,12 @@ impl DocumentReader for Stores {
         &'a self,
         document: DocumentRef<'a>,
         range: Range<i64>,
-        slots: Arc<tokio::sync::Semaphore>,
+        window: crate::limits::ReadWindow,
     ) -> BoxFuture<'a, Result<DownloadStream>> {
         Box::pin(async move {
             self.by_id(document.key.storage_id)?
                 .client
-                .read(document, range, slots)
+                .read(document, range, window)
                 .await
         })
     }

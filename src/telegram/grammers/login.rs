@@ -77,8 +77,12 @@ impl Login {
         );
         drop(pool.updates);
         tokio::spawn(pool.runner.run());
-        let me = if self.checks.call(|| client.is_authorized()).await? {
-            self.checks.call(|| client.get_me()).await?
+        let me = if self
+            .checks
+            .call("isAuthorized", || client.is_authorized())
+            .await?
+        {
+            self.checks.call("getMe", || client.get_me()).await?
         } else {
             client
                 .bot_sign_in(&self.token, &self.api_hash)

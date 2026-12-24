@@ -198,3 +198,48 @@ fn only_connection_failures_can_switch_sessions() {
         assert!(!session_failure(&error));
     }
 }
+
+#[tokio::test]
+async fn a_hung_auxiliary_read_falls_back_but_cancellation_does_not_evict() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut pool = pool(dir.path());
+    Arc::get_mut(&mut pool).unwrap().timeout = Duration::from_millis(100);
+    // Keep the auxiliary runner alive without polling it. The primary's
+    // runner is dropped, so a fallback can be identified without networking.
+    let sender = SenderPool::new(Arc::new(MemorySession::default()), 1);
+    {
+        let mut state = pool.state.lock().unwrap();
+        state.slots.push(Slot {
+            client: Some(Client::new(sender.handle)),
+            active: 0,
+            retry_at: Instant::now(),
+        });
+        state.next = 1;
+    }
+    let request = tl::functions::upload::GetFile {
+        precise: true,
+        cdn_supported: false,
+        location: tl::types::InputDocumentFileLocation {
+            id: 1,
+            access_hash: 2,
+            file_reference: vec![],
+            thumb_size: String::new(),
+        }
+        .into(),
+        offset: 0,
+        limit: 1024,
+    };
+    {
+        let mut call = std::pin::pin!(pool.invoke(&request));
+        assert!(futures_util::poll!(&mut call).is_pending());
+    }
+    assert_eq!(pool.state.lock().unwrap().ready(), 2);
+    pool.state.lock().unwrap().next = 1;
+    let result = timeout(Duration::from_secs(1), pool.invoke(&request)).await?;
+    assert!(matches!(result, Err(InvocationError::Dropped(_))));
+    let state = pool.state.lock().unwrap();
+    assert_eq!(state.ready(), 1);
+    assert!(state.slots.iter().all(|s| s.active == 0));
+    assert!(state.slots[1].retry_at > Instant::now());
+    Ok(())
+}

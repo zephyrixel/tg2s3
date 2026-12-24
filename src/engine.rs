@@ -60,7 +60,6 @@ pub struct Engine {
     pub(crate) config: Arc<Config>,
     limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
-    download_slots: Arc<Semaphore>,
     gc_lock: Arc<Mutex<()>>,
 }
 
@@ -68,14 +67,12 @@ impl Engine {
     pub(crate) fn new(config: Config, db: Db, stores: Stores, retained_spool_bytes: u64) -> Self {
         let limits = Arc::new(TransferLimits::new(&config, retained_spool_bytes));
         let slots = Arc::new(Semaphore::new(config.upload_concurrency));
-        let download_slots = Arc::new(Semaphore::new(config.download_concurrency));
         Self {
             db,
             stores: Arc::new(stores),
             config: Arc::new(config),
             limits,
             upload_slots: slots,
-            download_slots,
             gc_lock: Arc::new(Mutex::new(())),
         }
     }

@@ -35,11 +35,11 @@ impl Drop for Registration {
     }
 }
 
-pub(super) async fn share(
-    flights: &Arc<Mutex<Flights>>,
+pub(super) fn share(
+    flights: Arc<Mutex<Flights>>,
     key: Key,
     fetch: impl Future<Output = Result<Bytes>> + Send + 'static,
-) -> Result<Bytes> {
+) -> impl Future<Output = Result<Bytes>> + Send + 'static {
     let shared = {
         let mut state = flights.lock().unwrap();
         if let Some(task) = state.active.get(&key).and_then(|(_, task)| task.upgrade()) {
@@ -73,12 +73,14 @@ pub(super) async fn share(
             task
         }
     };
-    shared.await.map_err(|error| {
-        // Preserve the public S3 classification as well as the operator detail.
-        let detail = anyhow!("{error:#}");
-        match error.downcast_ref::<RequestError>() {
-            Some(kind) => detail.context(*kind),
-            None => detail,
-        }
-    })
+    async move {
+        shared.await.map_err(|error| {
+            // Preserve the public S3 classification as well as the operator detail.
+            let detail = anyhow!("{error:#}");
+            match error.downcast_ref::<RequestError>() {
+                Some(kind) => detail.context(*kind),
+                None => detail,
+            }
+        })
+    }
 }

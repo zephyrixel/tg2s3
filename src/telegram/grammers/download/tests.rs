@@ -1,4 +1,5 @@
 use super::*;
+use crate::limits::DownloadSlots;
 use crate::model::{MessageLocator, TelegramBackend};
 use futures_util::{TryStreamExt, poll};
 use std::{
@@ -12,6 +13,7 @@ const SIZE: i64 = 1024 * 1024 + 7;
 #[derive(Default)]
 struct Mock {
     document_id: AtomicI64,
+    window_dcs: Mutex<Vec<i32>>,
     lookups: AtomicUsize,
     authorizations: AtomicUsize,
     requests: Mutex<Vec<(i32, i64, i32)>>,
@@ -21,8 +23,9 @@ struct Mock {
 }
 
 impl Origin for Mock {
-    fn window(&self, _: i32) -> usize {
-        4
+    fn media_window(&self, dc: i32) -> Option<usize> {
+        self.window_dcs.lock().unwrap().push(dc);
+        None
     }
 
     async fn locate(&self, _: i32) -> Result<Option<File>, InvocationError> {
@@ -106,8 +109,10 @@ async fn open(reader: &Arc<Downloads<Mock>>, range: Range<i64>) -> Result<Downlo
         document_id: Some(7),
         file_id: "",
     };
-    // The caller has already taken the only download slot.
-    reader.open(doc, range, Arc::new(Semaphore::new(0))).await
+    let slots = DownloadSlots::new(1);
+    reader
+        .open(doc, range, slots.window(slots.acquire().await?, false))
+        .await
 }
 
 #[tokio::test]
@@ -194,5 +199,20 @@ async fn parallel_misses_refresh_once_and_short_replies_fail() -> Result<()> {
     assert_eq!(reader.origin.lookups.load(Ordering::Relaxed), 2);
     reader.origin.failures.lock().unwrap().push_back("short");
     assert!(open(&reader, 1..3).await?.try_next().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_starts_only_the_first_segment_and_tracks_the_refreshed_dc() -> Result<()> {
+    let reader = reader(&["hold", "FILE_REFERENCE_EXPIRED", "FILE_MIGRATE_3"]);
+    let mut stream = open(&reader, 0..SIZE).await?;
+    tokio::time::timeout(Duration::from_secs(1), reader.origin.started.notified()).await?;
+    assert_eq!(reader.origin.requests.lock().unwrap().len(), 1);
+    reader.origin.release.notify_one();
+    assert_eq!(stream.try_next().await?.unwrap().len(), 512 * 1024);
+    assert_eq!(stream.try_next().await?.unwrap().len(), 512 * 1024);
+    assert_eq!(stream.try_next().await?.unwrap().len(), 7);
+    assert_eq!(reader.origin.lookups.load(Ordering::Relaxed), 2);
+    assert_eq!(*reader.origin.window_dcs.lock().unwrap(), [2, 3]);
     Ok(())
 }

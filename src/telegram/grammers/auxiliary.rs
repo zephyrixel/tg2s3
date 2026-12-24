@@ -172,10 +172,6 @@ impl AuxiliaryPool {
         })
     }
 
-    pub fn ready(&self) -> usize {
-        self.state.lock().unwrap().ready()
-    }
-
     fn checkout(self: &Arc<Self>) -> Lease<'_> {
         let mut state = self.state.lock().unwrap();
         let index = state.select();
@@ -237,8 +233,24 @@ impl AuxiliaryPool {
         request: &R,
     ) -> Result<R::Return, InvocationError> {
         let mut lease = self.checkout();
-        let error = match lease.client.invoke(request).await {
-            Err(error) if lease.index != 0 && session_failure(&error) => error,
+        if lease.index == 0 {
+            return lease.client.invoke(request).await;
+        }
+        // Keep time for one primary read within Reads::call's original
+        // deadline. Cancellation by a disconnected reader is not a failure.
+        let call = lease.client.invoke(request);
+        let result = if R::RETRY_ON_TIMEOUT {
+            timeout(self.timeout / 2, call).await.unwrap_or_else(|_| {
+                Err(InvocationError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "auxiliary Telegram read timed out",
+                )))
+            })
+        } else {
+            call.await
+        };
+        let error = match result {
+            Err(error) if session_failure(&error) => error,
             result => return result,
         };
         // Only file RPCs can reach here. A rejected auxiliary key is

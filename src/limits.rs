@@ -1,3 +1,6 @@
+mod download;
+pub(crate) use download::{DownloadPermit, DownloadSlots, ReadWindow};
+
 use crate::config::Config;
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
@@ -203,6 +206,7 @@ impl SpoolBudget {
 #[derive(Clone)]
 pub struct TransferLimits {
     pub admission: AdmissionController,
+    pub(crate) downloads: DownloadSlots,
     pub bandwidth: BandwidthLimiter,
     pub max_object_size: i64,
     pub(crate) upload_idle: Duration,
@@ -213,6 +217,7 @@ impl TransferLimits {
     pub fn new(config: &Config, retained_spool_bytes: u64) -> Self {
         Self {
             admission: AdmissionController::new(config),
+            downloads: DownloadSlots::new(config.download_concurrency),
             bandwidth: BandwidthLimiter::new(config),
             max_object_size: config.max_object_size,
             upload_idle: Duration::from_secs(config.upload_idle_timeout_secs),

@@ -61,7 +61,7 @@ impl GrammersClient {
     pub async fn verify(&self) -> Result<ChatCheck> {
         let peer = self
             .reads
-            .call(|| self.client.resolve_peer(self.peer))
+            .call("resolvePeer", || self.client.resolve_peer(self.peer))
             .await?;
         let Peer::Channel(channel) = peer else {
             bail!("grammers storage peer must be a channel or supergroup");
@@ -69,10 +69,10 @@ impl GrammersClient {
         if channel.id().bot_api_dialog_id() != Some(self.chat_id) {
             bail!("grammers storage peer does not match telegram.chat_id");
         }
-        let me = self.reads.call(|| self.client.get_me()).await?;
+        let me = self.reads.call("getMe", || self.client.get_me()).await?;
         let permissions = self
             .reads
-            .call(|| {
+            .call("getPermissions", || {
                 self.client
                     .get_permissions(self.peer, PeerRef::from(&me.raw))
             })
@@ -175,9 +175,9 @@ impl GrammersClient {
         &self,
         document: crate::model::DocumentRef<'_>,
         range: std::ops::Range<i64>,
-        slots: Arc<tokio::sync::Semaphore>,
+        window: crate::limits::ReadWindow,
     ) -> Result<DownloadStream> {
-        self.downloads.open(document, range, slots).await
+        self.downloads.open(document, range, window).await
     }
 
     pub(super) async fn delete_messages(&self, ids: &[i64]) -> DeleteResult {
@@ -227,7 +227,7 @@ async fn resolve_storage_peer(
 ) -> Result<PeerRef> {
     let peer = if let Some(username) = &config.grammers_chat_username {
         reads
-            .call(|| client.resolve_username(username))
+            .call("resolveUsername", || client.resolve_username(username))
             .await?
             .ok_or_else(|| anyhow!("grammers storage username was not found"))?
     } else if let Some(access_hash) = config.grammers_chat_access_hash {
@@ -241,7 +241,7 @@ async fn resolve_storage_peer(
             access_hash,
         };
         reads
-            .call(|| client.resolve_peer(PeerRef::from(&input)))
+            .call("resolvePeer", || client.resolve_peer(PeerRef::from(&input)))
             .await?
     } else {
         bail!("grammers storage username or access hash is required")

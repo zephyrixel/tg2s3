@@ -120,12 +120,10 @@ impl MediaPool {
     // After the first GetFile the route is normally cached. Prefetch must
     // never block the reader on another request's config refresh.
     pub fn window(&self, dc: i32) -> Option<usize> {
-        self.routes
-            .try_lock()
-            .ok()?
-            .active
-            .contains_key(&dc)
-            .then_some(self.limit)
+        match self.routes.try_lock() {
+            Ok(routes) => routes.active.contains_key(&dc).then_some(self.limit),
+            Err(_) => Some(1),
+        }
     }
 
     pub async fn invoke<R: FileRpc>(
@@ -259,8 +257,8 @@ mod tests {
         ));
         assert!(!crate::telegram::upload_error(error).is::<Rejection>());
         // The home media endpoint wins even with the auxiliary pool enabled.
-        assert_eq!(transport.window(id), 6);
-        assert_eq!(transport.window(id + 1), 2);
+        assert_eq!(transport.media.window(id), Some(6));
+        assert_eq!(transport.media.window(id + 1), None);
         assert!(!config.auxiliary_dir().exists());
         let dc = transport.media.route(id).await?.unwrap();
         assert!(dc.checkout(key).await?.is_none());

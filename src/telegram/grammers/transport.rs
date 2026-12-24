@@ -16,8 +16,12 @@ use std::{sync::Arc, time::Duration};
 
 pub(super) const BACKOFF: Duration = Duration::from_secs(30);
 
-pub(super) trait FileRpc: tl::RemoteCall {}
-impl FileRpc for upload::GetFile {}
+pub(super) trait FileRpc: tl::RemoteCall {
+    const RETRY_ON_TIMEOUT: bool = false;
+}
+impl FileRpc for upload::GetFile {
+    const RETRY_ON_TIMEOUT: bool = true;
+}
 impl FileRpc for upload::SaveFilePart {}
 impl FileRpc for upload::SaveBigFilePart {}
 
@@ -75,14 +79,6 @@ impl Transport {
 
     fn auxiliary_for(&self, dc: i32) -> Option<&Arc<AuxiliaryPool>> {
         self.auxiliary.as_ref().filter(|_| dc == self.home)
-    }
-
-    // Ordinary senders can pipeline multiple RPCs on each TCP connection.
-    pub fn window(&self, dc: i32) -> usize {
-        if let Some(limit) = self.media.window(dc) {
-            return limit.max(2);
-        }
-        2 * self.auxiliary_for(dc).map_or(1, |pool| pool.ready())
     }
 
     pub async fn invoke<R: FileRpc>(

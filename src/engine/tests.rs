@@ -319,7 +319,7 @@ async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<(
         assert!(input.stream.try_next().await?.is_some());
         tokio::select! {
             biased;
-            _ = engine.download_slots.acquire() => panic!("copy yielded its download slot"),
+            _ = engine.limits.downloads.acquire() => panic!("copy yielded its download slot"),
             result = input.stream.try_collect::<Vec<_>>() => { result?; }
         }
         // Source EOF can precede the last Telegram upload acknowledgement.
@@ -1163,7 +1163,14 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert!(
         engine
             .stores
-            .read(foreign.document()?, 0..1, engine.download_slots.clone())
+            .read(
+                foreign.document()?,
+                0..1,
+                engine
+                    .limits
+                    .downloads
+                    .window(engine.limits.downloads.acquire().await?, false)
+            )
             .await
             .is_err()
     );

@@ -37,17 +37,25 @@ HEAD reads only object metadata. Range GET seeks to the first matching block
 and pins just the blocks needed for the response. GET waits for the first
 data frame before sending success headers. Near the end of a block, a spare
 download slot can open the next block while the client consumes the current
-one. Each request can open at most one block ahead. Later stream failures
-are logged with the request ID, block number and number of bytes produced.
+one. With grammers this starts the first data RPC for that block. Each
+request can open at most one block ahead. Later stream failures are logged
+with the request ID, block number and number of bytes produced.
 
 With grammers, GET, Range and streaming copies use precise MTProto reads.
 The service rounds the physical range out to 1 KiB boundaries and splits
 it at Telegram's 1 MiB boundaries, with at most 512 KiB per RPC. A small file
 inside a pack needs less than 2 KiB of extra data for alignment. The first
-request runs alone. As the reader continues, each additional segment borrows
-a free `limits.download_concurrency` slot until promoted to the head of the
-queue. Out-of-order results count against this budget. One slot is enough
-for serial operation. The default window holds up to 2 MiB per stream.
+request runs alone. As the reader continues, one GET can use all spare
+`limits.download_concurrency` slots. Segments start as soon as they enter
+the queue and are delivered in order.
+
+Let `D` be the configured download concurrency (default 4). A completed
+grammers GET segment immediately frees its network slot. A separate pool
+bounds speculative data across all readers to `D - 1` segments of at most
+512 KiB each, including the first segment of the next block. This lets other
+readers make progress while a slow client holds buffered results. Streaming
+copies reserve one slot across blocks to avoid waiting on their own upload.
+With `D = 1`, downloads run serially without speculation.
 
 Each grammers client keeps up to 256 document references in memory. A cache
 hit skips the Telegram message lookup, including when seeking within a video
@@ -399,9 +407,12 @@ the previous media pool.
 Sessions start one at a time when all ready connections are busy. Uploads
 and downloads share these connections, including parts of a single document,
 pack pre-uploads and repairs. Global `limits.upload_concurrency` and
-`limits.download_concurrency` still bound in-flight parts. Raising a pool
-limit alone may have little effect. Compare throughput and latency with
-your own DC and workload.
+`limits.download_concurrency` bound in-flight parts. Ordinary connections
+can carry multiple outstanding RPCs per session. Dedicated media sockets
+serve one request at a time, so a single read there is also bounded by
+`media_connections`. On high-latency links, try download concurrency 8
+and then 16 with the same large object. Compare throughput and rate-limit
+warnings before choosing a value.
 
 Keep `<session_path>.aux/` with the primary session, including in backups.
 Each numbered SQLite file holds an independent authorization. Protect these
@@ -516,9 +527,16 @@ when available, HTTP status and elapsed milliseconds. Failures include the
 S3 code and any retry delay in seconds. Authorization failures and throttling
 use `warn`, internal errors use `error`, and ordinary misses use `info`.
 
-For a GET, check the matching download event for the number of bytes sent
-to the HTTP layer. A failure after the headers can truncate a 200 or 206
-response. A multi-object delete can also return 200 with individual errors.
+For a GET, the matching download event reports bytes produced for the HTTP
+layer and elapsed milliseconds through completion, failure or interruption.
+A `Telegram read rate limited` warning records the operation, error, wait
+and retry decision when a cooldown starts or grows. Concurrent reports of
+the same pause are logged at debug level. Enable
+`tg2s3::telegram::grammers::download=debug` for segment DC, offset, byte
+count and latency.
+
+A failure after the headers can truncate a 200 or 206 response. A multi-object
+delete can also return 200 with individual errors.
 The log summarizes those failures and the XML response identifies the keys.
 
 Use `log = "warn,tg2s3=debug"` to include request paths, hosts and interrupted
@@ -559,10 +577,12 @@ next chunk. Time spent serving a slow S3 reader is excluded. Bot API control
 requests keep a total deadline per attempt.
 
 For grammers, `telegram.timeout_secs` bounds each download and temporary
-upload RPC. Endpoint discovery and dialing each use at most a third of that
-budget, capped at five seconds. A transport-level 429 pauses new media
-connections to the affected DC for 30 seconds. Readers on the same client
-share a Telegram flood cooldown. A read can wait up to
+upload RPC. An auxiliary `getFile` uses at most half that budget before
+falling back once to the primary within the original deadline. A timed-out
+auxiliary pauses for 30 seconds. Endpoint discovery and dialing each use at
+most a third of the RPC budget, capped at five seconds. A transport-level
+429 pauses new media connections to the affected DC for 30 seconds.
+Readers on the same client share a Telegram flood cooldown. A read can wait up to
 `telegram.grammers.max_flood_wait_secs` (default 30) and retry once. Longer
 waits or a repeated flood return `503 SlowDown` with `Retry-After` before
 headers are sent. A failure after headers interrupts the stream. An ambiguous

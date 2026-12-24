@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use std::ops::Range;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) struct ReadRequest<'a> {
     headers: &'a HeaderMap,
@@ -170,6 +170,7 @@ impl<'a> ReadRequest<'a> {
         key: &str,
         request_id: &str,
     ) -> Result<Response> {
+        let started = Instant::now();
         let conditional = [
             header::IF_MATCH,
             header::IF_NONE_MATCH,
@@ -207,6 +208,7 @@ impl<'a> ReadRequest<'a> {
         let mut source = Box::pin(engine.range_stream(read));
         let first = source.try_next().await?.context("empty backend stream")?;
         let mut progress = DownloadProgress {
+            started,
             request_id: request_id.to_owned(),
             expected,
             produced: 0,
@@ -222,6 +224,7 @@ impl<'a> ReadRequest<'a> {
                         request_id = %progress.request_id,
                         bytes = progress.produced,
                         expected = progress.expected,
+                        elapsed_ms = progress.started.elapsed().as_millis() as u64,
                         error = crate::diagnostic(error),
                         "S3 download failed"
                     );
@@ -232,6 +235,7 @@ impl<'a> ReadRequest<'a> {
 }
 
 struct DownloadProgress {
+    started: Instant,
     request_id: String,
     expected: i64,
     produced: i64,
@@ -241,10 +245,11 @@ struct DownloadProgress {
 impl Drop for DownloadProgress {
     fn drop(&mut self) {
         if !self.failed {
+            let elapsed_ms = self.started.elapsed().as_millis() as u64;
             if self.produced == self.expected {
-                tracing::info!(request_id = %self.request_id, bytes = self.produced, "S3 download completed");
+                tracing::info!(request_id = %self.request_id, bytes = self.produced, elapsed_ms, "S3 download completed");
             } else {
-                tracing::debug!(request_id = %self.request_id, bytes = self.produced, expected = self.expected, "S3 download interrupted");
+                tracing::debug!(request_id = %self.request_id, bytes = self.produced, expected = self.expected, elapsed_ms, "S3 download interrupted");
             }
         }
     }

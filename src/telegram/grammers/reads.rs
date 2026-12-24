@@ -51,6 +51,7 @@ impl Reads {
 
     pub async fn call<T, F: Future<Output = Result<T, InvocationError>>>(
         &self,
+        operation: &'static str,
         mut rpc: impl FnMut() -> F,
     ) -> Result<T> {
         let mut budget = self.max_wait;
@@ -81,16 +82,37 @@ impl Reads {
             else {
                 return Err(invocation_error(error));
             };
-            let until = {
-                let mut resume = self.resume.lock().unwrap();
-                *resume = (*resume).max(Instant::now() + Duration::from_secs(seconds.max(1)));
-                *resume
-            };
-            if retried || until.saturating_duration_since(Instant::now()) > budget {
-                return Err(invocation_error(error).context(slow_down(until)));
+            let error = invocation_error(error);
+            let wait_secs = seconds.max(1);
+            let (until, report) = self.cooldown(wait_secs);
+            let retry = !retried && until.saturating_duration_since(Instant::now()) <= budget;
+            if report {
+                tracing::warn!(
+                    operation,
+                    wait_secs,
+                    retry,
+                    error = crate::diagnostic(&error),
+                    "Telegram read rate limited"
+                );
+            } else {
+                tracing::debug!(operation, wait_secs, retry, "Telegram read joined cooldown");
+            }
+            if !retry {
+                return Err(error.context(slow_down(until)));
             }
             retried = true;
         }
+    }
+
+    // Concurrent segments commonly report the same flood. Honor every
+    // deadline, but warn only on a new pause or a longer wait.
+    fn cooldown(&self, seconds: u64) -> (Instant, bool) {
+        let mut resume = self.resume.lock().unwrap();
+        let now = Instant::now();
+        let until = now + Duration::from_secs(seconds);
+        let report = until.saturating_duration_since(*resume) >= Duration::from_secs(1);
+        *resume = (*resume).max(until);
+        (*resume, report)
     }
 }
 
@@ -107,6 +129,16 @@ fn slow_down(until: Instant) -> RequestError {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn concurrent_floods_share_one_warning_and_never_shorten_the_wait() {
+        let reads = Reads::new(Duration::from_secs(2), Duration::ZERO);
+        assert!(reads.cooldown(30).1);
+        let (until, report) = reads.cooldown(30);
+        assert!(!report);
+        assert_eq!(reads.cooldown(5), (until, false));
+        assert!(reads.cooldown(60).1);
+    }
 
     #[tokio::test]
     async fn flood_wait_is_shared_and_only_the_first_rejection_can_retry() {
@@ -128,7 +160,7 @@ mod tests {
             )))
         };
         for _ in 0..2 {
-            let error = reads.call(&mut fetch).await.unwrap_err();
+            let error = reads.call("getFile", &mut fetch).await.unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<RequestError>(),
                 Some(RequestError::SlowDown(Some(59..=60)))

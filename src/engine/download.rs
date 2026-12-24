@@ -74,12 +74,6 @@ impl Engine {
         snapshot: ObjectRead,
         mode: ReadMode,
     ) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
-        crate::transfer::range_stream(
-            self.stores.clone(),
-            self.download_slots.clone(),
-            snapshot,
-            mode,
-            self.limits.clone(),
-        )
+        crate::transfer::range_stream(self.stores.clone(), snapshot, mode, self.limits.clone())
     }
 }

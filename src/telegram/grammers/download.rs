@@ -22,7 +22,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI32, Ordering},
 };
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::time::Instant;
 
 type GetFile = tl::functions::upload::GetFile;
 
@@ -45,7 +45,7 @@ impl File {
 }
 
 pub(super) trait Origin: Send + Sync + 'static {
-    fn window(&self, dc: i32) -> usize;
+    fn media_window(&self, dc: i32) -> Option<usize>;
     fn locate(
         &self,
         message: i32,
@@ -75,8 +75,8 @@ impl Telegram {
 }
 
 impl Origin for Telegram {
-    fn window(&self, dc: i32) -> usize {
-        self.transport.window(dc)
+    fn media_window(&self, dc: i32) -> Option<usize> {
+        self.transport.media.window(dc)
     }
 
     async fn locate(&self, message: i32) -> Result<Option<File>, InvocationError> {
@@ -145,6 +145,13 @@ impl Location {
         })
     }
 
+    // A reference refresh may replace the File and change its DC. Avoid
+    // speculating while another segment is resolving the new reference.
+    fn cached_dc(&self) -> Option<i32> {
+        let current = self.current.try_lock().ok()?;
+        Some(current.as_ref()?.dc.load(Ordering::Relaxed))
+    }
+
     async fn invalidate(&self, stale: &Arc<File>) {
         // Another segment may already have replaced this reference.
         self.current
@@ -196,7 +203,7 @@ impl<R: Origin> Downloads<R> {
             Some(known) => known.clone(),
             None => Arc::new(
                 self.reads
-                    .call(|| self.origin.locate(location.message))
+                    .call("getMessagesById", || self.origin.locate(location.message))
                     .await?
                     .context("Telegram message or document not found")?,
             ),
@@ -213,7 +220,7 @@ impl<R: Origin> Downloads<R> {
         self: &Arc<Self>,
         doc: DocumentRef<'_>,
         range: Range<i64>,
-        slots: Arc<Semaphore>,
+        window: crate::limits::ReadWindow,
     ) -> Result<DownloadStream> {
         ensure!(
             range.start >= 0 && !range.is_empty() && range.end <= doc.size,
@@ -225,25 +232,27 @@ impl<R: Origin> Downloads<R> {
         let id = file.id;
         let size = file.size;
         let prefetch = self.clone();
+        let current = location.clone();
         let reader = self.clone();
         Ok(range::ordered(
             range,
-            slots,
+            window,
             move || {
                 if prefetch.reads.cooling() {
-                    1
-                } else {
-                    prefetch.origin.window(file.dc.load(Ordering::Relaxed))
+                    return Some(1);
+                }
+                match current.cached_dc() {
+                    Some(dc) => prefetch.origin.media_window(dc),
+                    None => Some(1),
                 }
             },
-            move |part| {
-                let reader = reader.clone();
+            move |part, slot| {
+                let client = reader.clone();
                 let location = location.clone();
-                async move {
-                    let flights = reader.flights.clone();
-                    flight::share(&flights, (id, part), reader.fetch(location, id, size, part))
-                        .await
-                }
+                flight::share(reader.flights.clone(), (id, part), async move {
+                    let _slot = slot;
+                    client.fetch(location, id, size, part).await
+                })
             },
         ))
     }
@@ -261,6 +270,7 @@ impl<R: Origin> Downloads<R> {
             Migrate(i32),
             Authorize(Instant),
         }
+        let requested = Instant::now();
         let mut refreshed = false;
         let mut migrated = false;
         let mut authorized = false;
@@ -276,7 +286,7 @@ impl<R: Origin> Downloads<R> {
             };
             let reply = self
                 .reads
-                .call(|| async {
+                .call("getFile", || async {
                     let started = Instant::now();
                     match self.origin.get(dc, &request).await {
                         Ok(bytes) => Ok(Reply::Data(bytes)),
@@ -315,6 +325,13 @@ impl<R: Origin> Downloads<R> {
                         "Telegram read at {} returned {} bytes, expected {expected}",
                         part.offset,
                         data.len()
+                    );
+                    tracing::debug!(
+                        dc,
+                        offset = part.offset,
+                        bytes = data.len(),
+                        elapsed_ms = requested.elapsed().as_millis() as u64,
+                        "Telegram segment downloaded"
                     );
                     return Ok(data);
                 }
