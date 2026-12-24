@@ -22,6 +22,16 @@ impl Reads {
         }
     }
 
+    pub fn cooling(&self) -> bool {
+        *self.resume.lock().unwrap() > Instant::now()
+    }
+
+    pub async fn authorize(&self, login: impl Future<Output = Result<()>>) -> Result<()> {
+        timeout(self.timeout, login)
+            .await
+            .context("Telegram DC authorization timed out")?
+    }
+
     pub async fn call<T, F: Future<Output = Result<T, InvocationError>>>(
         &self,
         mut rpc: impl FnMut() -> F,

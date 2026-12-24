@@ -1,31 +1,32 @@
+mod download;
+mod flight;
+mod range;
 mod reads;
-use super::{ChatCheck, Rejection, SentMessage, StoredDocument};
-use super::{DownloadStream, UploadReader};
+use super::session::SqlxSession;
+use super::{ChatCheck, DownloadStream, Rejection, SentMessage, StoredDocument, UploadReader};
 use crate::block_store::{BlockReason, DeleteError, DeleteResult};
 use crate::config::TelegramConfig;
-use crate::transfer::exact_range_stream;
 use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
-use futures_util::stream;
+use download::{Downloads, Telegram};
 use grammers_client::client::ClientConfiguration;
 use grammers_client::media::{Media, Uploaded};
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
 use grammers_client::sender::{ConnectionParams, NoRetries};
 use grammers_client::{Client, SenderPool};
-use grammers_session::types::{ChannelKind, PeerId, PeerRef};
+use grammers_session::{
+    Session,
+    types::{ChannelKind, PeerId, PeerRef},
+};
 use reads::Reads;
 use std::sync::Arc;
 use std::time::Duration;
-
-use super::session::SqlxSession;
-
-const DOWNLOAD_CHUNK_SIZE: i32 = 512 * 1024;
 
 pub struct GrammersClient {
     client: Client,
     transfer: Client,
     reads: Arc<Reads>,
+    downloads: Arc<Downloads>,
     timeout: Duration,
     peer: PeerRef,
     chat_id: i64,
@@ -54,7 +55,7 @@ impl GrammersClient {
         // Retry policy is pool-wide in grammers 0.12. A lost send response
         // must never trigger a second send. Read retries live above the pool.
         let pool = SenderPool::with_configuration(
-            session,
+            session.clone(),
             api_id,
             ConnectionParams {
                 retry_policy: Box::new(NoRetries),
@@ -93,7 +94,9 @@ impl GrammersClient {
             );
         }
         let peer = resolve_storage_peer(&client, config, &reads).await?;
+        let origin = Telegram::new(transfer.clone(), peer, session.home_dc_id()?);
         Ok(Self {
+            downloads: Arc::new(Downloads::new(origin, reads.clone())),
             client,
             transfer,
             timeout,
@@ -188,16 +191,18 @@ impl GrammersClient {
             bail!("grammers returned a message from another chat");
         }
         let document = match message.media() {
-            Some(Media::Document(doc)) => doc
-                .size()
-                .and_then(|size| i64::try_from(size).ok())
-                .map(|size| StoredDocument {
-                    document_id: Some(doc.id()),
-                    file_id: String::new(),
-                    file_unique_id: doc.id().to_string(),
-                    file_size: Some(size),
-                })
-                .context("grammers document size is unavailable"),
+            Some(Media::Document(doc)) => {
+                self.downloads.remember(message.id(), &doc);
+                doc.size()
+                    .and_then(|size| i64::try_from(size).ok())
+                    .map(|size| StoredDocument {
+                        document_id: Some(doc.id()),
+                        file_id: String::new(),
+                        file_unique_id: doc.id().to_string(),
+                        file_size: Some(size),
+                    })
+                    .context("grammers document size is unavailable")
+            }
             _ => Err(anyhow!("grammers returned no document")),
         };
         Ok(SentMessage {
@@ -207,64 +212,13 @@ impl GrammersClient {
         })
     }
 
-    pub async fn download_stream(
+    pub(super) async fn download_stream(
         &self,
-        doc: crate::model::DocumentRef<'_>,
+        document: crate::model::DocumentRef<'_>,
         range: std::ops::Range<i64>,
+        slots: Arc<tokio::sync::Semaphore>,
     ) -> Result<DownloadStream> {
-        if range.start < 0 || range.is_empty() || range.end > doc.size {
-            bail!("invalid Telegram range");
-        }
-        let message_id =
-            i32::try_from(doc.key.message_id).context("Telegram message ID is too large")?;
-        let message = self
-            .reads
-            .call(|| async {
-                self.transfer
-                    .get_messages_by_id(self.peer, &[message_id])
-                    .await
-            })
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| anyhow!("Telegram message not found"))?;
-        let document = match message.media() {
-            Some(Media::Document(document)) => document,
-            _ => bail!("Telegram message has no document"),
-        };
-        if doc
-            .document_id
-            .is_some_and(|expected| document.id() != expected)
-            || document
-                .size()
-                .is_some_and(|size| Some(size) != usize::try_from(doc.size).ok())
-        {
-            bail!("Telegram returned a different document than the indexed block");
-        }
-        let chunk_size = i64::from(DOWNLOAD_CHUNK_SIZE);
-        let skip = range.start / chunk_size;
-        let iterator_offset = skip * chunk_size;
-        let skip = i32::try_from(skip).context("Telegram download offset is too large")?;
-        let source = stream::try_unfold(
-            (self.transfer.clone(), self.reads.clone(), document, skip),
-            |(client, reads, document, index)| async move {
-                let next = reads
-                    .call(|| async {
-                        client
-                            .iter_download(&document)
-                            .chunk_size(DOWNLOAD_CHUNK_SIZE)
-                            .skip_chunks(index)
-                            .next()
-                            .await
-                    })
-                    .await?;
-                Ok(next.map(|chunk| (Bytes::from(chunk), (client, reads, document, index + 1))))
-            },
-        );
-        let expected = (range.end - range.start) as u64;
-        let skip_within_chunk = (range.start - iterator_offset) as u64;
-        Ok(exact_range_stream(source, skip_within_chunk, expected))
+        self.downloads.open(document, range, slots).await
     }
 
     pub(super) async fn delete_messages(&self, ids: &[i64]) -> DeleteResult {

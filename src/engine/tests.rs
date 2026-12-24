@@ -1160,7 +1160,13 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     foreign.id = engine.db.add_staged_block(&foreign).await?;
     assert_eq!(engine.db.queue_stale_blocks(now() + 1, 1).await?, 1);
     use crate::block_store::DocumentReader;
-    assert!(engine.stores.read(foreign.document()?, 0..1).await.is_err());
+    assert!(
+        engine
+            .stores
+            .read(foreign.document()?, 0..1, engine.download_slots.clone())
+            .await
+            .is_err()
+    );
     let before_foreign_gc = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(engine.run_gc(100).await?.blocked, 1);
     assert_eq!(

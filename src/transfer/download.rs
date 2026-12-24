@@ -156,7 +156,9 @@ async fn open_block(
         BlockLocation::Local(token) => pin.packs.read(token, physical).await,
         BlockLocation::Telegram(_) => {
             let document = block.document()?;
-            reader.read(document, physical).await
+            reader
+                .read(document, physical, slot.semaphore().clone())
+                .await
         }
     }
     .with_context(|| format!("download block {}", block.ordinal))?;

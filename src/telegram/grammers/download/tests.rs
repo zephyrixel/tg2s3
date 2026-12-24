@@ -1,0 +1,147 @@
+use super::*;
+use crate::model::{MessageLocator, TelegramBackend};
+use futures_util::{TryStreamExt, poll};
+use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
+
+const SIZE: i64 = 1024 * 1024 + 7;
+
+#[derive(Default)]
+struct Mock {
+    lookups: AtomicUsize,
+    authorizations: AtomicUsize,
+    requests: Mutex<Vec<(i32, i64, i32)>>,
+    failures: Mutex<VecDeque<&'static str>>,
+    release: tokio::sync::Notify,
+}
+
+impl Origin for Mock {
+    async fn locate(&self, _: i32) -> Result<Option<File>, InvocationError> {
+        let generation = self.lookups.fetch_add(1, Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        Ok(Some(File {
+            id: 7,
+            size: SIZE,
+            dc: AtomicI32::new(2),
+            location: tl::types::InputDocumentFileLocation {
+                id: 7,
+                access_hash: 9,
+                file_reference: vec![generation as u8],
+                thumb_size: String::new(),
+            }
+            .into(),
+        }))
+    }
+
+    async fn get(&self, dc: i32, request: &GetFile) -> Result<Bytes, InvocationError> {
+        assert!(request.precise && !request.cdn_supported);
+        let start = request.offset;
+        self.requests
+            .lock()
+            .unwrap()
+            .push((dc, start, request.limit));
+        let mut end = SIZE.min(start + i64::from(request.limit));
+        let action = self.failures.lock().unwrap().pop_front();
+        match action {
+            Some("hold") => self.release.notified().await,
+            Some("short") => end -= 1,
+            Some(name) => {
+                tokio::task::yield_now().await;
+                return Err(InvocationError::Rpc(
+                    tl::types::RpcError {
+                        error_code: 400,
+                        error_message: name.into(),
+                    }
+                    .into(),
+                ));
+            }
+            None => {}
+        }
+        Ok(Bytes::from(
+            (start..end).map(|i| i as u8).collect::<Vec<_>>(),
+        ))
+    }
+
+    async fn authorize(&self, dc: i32) -> Result<()> {
+        assert_eq!(dc, 3);
+        self.authorizations.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn reader(errors: &[&'static str]) -> Arc<Downloads<Mock>> {
+    let origin = Mock::default();
+    origin.failures.lock().unwrap().extend(errors);
+    Arc::new(Downloads::new(
+        origin,
+        Arc::new(Reads::new(Duration::from_secs(2), Duration::ZERO)),
+    ))
+}
+
+async fn open(reader: &Arc<Downloads<Mock>>, range: Range<i64>) -> Result<DownloadStream> {
+    let doc = DocumentRef {
+        key: MessageLocator {
+            storage_id: 1,
+            chat_id: -1,
+            message_id: 42,
+        },
+        size: SIZE,
+        backend: TelegramBackend::Grammers,
+        document_id: Some(7),
+        file_id: "",
+    };
+    // The caller has already taken the only download slot.
+    reader.open(doc, range, Arc::new(Semaphore::new(0))).await
+}
+
+#[tokio::test]
+async fn shared_ranges_survive_one_disconnect_and_retain_no_data() -> Result<()> {
+    let reader = reader(&["hold", "hold"]);
+    let (mut a, mut b) = tokio::try_join!(open(&reader, 3..8), open(&reader, 7..10))?;
+    assert!(poll!(a.try_next()).is_pending());
+    assert!(poll!(b.try_next()).is_pending());
+    drop(a);
+    reader.origin.release.notify_one();
+    assert_eq!(b.try_next().await?.unwrap().as_ref(), &[7, 8, 9]);
+    assert_eq!(reader.origin.lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(*reader.origin.requests.lock().unwrap(), [(2, 0, 1024)]);
+    let mut cancelled = open(&reader, 3..8).await?;
+    assert!(poll!(cancelled.try_next()).is_pending());
+    drop(cancelled);
+    assert_eq!(
+        open(&reader, 3..8).await?.try_next().await?.unwrap().len(),
+        5
+    );
+    assert_eq!(reader.origin.requests.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn clips_at_eof_and_reuses_the_migrated_dc() -> Result<()> {
+    let reader = reader(&["FILE_MIGRATE_3", "AUTH_KEY_UNREGISTERED"]);
+    let chunks = open(&reader, SIZE - 9..SIZE)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(chunks.concat(), [254, 255, 0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(reader.origin.authorizations.load(Ordering::Relaxed), 1);
+    let requests = reader.origin.requests.lock().unwrap();
+    assert_eq!(
+        requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [2, 3, 3, 3]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_misses_refresh_once_and_short_replies_fail() -> Result<()> {
+    let reader = reader(&["FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID"]);
+    let mut a = open(&reader, 1..3).await?;
+    let mut b = open(&reader, 1024..1026).await?;
+    let (a, b) = tokio::try_join!(a.try_next(), b.try_next())?;
+    assert_eq!(a.unwrap().as_ref(), &[1, 2]);
+    assert_eq!(b.unwrap().as_ref(), &[0, 1]);
+    assert_eq!(reader.origin.lookups.load(Ordering::Relaxed), 2);
+    reader.origin.failures.lock().unwrap().push_back("short");
+    assert!(open(&reader, 1..3).await?.try_next().await.is_err());
+    Ok(())
+}

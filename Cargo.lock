@@ -2679,6 +2679,7 @@ dependencies = [
  "futures-util",
  "grammers-client",
  "grammers-session",
+ "hashlink",
  "hex",
  "hmac 0.12.1",
  "http",

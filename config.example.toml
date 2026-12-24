@@ -25,7 +25,7 @@ timeout_secs = 300
 # chat_username = "storage_channel"
 # chat_access_hash = 1234567890123456789
 # session_path = "data/grammers.session.sqlite3"
-# max_flood_wait_secs = 30
+# max_flood_wait_secs = 30         # Maximum wait for a grammers read. Zero fails fast.
 
 [s3]
 # This key pair administers all buckets. Omit both for scoped credentials only.
@@ -71,7 +71,7 @@ max_age_seconds = 3600
 [limits]
 # Shared by all buckets and clients. Sizes in bytes, rates in bytes per second.
 upload_concurrency = 4
-download_concurrency = 4
+download_concurrency = 4          # Includes spare slots used for read-ahead.
 max_object_size = 53_687_091_200
 # Only the Bot API needs spool space for unknown lengths. Grammers streams them directly.
 # max_spool_bytes = 8_589_934_592  # Default 8 GiB. Zero disables unknown-length Bot API uploads.

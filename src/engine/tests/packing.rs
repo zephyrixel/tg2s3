@@ -30,6 +30,7 @@ impl DocumentReader for Streamed {
         &'a self,
         doc: crate::model::DocumentRef<'a>,
         range: std::ops::Range<i64>,
+        _slots: std::sync::Arc<tokio::sync::Semaphore>,
     ) -> BoxFuture<'a, Result<DownloadStream>> {
         Box::pin(async move {
             let id = doc.document_id.context("missing document ID")?;

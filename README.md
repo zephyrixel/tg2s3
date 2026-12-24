@@ -37,9 +37,22 @@ HEAD reads only object metadata. Range GET seeks to the first matching block
 and pins just the blocks needed for the response. GET waits for the first
 data frame before sending success headers. Near the end of a block, a spare
 download slot can open the next block while the client consumes the current
-one. Each request can look ahead by one block. Disconnecting cancels that
-work. Later stream failures are logged with the request ID, block number and
-number of bytes produced.
+one. Each request can open at most one block ahead. Later stream failures
+are logged with the request ID, block number and number of bytes produced.
+
+With grammers, GET, Range and streaming copies use precise MTProto reads.
+The service rounds the physical range out to 1 KiB boundaries and splits
+it at Telegram's 1 MiB boundaries, with at most 512 KiB per RPC. A small file
+inside a pack needs less than 2 KiB of extra data for alignment. The first
+request runs alone. As the reader continues, a second RPC can borrow a free
+`limits.download_concurrency` slot. One slot is enough for serial operation.
+The per-stream window holds at most 1 MiB of document data.
+
+Each grammers client keeps the 256 most recently used document references in
+memory. Expired references are refreshed once and checked against the original
+document ID and size. Readers requesting the same physical segment share
+the in-flight request. Disconnecting drops that reader's interest and the
+last disconnect releases pending work. Completed file data is not cached.
 
 This is a single-process local service. Stop the server before running
 `inspect`, `doctor`, `pack` or `gc` on the same volume. Writers take an exclusive
@@ -495,6 +508,13 @@ Bot API file transfers. Each upload frame consumed by the HTTP client resets
 the wait for progress. Downloads time out while waiting for headers or the
 next chunk. Time spent serving a slow S3 reader is excluded. Bot API control
 requests keep a total deadline per attempt.
+
+For grammers, `telegram.timeout_secs` also bounds each download RPC. Readers
+on the same client share a Telegram flood cooldown. A read can wait up to
+`telegram.grammers.max_flood_wait_secs` (default 30) and retry once. Longer
+waits or a repeated flood return `503 SlowDown` with `Retry-After` before
+headers are sent. A failure after headers interrupts the stream. An ambiguous
+send outcome is never retried automatically.
 
 `limits.upload_rate_bps` and `limits.download_rate_bps` apply global
 byte-per-second backpressure. A value of `0` disables that rate. Upload

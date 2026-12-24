@@ -123,6 +123,7 @@ impl DocumentReader for TelegramClient {
         &'a self,
         doc: DocumentRef<'a>,
         range: std::ops::Range<i64>,
+        slots: std::sync::Arc<tokio::sync::Semaphore>,
     ) -> BoxFuture<'a, Result<DownloadStream>> {
         Box::pin(async move {
             ensure!(
@@ -135,7 +136,9 @@ impl DocumentReader for TelegramClient {
                         .download_stream(doc.file_id, doc.size, range.start, range.end - 1)
                         .await
                 }
-                TelegramBackend::Grammers => self.grammers()?.download_stream(doc, range).await,
+                TelegramBackend::Grammers => {
+                    self.grammers()?.download_stream(doc, range, slots).await
+                }
             }
         })
     }
