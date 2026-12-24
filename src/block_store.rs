@@ -94,23 +94,23 @@ pub(crate) trait DocumentReader: Send + Sync {
     ) -> BoxFuture<'a, Result<DownloadStream>>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartKind {
+    Small,
+    Big(i32),
+    Streaming,
+}
+
 /// Backend contract for byte transfer and garbage collection. Deleting a missing
 /// block is success; upload errors are not assumed safe to retry.
 pub(crate) trait BlockStore: DocumentReader {
     fn active_backend(&self) -> TelegramBackend;
 
-    fn prepare_stream<'a>(
-        &'a self,
-        reader: UploadReader,
-        size: u64,
-        filename: &'a str,
-    ) -> BoxFuture<'a, Result<PreparedDocument>>;
-
-    fn save_stream_part(
+    fn save_part(
         &self,
         file_id: i64,
         index: i32,
-        total: i32,
+        kind: PartKind,
         bytes: Vec<u8>,
     ) -> BoxFuture<'_, Result<()>>;
 

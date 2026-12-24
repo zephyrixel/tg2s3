@@ -2,8 +2,7 @@ mod round_trip;
 
 use super::*;
 use crate::block_store::{
-    BlockStore, DeleteResult, DocumentReader, DownloadStream, SentMessage, StoredDocument,
-    UploadReader,
+    BlockStore, DeleteResult, DocumentReader, DownloadStream, PartKind, SentMessage, StoredDocument,
 };
 use crate::packing::SEGMENT;
 use crate::telegram::{ChatCheck, PreparedDocument, Rejection};
@@ -47,22 +46,25 @@ impl BlockStore for Streamed {
         TelegramBackend::Grammers
     }
 
-    fn save_stream_part(
+    fn save_part(
         &self,
         id: i64,
         index: i32,
-        total: i32,
+        kind: PartKind,
         data: Vec<u8>,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            if data.is_empty() || index < 0 || (total != -1 && index >= total) {
+            let total = match kind {
+                PartKind::Small => 0,
+                PartKind::Big(parts) => parts,
+                PartKind::Streaming => -1,
+            };
+            if data.is_empty() || index < 0 || (total > 0 && index >= total) {
                 return Err(Rejection::Refused.into());
             }
             assert!(data.len() <= SEGMENT as usize);
             if total == -1 {
                 assert_eq!(data.len(), SEGMENT as usize);
-            } else {
-                assert_eq!(index + 1, total);
             }
             let count = {
                 let mut parts = self.parts.lock().unwrap();
@@ -128,14 +130,6 @@ impl BlockStore for Streamed {
         })
     }
 
-    fn prepare_stream<'a>(
-        &'a self,
-        _: UploadReader,
-        _: u64,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<PreparedDocument>> {
-        unreachable!()
-    }
     fn delete_messages<'a>(
         &'a self,
         _: TelegramBackend,
@@ -209,6 +203,53 @@ async fn streamed_engine_with(
 }
 
 #[tokio::test]
+async fn known_documents_use_one_slot_and_preserve_the_telegram_file_format() -> Result<()> {
+    use crate::transfer::segments::{Sender, StreamUpload};
+    use grammers_client::tl::enums::InputFile;
+    use md5::{Digest, Md5};
+
+    let dir = tempdir()?;
+    let (engine, client) = streamed_engine(&dir).await?;
+    let slots = tokio::sync::Semaphore::new(1);
+    let sender = Sender {
+        db: &engine.db,
+        store: engine.stores.for_bucket("bucket")?,
+        slots: &slots,
+        window: 4,
+    };
+    client.resume.notify_one();
+    let small = [vec![1; SEGMENT as usize], vec![2; 7]].concat();
+    let hash = format!("{:x}", Md5::digest(&small));
+    let size = small.len() as u64;
+    let upload = StreamUpload::known(
+        &sender,
+        Box::pin(std::io::Cursor::new(small)),
+        size,
+        "small",
+    );
+    let PreparedDocument::Grammers(doc) = timeout(Duration::from_secs(2), upload).await?? else {
+        panic!()
+    };
+    assert!(matches!(doc.raw, InputFile::File(f) if f.parts == 2 && f.md5_checksum == hash));
+    let big = StreamUpload::known(
+        &sender,
+        Box::pin(tokio::io::repeat(3)),
+        20 * SEGMENT + 1,
+        "big",
+    )
+    .await?;
+    let PreparedDocument::Grammers(doc) = big else {
+        panic!()
+    };
+    assert!(matches!(doc.raw, InputFile::Big(f) if f.parts == 21));
+    let parts = client.parts.lock().unwrap();
+    assert!(parts[..2].iter().all(|p| p.2 == 0));
+    assert!(parts[2..].iter().all(|p| p.2 == 21));
+    assert_eq!(parts.last().unwrap().3, [3]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_length_streams_before_eof_and_packs_a_short_last_document() -> Result<()> {
     let dir = tempdir()?;
     let (engine, client) = streamed_engine(&dir).await?;
@@ -272,7 +313,7 @@ async fn segment_flood_interrupts_a_stalled_unknown_length_body() -> Result<()> 
         error.downcast_ref::<RequestError>(),
         Some(RequestError::SlowDown(Some(2)))
     ));
-    assert!(engine.db.bot_retry_after(7).await?.is_some());
+    assert!(engine.db.bot_retry_after(7).is_some());
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
     Ok(())
 }

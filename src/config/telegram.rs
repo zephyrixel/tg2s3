@@ -27,6 +27,7 @@ struct Grammers {
     session_path: Option<PathBuf>,
     chat_username: Option<String>,
     chat_access_hash: Option<i64>,
+    media_connections: Option<usize>,
     max_flood_wait_secs: Option<u64>,
 }
 
@@ -67,6 +68,7 @@ pub struct TelegramConfig {
     pub grammers_session_path: PathBuf,
     pub grammers_chat_username: Option<String>,
     pub grammers_chat_access_hash: Option<i64>,
+    pub grammers_media_connections: usize,
     pub grammers_max_flood_wait_secs: u64,
 }
 
@@ -164,6 +166,10 @@ impl Telegram {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             grammers_chat_access_hash: access_hash,
+            grammers_media_connections: g
+                .media_connections
+                .or(defaults.media_connections)
+                .unwrap_or(4),
             grammers_max_flood_wait_secs: g
                 .max_flood_wait_secs
                 .or(defaults.max_flood_wait_secs)
@@ -214,6 +220,9 @@ impl TelegramConfig {
         }
         if self.grammers_max_flood_wait_secs > MAX_TIMEOUT_SECS {
             bail!("grammers.max_flood_wait_secs is too large");
+        }
+        if self.grammers_media_connections > MAX_TELEGRAM_CONCURRENCY {
+            bail!("grammers.media_connections must be at most {MAX_TELEGRAM_CONCURRENCY}");
         }
         Ok(())
     }

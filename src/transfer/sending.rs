@@ -49,7 +49,7 @@ impl Store {
     ) -> Result<OwnedSemaphorePermit> {
         loop {
             let permit = slots.clone().acquire_owned().await?;
-            self.check_cooldown(db).await?;
+            self.check_cooldown(db)?;
             match self
                 .schedule
                 .as_ref()
@@ -79,8 +79,8 @@ impl Store {
         Ok(sent)
     }
 
-    pub(crate) async fn check_cooldown(&self, db: &Db) -> Result<()> {
-        if let Some(wait) = db.bot_retry_after(self.bot_id).await? {
+    pub(crate) fn check_cooldown(&self, db: &Db) -> Result<()> {
+        if let Some(wait) = db.bot_retry_after(self.bot_id) {
             return Err(anyhow!(RequestError::SlowDown(Some(wait)))
                 .context("Telegram bot cooldown is active"));
         }

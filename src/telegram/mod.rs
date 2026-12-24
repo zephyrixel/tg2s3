@@ -2,7 +2,9 @@ mod bot_api;
 mod grammers;
 mod session;
 
-use crate::block_store::{BlockReason, BlockStore, DeleteError, DeleteResult, DocumentReader};
+use crate::block_store::{
+    BlockReason, BlockStore, DeleteError, DeleteResult, DocumentReader, PartKind,
+};
 use crate::config::TelegramConfig;
 use crate::model::{DocumentRef, TelegramBackend};
 use anyhow::{Context, Result, ensure};
@@ -19,6 +21,16 @@ pub(crate) enum PreparedDocument {
 }
 
 impl PreparedDocument {
+    pub fn small(id: i64, parts: i32, name: String, md5_checksum: String) -> Self {
+        let file = grammers_client::tl::types::InputFile {
+            id,
+            parts,
+            name,
+            md5_checksum,
+        };
+        Self::Grammers(grammers_client::media::Uploaded::from_raw(file.into()))
+    }
+
     pub fn streamed(id: i64, parts: i32, name: String) -> Self {
         let file = grammers_client::tl::types::InputFileBig { id, parts, name };
         Self::Grammers(grammers_client::media::Uploaded::from_raw(file.into()))
@@ -149,34 +161,16 @@ impl BlockStore for TelegramClient {
         self.active_backend
     }
 
-    fn prepare_stream<'a>(
-        &'a self,
-        reader: UploadReader,
-        size: u64,
-        filename: &'a str,
-    ) -> BoxFuture<'a, Result<PreparedDocument>> {
-        Box::pin(async move {
-            Ok(match self.active_backend {
-                TelegramBackend::BotApi => PreparedDocument::BotApi(reader, size),
-                TelegramBackend::Grammers => PreparedDocument::Grammers(
-                    self.grammers()?
-                        .upload_stream(reader, size, filename)
-                        .await?,
-                ),
-            })
-        })
-    }
-
-    fn save_stream_part(
+    fn save_part(
         &self,
         file_id: i64,
         index: i32,
-        total: i32,
+        kind: PartKind,
         bytes: Vec<u8>,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.grammers()?
-                .save_part(file_id, index, total, bytes)
+                .save_part(file_id, index, kind, bytes)
                 .await
         })
     }

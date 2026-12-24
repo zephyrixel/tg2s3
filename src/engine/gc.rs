@@ -175,7 +175,7 @@ impl Engine {
     ) -> Result<()> {
         let mut singles = 0;
         while !group.is_empty() {
-            if self.db.bot_retry_after(store.bot_id).await?.is_some() {
+            if self.db.bot_retry_after(store.bot_id).is_some() {
                 report.skipped += group.len();
                 break;
             }

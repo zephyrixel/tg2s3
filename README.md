@@ -44,9 +44,10 @@ With grammers, GET, Range and streaming copies use precise MTProto reads.
 The service rounds the physical range out to 1 KiB boundaries and splits
 it at Telegram's 1 MiB boundaries, with at most 512 KiB per RPC. A small file
 inside a pack needs less than 2 KiB of extra data for alignment. The first
-request runs alone. As the reader continues, a second RPC can borrow a free
-`limits.download_concurrency` slot. One slot is enough for serial operation.
-The per-stream window holds at most 1 MiB of document data.
+request runs alone. As the reader continues, each additional segment borrows
+a free `limits.download_concurrency` slot until promoted to the head of the
+queue. Out-of-order results count against this budget. One slot is enough
+for serial operation. The default window holds up to 2 MiB per stream.
 
 Each grammers client keeps up to 256 document references in memory. A cache
 hit skips the Telegram message lookup, including when seeking within a video
@@ -356,6 +357,7 @@ api_hash = "replace-with-api-hash"
 chat_username = "storage_channel"
 # chat_access_hash = 1234567890123456789
 # session_path = "data/grammers.session.sqlite3"
+media_connections = 4
 ```
 
 Configure exactly one of `chat_username` and `chat_access_hash` under
@@ -365,6 +367,27 @@ persists the authorization session separately from `tg2s3.sqlite3`; back up
 both files together and restrict the session file permissions. The bot must
 be an administrator of the channel or supergroup, with message posting and
 deletion available.
+
+The optional `media_connections` setting caps dedicated TCP connections per
+data center (DC) for each grammers session. It defaults to 4 and supports
+bucket overrides. Set it to 0 to use the ordinary connection only. A value
+of 1 enables one dedicated connection. Authentication, message sends and
+deletions always use the ordinary connection.
+
+Uploads and downloads share the pool. Concurrent 512 KiB parts of a single
+document can use different sockets. Connections open on demand and are reused
+across files until idle for 60 seconds. Each socket adds about 2 MiB of
+grammers I/O buffers. Each in-flight upload part uses one global
+`limits.upload_concurrency` slot, including pack pre-uploads and repairs.
+Increasing the connection cap alone cannot increase the global transfer budgets.
+
+Only [dedicated media endpoints](https://core.telegram.org/api/datacenter#parallel-sessions)
+advertised by Telegram support parallel sockets here. Availability can differ
+between the bot's home DC for uploads and a document's DC for downloads.
+The `Telegram media routes` log shows `home_dc`, `media_dcs` and the configured
+cap. If no compatible endpoint is available or a connection cannot be opened,
+transfers can still use the existing ordinary connection. Telegram rate
+limits apply across the pool.
 
 In grammers mode each upload block is sent as a Telegram document and reads
 use MTProto range downloads. No Bot API `getFile` call or local Bot API file

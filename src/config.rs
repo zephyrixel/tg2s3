@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(grammers.telegram.delete_backend, DeleteBackend::Original);
         assert_eq!(grammers.multipart_ttl_hours, 24);
         let config = parse(
-            "telegram.delete_backend = 'grammers'\n[buckets.A.telegram]\nchat_id = -2\n[buckets.B.telegram]\ndelete_backend = 'original'",
+            "telegram.delete_backend = 'grammers'\ntelegram.grammers.media_connections = 6\n[buckets.A.telegram]\nchat_id = -2\n[buckets.B.telegram]\ngrammers.media_connections = 0\ndelete_backend = 'original'",
         )?;
         assert_eq!(
             config.buckets["A"]
@@ -352,6 +352,15 @@ mod tests {
                 .delete_backend,
             DeleteBackend::Original
         );
+        assert_eq!(grammers.telegram.grammers_media_connections, 4);
+        let connections = |bucket: &str| {
+            config.buckets[bucket]
+                .telegram
+                .as_ref()
+                .unwrap()
+                .grammers_media_connections
+        };
+        assert_eq!((connections("A"), connections("B")), (6, 0));
         assert_eq!(grammers.telegram.chunk_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
         let large = "telegram.chunk_size = 3221225472";
         assert_eq!(

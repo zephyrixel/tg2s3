@@ -1,10 +1,11 @@
 mod download;
 mod flight;
+mod media;
 mod range;
 mod reads;
 use super::session::SqlxSession;
-use super::{ChatCheck, DownloadStream, Rejection, SentMessage, StoredDocument, UploadReader};
-use crate::block_store::{BlockReason, DeleteError, DeleteResult};
+use super::{ChatCheck, DownloadStream, Rejection, SentMessage, StoredDocument};
+use crate::block_store::{BlockReason, DeleteError, DeleteResult, PartKind};
 use crate::config::TelegramConfig;
 use anyhow::{Context, Result, anyhow, bail};
 use download::{Downloads, Telegram};
@@ -18,6 +19,7 @@ use grammers_session::{
     Session,
     types::{ChannelKind, PeerId, PeerRef},
 };
+use media::MediaPool;
 use reads::Reads;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +27,8 @@ use std::time::Duration;
 pub struct GrammersClient {
     client: Client,
     transfer: Client,
+    home: i32,
+    media: Arc<MediaPool>,
     reads: Arc<Reads>,
     downloads: Arc<Downloads>,
     timeout: Duration,
@@ -94,11 +98,22 @@ impl GrammersClient {
             );
         }
         let peer = resolve_storage_peer(&client, config, &reads).await?;
-        let origin = Telegram::new(transfer.clone(), peer, session.home_dc_id()?);
+        let home = session.home_dc_id()?;
+        let limit = config.grammers_media_connections;
+        let media = Arc::new(MediaPool::new(
+            transfer.clone(),
+            session,
+            api_id,
+            limit,
+            timeout,
+        ));
+        let origin = Telegram::new(transfer.clone(), peer, home, media.clone());
         Ok(Self {
-            downloads: Arc::new(Downloads::new(origin, reads.clone())),
+            downloads: Arc::new(Downloads::new(origin, reads.clone(), limit.max(2))),
             client,
             transfer,
+            home,
+            media,
             timeout,
             reads,
             peer,
@@ -147,32 +162,36 @@ impl GrammersClient {
         })
     }
 
-    pub async fn upload_stream(
+    pub async fn save_part(
         &self,
-        mut reader: UploadReader,
-        size: u64,
-        filename: &str,
-    ) -> Result<Uploaded> {
-        let size = usize::try_from(size).context("grammers upload size does not fit usize")?;
-        self.transfer
-            .upload_stream(&mut reader, size, filename.to_owned())
-            .await
-            .map_err(
-                |error| match error.downcast::<grammers_client::InvocationError>() {
-                    Ok(error) => upload_error(error),
-                    Err(error) => anyhow!(error).context("grammers upload failed"),
-                },
-            )
-    }
-
-    pub async fn save_part(&self, id: i64, part: i32, total: i32, bytes: Vec<u8>) -> Result<()> {
-        let request = grammers_client::tl::functions::upload::SaveBigFilePart {
-            file_id: id,
-            file_part: part,
-            file_total_parts: total,
-            bytes,
+        file_id: i64,
+        file_part: i32,
+        kind: PartKind,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        use grammers_client::tl::functions::upload::{SaveBigFilePart, SaveFilePart};
+        let save = async {
+            let file_total_parts = match kind {
+                PartKind::Small => {
+                    let request = SaveFilePart {
+                        file_id,
+                        file_part,
+                        bytes,
+                    };
+                    return self.media.invoke(self.home, request).await;
+                }
+                PartKind::Big(total) => total,
+                PartKind::Streaming => -1,
+            };
+            let request = SaveBigFilePart {
+                file_id,
+                file_part,
+                file_total_parts,
+                bytes,
+            };
+            self.media.invoke(self.home, request).await
         };
-        let saved = tokio::time::timeout(self.timeout, self.transfer.invoke(&request))
+        let saved = tokio::time::timeout(self.timeout, save)
             .await?
             .map_err(upload_error)?;
         anyhow::ensure!(saved, "Telegram did not store the temporary file part");

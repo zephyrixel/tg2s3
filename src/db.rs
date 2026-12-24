@@ -27,9 +27,10 @@ mod tests;
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -59,6 +60,7 @@ pub struct Db {
     reads: Arc<read::ReadLeases>,
     uploads: Arc<expiry::UploadLeases>,
     gc_ready: Arc<Notify>,
+    bot_limits: Arc<Mutex<HashMap<i64, i64>>>,
     pub(crate) packs: Arc<crate::packing::Packs>,
 }
 
@@ -98,12 +100,20 @@ impl Db {
         )
         .execute(&pool)
         .await?;
+        // The catalog lock excludes other writers. Restore active limits once
+        // so each temporary upload part can check its bot without SQL.
+        let limits = sqlx::query_as(
+            "SELECT bot_id, retry_at FROM gc_bot_limits WHERE retry_at > unixepoch()",
+        )
+        .fetch_all(&pool)
+        .await?;
         let db = Self {
             pool,
             _owner: Arc::new(owner),
             reads: Arc::default(),
             uploads: Arc::default(),
             gc_ready: Arc::default(),
+            bot_limits: Arc::new(Mutex::new(limits.into_iter().collect())),
             packs: Arc::new(crate::packing::Packs::new(pack_dir)),
         };
         db.recover_interrupted_puts().await?;

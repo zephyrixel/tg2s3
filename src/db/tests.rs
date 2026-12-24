@@ -161,6 +161,7 @@ async fn bot_cooldown_survives_restart_and_targeted_recovery() -> Result<()> {
     let t = now() + 60;
     db.queue_stale_blocks(t, 2).await?;
     db.gc_retry(&[first], t, Some((7, t + 90))).await?;
+    assert!(db.bot_retry_after(7).is_some());
     db.gc_block(&[second], "permission_denied").await?;
     drop(db);
 
@@ -185,8 +186,8 @@ async fn bot_cooldown_survives_restart_and_targeted_recovery() -> Result<()> {
     let db = Db::open(&path).await?;
     // An overlapping upload must use the longer cooldown set by GC.
     assert_eq!(db.pause_bot(7, t + 1).await?, t + 90);
-    assert!(db.bot_retry_after(7).await?.is_some_and(|wait| wait > 90));
-    assert_eq!(db.bot_retry_after(8).await?, None);
+    assert!(db.bot_retry_after(7).is_some_and(|wait| wait > 90));
+    assert_eq!(db.bot_retry_after(8), None);
     assert!(db.gc_candidates(t + 89, 2).await?.is_empty());
     assert_eq!(db.next_gc_retry(t).await?, Some(t + 90));
     assert_eq!(db.gc_candidates(t + 90, 2).await?.len(), 2);

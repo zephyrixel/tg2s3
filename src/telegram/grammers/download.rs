@@ -3,6 +3,7 @@
 use super::{
     flight::{self, Flights},
     invocation_error,
+    media::MediaPool,
     range::{self, Part},
     reads::Reads,
 };
@@ -60,11 +61,17 @@ pub(super) struct Telegram {
     client: Client,
     peer: PeerRef,
     home: i32,
+    media: Arc<MediaPool>,
 }
 
 impl Telegram {
-    pub fn new(client: Client, peer: PeerRef, home: i32) -> Self {
-        Self { client, peer, home }
+    pub fn new(client: Client, peer: PeerRef, home: i32, media: Arc<MediaPool>) -> Self {
+        Self {
+            client,
+            peer,
+            home,
+            media,
+        }
     }
 }
 
@@ -88,7 +95,7 @@ impl Origin for Telegram {
     }
 
     async fn get(&self, dc: i32, request: &GetFile) -> Result<Bytes, InvocationError> {
-        match self.client.invoke_in_dc(dc, request).await? {
+        match self.media.invoke(dc, request.clone()).await? {
             tl::enums::upload::File::File(file) => Ok(Bytes::from(file.bytes)),
             tl::enums::upload::File::CdnRedirect(_) => {
                 Err(InvocationError::Dropped("unexpected CDN redirect"))
@@ -143,15 +150,17 @@ impl Location {
 
 pub(super) struct Downloads<R = Telegram> {
     origin: R,
+    window: usize,
     reads: Arc<Reads>,
     locations: Mutex<LruCache<i32, Arc<Location>>>,
     flights: Arc<Mutex<Flights>>,
 }
 
 impl<R: Origin> Downloads<R> {
-    pub fn new(origin: R, reads: Arc<Reads>) -> Self {
+    pub fn new(origin: R, reads: Arc<Reads>, window: usize) -> Self {
         Self {
             origin,
+            window,
             reads,
             locations: Mutex::new(LruCache::new(256)),
             flights: Default::default(),
@@ -216,6 +225,7 @@ impl<R: Origin> Downloads<R> {
         Ok(range::ordered(
             range,
             slots,
+            self.window,
             move || reads.cooling(),
             move |part| {
                 let reader = reader.clone();

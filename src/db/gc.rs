@@ -20,16 +20,21 @@ pub(super) const DUE_JOBS: &str =
      ORDER BY q.next_attempt, q.block_id LIMIT ?2";
 
 impl Db {
-    pub(crate) async fn bot_retry_after(&self, bot: i64) -> Result<Option<u64>> {
-        Ok(sqlx::query_scalar(
-            "SELECT retry_at-unixepoch() FROM gc_bot_limits WHERE bot_id=? AND retry_at>unixepoch()",
-        )
-        .bind(bot)
-        .fetch_optional(&self.pool)
-        .await?)
+    pub(crate) fn bot_retry_after(&self, bot: i64) -> Option<u64> {
+        let now = crate::engine::now();
+        let until = *self.bot_limits.lock().unwrap().get(&bot)?;
+        (until > now).then(|| (until - now) as u64)
+    }
+
+    fn extend_limit(&self, bot: i64, retry_at: i64) {
+        // Publish immediately, even if a canceled writer cannot persist it.
+        let mut limits = self.bot_limits.lock().unwrap();
+        let until = limits.entry(bot).or_default();
+        *until = (*until).max(retry_at);
     }
 
     pub(crate) async fn pause_bot(&self, bot: i64, retry_at: i64) -> Result<i64> {
+        self.extend_limit(bot, retry_at);
         let until = sqlx::query_scalar(UPSERT_LIMIT)
             .bind(bot)
             .bind(retry_at)
@@ -139,6 +144,7 @@ impl Db {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         if let Some((bot, retry_at)) = flood {
+            self.extend_limit(bot, retry_at);
             sqlx::query(UPSERT_LIMIT)
                 .bind(bot)
                 .bind(retry_at)

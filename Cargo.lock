@@ -2678,6 +2678,7 @@ dependencies = [
  "crc-fast",
  "futures-util",
  "grammers-client",
+ "grammers-mtproto",
  "grammers-session",
  "hashlink",
  "hex",

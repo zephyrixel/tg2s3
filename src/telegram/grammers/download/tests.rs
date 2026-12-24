@@ -83,6 +83,7 @@ fn reader(errors: &[&'static str]) -> Arc<Downloads<Mock>> {
     Arc::new(Downloads::new(
         origin,
         Arc::new(Reads::new(Duration::from_secs(2), Duration::ZERO)),
+        4,
     ))
 }
 

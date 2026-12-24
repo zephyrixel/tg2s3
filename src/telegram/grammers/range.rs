@@ -4,10 +4,14 @@ use crate::transfer::exact_range_stream;
 use anyhow::Result;
 use bytes::Bytes;
 use futures_util::{
-    TryStreamExt,
+    StreamExt,
     stream::{self, FuturesOrdered},
 };
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::Arc,
+    task::{Poll, ready},
+};
 use tokio::sync::Semaphore;
 
 const KIB: i64 = 1024;
@@ -58,46 +62,48 @@ impl Iterator for Parts {
 pub(super) fn ordered<F>(
     range: Range<i64>,
     slots: Arc<Semaphore>,
+    window: usize,
     cooling: impl Fn() -> bool + Send + 'static,
     fetch: impl Fn(Part) -> F + Send + 'static,
 ) -> DownloadStream
 where
     F: Future<Output = Result<Bytes>> + Send + 'static,
 {
-    let parts = Parts::new(&range);
+    let mut parts = Parts::new(&range);
     let skip = range.start - parts.0.start;
-    let state = (parts, FuturesOrdered::new(), true, slots, cooling, fetch);
-    let source = stream::try_unfold(
-        state,
-        |(mut parts, mut queue, first, slots, cooling, fetch)| async move {
-            if queue.is_empty() {
-                let Some(part) = parts.next() else {
-                    return Ok(None);
-                };
-                queue.push_back(fetch(part));
-            }
-            // The active block owns one slot. Borrow another only until the
-            // oldest result is delivered, then the remaining RPC owns the base slot.
-            let mut extra = None;
-            if !first
-                && !parts.0.is_empty()
-                && !cooling()
-                && let Ok(permit) = slots.try_acquire()
-            {
-                extra = Some(permit);
-                queue.push_back(fetch(parts.next().unwrap()));
-            }
-            let bytes = queue.try_next().await?.expect("nonempty download queue");
-            drop(extra);
-            Ok(Some((bytes, (parts, queue, false, slots, cooling, fetch))))
-        },
-    );
+    let mut queue = FuturesOrdered::new();
+    let mut extra = Vec::new();
+    let mut first = true;
+    let source = stream::poll_fn(move |cx| {
+        if queue.is_empty() {
+            let Some(part) = parts.next() else {
+                return Poll::Ready(None);
+            };
+            queue.push_back(fetch(part));
+        }
+        // The active block owns the head slot. Each speculative result,
+        // including out-of-order completions, keeps a slot until promoted.
+        while !first
+            && queue.len() < window
+            && !parts.0.is_empty()
+            && !cooling()
+            && let Ok(permit) = slots.clone().try_acquire_owned()
+        {
+            extra.push(permit);
+            queue.push_back(fetch(parts.next().unwrap()));
+        }
+        let bytes = ready!(queue.poll_next_unpin(cx));
+        first = false;
+        extra.pop();
+        Poll::Ready(bytes)
+    });
     exact_range_stream(source, skip as u64, (range.end - range.start) as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::TryStreamExt;
     use tokio::sync::Notify;
 
     #[test]
@@ -117,13 +123,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waits_for_demand_then_reorders_with_one_spare_slot() -> Result<()> {
-        let slots = Arc::new(Semaphore::new(1));
+    async fn prefetches_on_demand_and_accounts_for_reordered_results() -> Result<()> {
+        let slots = Arc::new(Semaphore::new(3));
         let ready = Arc::new(Notify::new());
         let signal = ready.clone();
         let mut chunks = ordered(
-            0..3 * MAX,
+            0..5 * MAX,
             slots.clone(),
+            4,
             || false,
             move |part| {
                 let signal = signal.clone();
@@ -131,7 +138,7 @@ mod tests {
                     let index = part.offset / MAX;
                     match index {
                         1 => signal.notified().await,
-                        2 => signal.notify_one(),
+                        4 => signal.notify_one(),
                         _ => {}
                     }
                     Ok(Bytes::from(vec![index as u8; MAX as usize]))
@@ -139,12 +146,15 @@ mod tests {
             },
         );
         assert_eq!(chunks.try_next().await?.unwrap()[0], 0);
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(slots.available_permits(), 3);
         let second =
             tokio::time::timeout(std::time::Duration::from_secs(1), chunks.try_next()).await??;
         assert_eq!(second.unwrap()[0], 1);
-        assert_eq!(chunks.try_next().await?.unwrap()[0], 2);
         assert_eq!(slots.available_permits(), 1);
+        for n in 2..=4 {
+            assert_eq!(chunks.try_next().await?.unwrap()[0], n);
+        }
+        assert_eq!(slots.available_permits(), 3);
         Ok(())
     }
 
@@ -155,6 +165,7 @@ mod tests {
         let mut chunks = ordered(
             0..4 * MAX,
             slots.clone(),
+            4,
             || false,
             |part| async move {
                 if part.offset >= 2 * MAX {

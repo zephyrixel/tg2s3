@@ -13,6 +13,7 @@ clap = { version = "4", features = ["derive"] }
 crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 futures-util = "0.3"
 grammers-client = { version = "0.12.0", default-features = false }
+grammers-mtproto = "0.12.0"
 grammers-session = { version = "0.12.0", default-features = false }
 hashlink = "0.10"
 hex = "0.4"

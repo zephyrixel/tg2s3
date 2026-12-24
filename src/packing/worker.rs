@@ -252,6 +252,7 @@ impl Worker {
                     db: &self.db,
                     store,
                     slots: &self.slots,
+                    window: self.concurrency,
                 };
                 session.upload(&sender, file, pack, filename).await
             }

@@ -18,6 +18,7 @@ impl UploadContext {
             db: &self.db,
             store: &self.store,
             slots: &self.upload_slots,
+            window: self.config.upload_concurrency,
         }
     }
 
@@ -40,14 +41,12 @@ impl Source {
     ) -> Result<PreparedDocument> {
         let sender = context.sender();
         match self {
-            Self::Reader(reader) => {
-                let client = &context.store.client;
-                let _slot = match client.active_backend() {
-                    TelegramBackend::Grammers => Some(sender.slot().await?),
-                    TelegramBackend::BotApi => None,
-                };
-                client.prepare_stream(reader, size, filename).await
-            }
+            Self::Reader(reader) => match context.store.client.active_backend() {
+                TelegramBackend::BotApi => Ok(PreparedDocument::BotApi(reader, size)),
+                TelegramBackend::Grammers => {
+                    StreamUpload::known(&sender, reader, size, filename).await
+                }
+            },
             Self::Streamed(stream, tail) => {
                 stream.finish(&sender, tail).await?;
                 Ok(stream.document(size, filename))

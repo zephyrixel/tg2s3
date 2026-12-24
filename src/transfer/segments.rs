@@ -1,9 +1,11 @@
 //! MTProto streamed uploads. Only a completed final send can create a message.
-use crate::block_store::Store;
+use crate::block_store::{PartKind, Store, UploadReader};
 use crate::db::Db;
 use crate::telegram::PreparedDocument;
 use anyhow::{Result, ensure};
 use futures_util::{TryStreamExt, stream::FuturesOrdered};
+use md5::{Digest, Md5};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -23,16 +25,35 @@ pub(crate) trait SegmentReader {
     fn read_segment(&mut self, remaining: u64) -> impl Future<Output = Result<Segment>> + Send;
 }
 
+// Telegram requires a checksum over the original byte order for small
+// known-length documents. Compute it while reading, before parallel dispatch.
+struct Known {
+    reader: UploadReader,
+    digest: Option<Md5>,
+}
+
+impl SegmentReader for Known {
+    async fn read_segment(&mut self, remaining: u64) -> Result<Segment> {
+        let mut bytes = vec![0; remaining.min(SEGMENT) as usize];
+        self.reader.read_exact(&mut bytes).await?;
+        if let Some(digest) = &mut self.digest {
+            digest.update(&bytes);
+        }
+        Ok(Segment::More(bytes))
+    }
+}
+
 pub(crate) struct Sender<'a> {
     pub db: &'a Db,
     pub store: &'a Store,
+    pub window: usize,
     pub slots: &'a Semaphore,
 }
 
 impl Sender<'_> {
-    pub async fn slot(&self) -> Result<SemaphorePermit<'_>> {
+    async fn slot(&self) -> Result<SemaphorePermit<'_>> {
         let slot = self.slots.acquire().await?;
-        self.store.check_cooldown(self.db).await?;
+        self.store.check_cooldown(self.db)?;
         Ok(slot)
     }
 }
@@ -56,13 +77,54 @@ impl StreamUpload {
         self.next as u64 * SEGMENT
     }
 
+    pub async fn known(
+        sender: &Sender<'_>,
+        reader: UploadReader,
+        size: u64,
+        filename: &str,
+    ) -> Result<PreparedDocument> {
+        let mut stream = Self::default();
+        let total = size.div_ceil(SEGMENT) as i32;
+        let small = size <= 10 * 1024 * 1024;
+        let kind = if small {
+            PartKind::Small
+        } else {
+            PartKind::Big(total)
+        };
+        let mut input = Known {
+            reader,
+            digest: small.then(Md5::new),
+        };
+        stream.dispatch(sender, &mut input, size, kind).await?;
+        Ok(match input.digest {
+            Some(hash) => PreparedDocument::small(
+                stream.id,
+                total,
+                filename.to_owned(),
+                format!("{:x}", hash.finalize()),
+            ),
+            None => stream.document(size, filename),
+        })
+    }
+
     /// Upload only proven non-final parts. The last part may itself be full.
     /// A local pack can stage a prefix and resume at the acknowledged cursor.
     pub async fn full_segments(
         &mut self,
         sender: &Sender<'_>,
         reader: &mut impl SegmentReader,
+        remaining: u64,
+    ) -> Result<Vec<u8>> {
+        self.dispatch(sender, reader, remaining, PartKind::Streaming)
+            .await
+    }
+
+    async fn dispatch(
+        &mut self,
+        sender: &Sender<'_>,
+        reader: &mut impl SegmentReader,
         mut remaining: u64,
+        kind: PartKind,
     ) -> Result<Vec<u8>> {
         let id = self.id;
         let mut pending = FuturesOrdered::new();
@@ -87,23 +149,19 @@ impl StreamUpload {
                         ack?;
                         self.next += 1;
                     }
-                    data = &mut next, if pending.len() < 4 => break data?,
+                    data = &mut next, if pending.len() < sender.window => break data?,
                 }
             };
             let Some(slot) = slot else {
                 tail = bytes;
                 break;
             };
+            remaining -= bytes.len() as u64;
             pending.push_back(async move {
                 let _slot = slot;
-                sender
-                    .store
-                    .client
-                    .save_stream_part(id, index, -1, bytes)
-                    .await
+                sender.store.client.save_part(id, index, kind, bytes).await
             });
             index += 1;
-            remaining -= SEGMENT;
         }
         while pending.try_next().await?.is_some() {
             self.next += 1;
@@ -118,12 +176,16 @@ impl StreamUpload {
             !bytes.is_empty() && (0..=self.next).contains(&index),
             "invalid streamed file part"
         );
-        let total = if index == self.next { index + 1 } else { -1 };
+        let kind = if index == self.next {
+            PartKind::Big(index + 1)
+        } else {
+            PartKind::Streaming
+        };
         let _slot = sender.slot().await?;
         sender
             .store
             .client
-            .save_stream_part(self.id, index, total, bytes)
+            .save_part(self.id, index, kind, bytes)
             .await
     }
 
