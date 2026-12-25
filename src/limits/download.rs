@@ -9,6 +9,7 @@ pub(crate) type DownloadPermit = Arc<OwnedSemaphorePermit>;
 pub(crate) struct DownloadSlots {
     requests: Arc<Semaphore>,
     buffers: Arc<Semaphore>,
+    capacity: usize,
 }
 
 /// Opening a block already paid for the first request. Copies keep that
@@ -30,11 +31,16 @@ impl DownloadSlots {
         Self {
             requests: Arc::new(Semaphore::new(concurrency)),
             buffers: Arc::new(Semaphore::new(concurrency - 1)),
+            capacity: concurrency,
         }
     }
 
     pub async fn acquire(&self) -> Result<DownloadPermit, AcquireError> {
         self.requests.clone().acquire_owned().await.map(Arc::new)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Speculation never queues ahead of a waiting reader.

@@ -232,6 +232,7 @@ impl<R: Origin> Downloads<R> {
         let file = self.resolve(&location, doc.document_id, doc.size).await?;
         let id = file.id;
         let size = file.size;
+        self.reads.configure_read_capacity(window.slots.capacity());
         let prefetch = self.clone();
         let current = location.clone();
         let reader = self.clone();
@@ -243,7 +244,7 @@ impl<R: Origin> Downloads<R> {
                     return Some(1);
                 }
                 match current.cached_dc() {
-                    Some(dc) => prefetch.origin.media_window(dc),
+                    Some(dc) => Some(prefetch.reads.read_limit(prefetch.origin.media_window(dc))),
                     None => Some(1),
                 }
             },

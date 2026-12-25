@@ -5,14 +5,22 @@ use anyhow::{Context, Result};
 use grammers_client::InvocationError;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 pub(super) struct Reads {
     timeout: Duration,
     max_wait: Duration,
     resume: Mutex<Instant>,
     authorized_at: tokio::sync::Mutex<HashMap<i32, Instant>>,
+    // File reads use an adaptive cap below the configured global maximum.
+    // Telegram's flood limits are shared across all sessions, so increasing
+    // every connection independently only creates retry bursts.
+    read_max: AtomicUsize,
+    read_cap: AtomicUsize,
+    read_successes: AtomicUsize,
+    retry_stagger: AtomicUsize,
 }
 
 impl Reads {
@@ -22,7 +30,22 @@ impl Reads {
             max_wait,
             resume: Mutex::new(Instant::now()),
             authorized_at: Default::default(),
+            read_max: AtomicUsize::new(usize::MAX),
+            read_cap: AtomicUsize::new(usize::MAX),
+            read_successes: AtomicUsize::new(0),
+            retry_stagger: AtomicUsize::new(0),
         }
+    }
+
+    pub fn configure_read_capacity(&self, capacity: usize) {
+        let capacity = capacity.max(1);
+        self.read_max.store(capacity, Ordering::Relaxed);
+        update_atomic(&self.read_cap, |current| current.min(capacity).max(1));
+    }
+
+    pub fn read_limit(&self, transport_limit: Option<usize>) -> usize {
+        let cap = self.read_cap.load(Ordering::Relaxed).max(1);
+        transport_limit.map_or(cap, |limit| limit.max(1).min(cap))
     }
 
     pub fn cooling(&self) -> bool {
@@ -67,6 +90,13 @@ impl Reads {
                 }
                 budget -= delay;
                 sleep_until(until).await;
+                // Do not let a whole read window wake on the same tick. The
+                // stagger is bounded and every caller rechecks the shared
+                // deadline before issuing its RPC.
+                let ordinal = self.retry_stagger.fetch_add(1, Ordering::Relaxed) % 16;
+                let stagger = Duration::from_millis((ordinal * 20) as u64).min(budget);
+                budget -= stagger;
+                sleep(stagger).await;
                 // Another reader may have extended the deadline.
                 continue;
             }
@@ -74,7 +104,10 @@ impl Reads {
                 .await
                 .context("Telegram read timed out")?
             {
-                Ok(data) => return Ok(data),
+                Ok(data) => {
+                    self.note_read_success(operation);
+                    return Ok(data);
+                }
                 Err(error) => error,
             };
             let Some(Rejection::RateLimited(seconds)) =
@@ -84,6 +117,7 @@ impl Reads {
             };
             let error = invocation_error(error);
             let wait_secs = seconds.max(1);
+            self.note_read_limit(operation);
             let (until, report) = self.cooldown(wait_secs);
             let retry = !retried && until.saturating_duration_since(Instant::now()) <= budget;
             if report {
@@ -91,6 +125,7 @@ impl Reads {
                     operation,
                     wait_secs,
                     retry,
+                    read_limit = self.read_limit(None),
                     error = crate::diagnostic(&error),
                     "Telegram read rate limited"
                 );
@@ -104,6 +139,27 @@ impl Reads {
         }
     }
 
+    fn note_read_success(&self, operation: &'static str) {
+        if operation != "getFile" {
+            return;
+        }
+        let successes = self.read_successes.fetch_add(1, Ordering::Relaxed) + 1;
+        if successes < 8 {
+            return;
+        }
+        self.read_successes.store(0, Ordering::Relaxed);
+        let max = self.read_max.load(Ordering::Relaxed).max(1);
+        update_atomic(&self.read_cap, |current| current.saturating_add(1).min(max));
+    }
+
+    fn note_read_limit(&self, operation: &'static str) {
+        if operation != "getFile" {
+            return;
+        }
+        self.read_successes.store(0, Ordering::Relaxed);
+        update_atomic(&self.read_cap, |current| (current / 2).max(1));
+    }
+
     // Concurrent segments commonly report the same flood. Honor every
     // deadline, but warn only on a new pause or a longer wait.
     fn cooldown(&self, seconds: u64) -> (Instant, bool) {
@@ -113,6 +169,20 @@ impl Reads {
         let report = until.saturating_duration_since(*resume) >= Duration::from_secs(1);
         *resume = (*resume).max(until);
         (*resume, report)
+    }
+}
+
+fn update_atomic(value: &AtomicUsize, update: impl Fn(usize) -> usize) {
+    let mut current = value.load(Ordering::Relaxed);
+    loop {
+        let next = update(current);
+        if next == current {
+            return;
+        }
+        match value.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
     }
 }
 
@@ -138,6 +208,23 @@ mod tests {
         assert!(!report);
         assert_eq!(reads.cooldown(5), (until, false));
         assert!(reads.cooldown(60).1);
+    }
+
+    #[test]
+    fn file_read_capacity_backs_off_and_recovers_without_exceeding_config() {
+        let reads = Reads::new(Duration::from_secs(2), Duration::ZERO);
+        reads.configure_read_capacity(16);
+        assert_eq!(reads.read_limit(None), 16);
+        assert_eq!(reads.read_limit(Some(4)), 4);
+
+        reads.note_read_limit("getFile");
+        assert_eq!(reads.read_limit(None), 8);
+        for _ in 0..64 {
+            reads.note_read_success("getFile");
+        }
+        assert_eq!(reads.read_limit(None), 16);
+        reads.note_read_success("resolvePeer");
+        assert_eq!(reads.read_limit(None), 16);
     }
 
     #[tokio::test]
