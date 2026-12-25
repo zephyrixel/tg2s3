@@ -1,4 +1,4 @@
-//! Only idempotent reads may wait and repeat after an explicit Telegram flood.
+//! Idempotent Telegram operations may wait and repeat after an explicit flood.
 use super::{Rejection, invocation_error, rejection};
 use crate::request_error::RequestError;
 use anyhow::{Context, Result};
@@ -75,8 +75,21 @@ impl Reads {
     pub async fn call<T, F: Future<Output = Result<T, InvocationError>>>(
         &self,
         operation: &'static str,
-        mut rpc: impl FnMut() -> F,
+        rpc: impl FnMut() -> F,
     ) -> Result<T> {
+        self.call_with(operation, rpc, invocation_error).await
+    }
+
+    pub async fn call_with<T, F, M>(
+        &self,
+        operation: &'static str,
+        mut rpc: impl FnMut() -> F,
+        map_error: M,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T, InvocationError>>,
+        M: Fn(InvocationError) -> anyhow::Error + Copy,
+    {
         let mut budget = self.max_wait;
         let mut retried = false;
         loop {
@@ -84,9 +97,8 @@ impl Reads {
             let delay = until.saturating_duration_since(Instant::now());
             if !delay.is_zero() {
                 if delay > budget {
-                    return Err(
-                        anyhow::anyhow!(slow_down(until)).context("Telegram download cooling down")
-                    );
+                    return Err(anyhow::anyhow!(slow_down(until))
+                        .context("Telegram operation cooling down"));
                 }
                 budget -= delay;
                 sleep_until(until).await;
@@ -102,7 +114,7 @@ impl Reads {
             }
             let error = match timeout(self.timeout, rpc())
                 .await
-                .context("Telegram read timed out")?
+                .context(format!("Telegram {operation} timed out"))?
             {
                 Ok(data) => {
                     self.note_read_success(operation);
@@ -113,9 +125,9 @@ impl Reads {
             let Some(Rejection::RateLimited(seconds)) =
                 rejection(&error).or_else(|| super::transport::transport_limit(&error))
             else {
-                return Err(invocation_error(error));
+                return Err(map_error(error));
             };
-            let error = invocation_error(error);
+            let error = map_error(error);
             let wait_secs = seconds.max(1);
             self.note_read_limit(operation);
             let (until, report) = self.cooldown(wait_secs);

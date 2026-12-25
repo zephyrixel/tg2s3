@@ -32,6 +32,7 @@ pub(crate) struct UploadContext {
     config: Arc<Config>,
     limits: Arc<TransferLimits>,
     upload_slots: Arc<Semaphore>,
+    send_slots: Arc<Semaphore>,
     staged: Arc<StagedBlocks>,
 }
 
@@ -43,6 +44,7 @@ impl UploadContext {
         config: Arc<Config>,
         limits: Arc<TransferLimits>,
         upload_slots: Arc<Semaphore>,
+        send_slots: Arc<Semaphore>,
     ) -> Self {
         Self {
             db: db.clone(),
@@ -50,6 +52,7 @@ impl UploadContext {
             config,
             limits,
             upload_slots,
+            send_slots,
             staged: Arc::new(StagedBlocks::new(db, upload_id)),
         }
     }

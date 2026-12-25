@@ -24,6 +24,7 @@ pub(crate) struct Worker {
     pub db: Db,
     pub stores: Arc<Stores>,
     pub slots: Arc<Semaphore>,
+    pub send_slots: Arc<Semaphore>,
     pub concurrency: usize,
 }
 
@@ -180,7 +181,7 @@ impl Worker {
             Ok(None) => return Ok(Some(session)),
             Err(error) => return self.failure(&pack, store, session, error, None).await,
         };
-        let _slot = match store.send_slot(&self.db, &self.slots, 0).await {
+        let _slot = match store.send_slot(&self.db, &self.send_slots, 0).await {
             Ok(permit) => permit,
             Err(error) => return self.failure(&pack, store, session, error, None).await,
         };

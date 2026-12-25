@@ -69,7 +69,7 @@ pub(super) async fn upload_one(
         .check_flood(source.prepare(&context, spec.size, &filename).await)
         .await?;
     let permit = store
-        .send_slot(&context.db, &context.upload_slots, spec.ordinal)
+        .send_slot(&context.db, &context.send_slots, spec.ordinal)
         .await?;
     context
         .db

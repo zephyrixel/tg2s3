@@ -18,6 +18,7 @@ impl Engine {
             self.config.clone(),
             self.limits.clone(),
             self.upload_slots.clone(),
+            self.send_slots.clone(),
         );
         crate::transfer::upload(&context, bucket, upload_id, target, body).await
     }

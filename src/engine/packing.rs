@@ -10,6 +10,7 @@ impl Engine {
             db: self.db.clone(),
             stores: self.stores.clone(),
             slots: self.upload_slots.clone(),
+            send_slots: self.send_slots.clone(),
             concurrency: self.config.upload_concurrency,
         }
     }

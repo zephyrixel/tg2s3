@@ -12,10 +12,10 @@ use crate::block_store::{BlockReason, DeleteError, DeleteResult, PartKind};
 use crate::config::TelegramConfig;
 use anyhow::{Context, Result, anyhow, bail};
 use download::{Downloads, Telegram};
-use grammers_client::Client;
 use grammers_client::media::{Media, Uploaded};
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
+use grammers_client::{Client, InvocationError};
 use grammers_session::types::{ChannelKind, PeerId, PeerRef};
 use login::Login;
 use reads::Reads;
@@ -107,13 +107,13 @@ impl GrammersClient {
         bytes: Vec<u8>,
     ) -> Result<()> {
         use grammers_client::tl::functions::upload::{SaveBigFilePart, SaveFilePart};
-        let save = async {
+        let invoke = || async {
             let file_total_parts = match kind {
                 PartKind::Small => {
                     let request = SaveFilePart {
                         file_id,
                         file_part,
-                        bytes,
+                        bytes: bytes.clone(),
                     };
                     return self.transport.invoke(self.transport.home, request).await;
                 }
@@ -124,16 +124,27 @@ impl GrammersClient {
                 file_id,
                 file_part,
                 file_total_parts,
-                bytes,
+                bytes: bytes.clone(),
             };
             self.transport.invoke(self.transport.home, request).await
         };
-        let saved = tokio::time::timeout(self.timeout, save)
-            .await?
-            .map_err(|error| match transport::transport_limit(&error) {
-                Some(limit) => invocation_error(error).context(limit),
-                None => upload_error(error),
-            })?;
+        let saved = self
+            .reads
+            .call_with(
+                "saveFilePart",
+                || async {
+                    tokio::time::timeout(self.timeout, invoke())
+                        .await
+                        .map_err(|_| {
+                            InvocationError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "Telegram part upload timed out",
+                            ))
+                        })?
+                },
+                upload_part_error,
+            )
+            .await?;
         anyhow::ensure!(saved, "Telegram did not store the temporary file part");
         Ok(())
     }
@@ -298,13 +309,22 @@ pub(crate) fn upload_error(error: grammers_client::InvocationError) -> anyhow::E
     rpc_error(error, failure)
 }
 
+fn upload_part_error(error: grammers_client::InvocationError) -> anyhow::Error {
+    let failure = rejection(&error).or_else(|| transport::transport_limit(&error));
+    rpc_error(error, failure)
+}
+
 fn invocation_error(error: grammers_client::InvocationError) -> anyhow::Error {
     rpc_error(error, None)
 }
 
 fn rpc_error(error: grammers_client::InvocationError, failure: Option<Rejection>) -> anyhow::Error {
     let grammers_client::InvocationError::Rpc(rpc) = error else {
-        return anyhow!("grammers Telegram request failed: {error}");
+        let detail = anyhow!("grammers Telegram request failed: {error}");
+        return match failure {
+            Some(failure) => detail.context(failure),
+            None => detail,
+        };
     };
     let name = if !rpc.name.is_empty()
         && rpc.name.len() <= 96
@@ -338,6 +358,7 @@ fn bot_id_from_token(token: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grammers_mtproto::transport::Error::BadStatus;
 
     #[test]
     fn upload_diagnostics_preserve_rejection_and_only_print_rpc_identifiers() {
@@ -376,6 +397,15 @@ mod tests {
         assert!(matches!(
             rejection(&grammers_client::InvocationError::Rpc(error.into())),
             Some(Rejection::Missing(0))
+        ));
+    }
+
+    #[test]
+    fn upload_diagnostics_classify_transport_rate_limits() {
+        let error = upload_part_error(InvocationError::Transport(BadStatus { status: 429 }));
+        assert!(matches!(
+            error.downcast_ref::<Rejection>(),
+            Some(Rejection::RateLimited(30))
         ));
     }
 
