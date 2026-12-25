@@ -58,15 +58,15 @@ impl Transport {
             main.clone(),
             primary.session.clone(),
             login.api_id,
-            config.grammers_media_connections,
-            Duration::from_secs(config.timeout_secs),
+            config.mtproto_media_connections,
+            Duration::from_secs(config.request_timeout_secs),
         );
-        let auxiliary = (config.grammers_auxiliary_sessions > 0)
+        let auxiliary = (config.mtproto_auxiliary_sessions > 0)
             .then(|| AuxiliaryPool::new(config, home, main.clone(), login, reads));
         tracing::info!(
             home_dc = home,
-            media_connections = config.grammers_media_connections,
-            auxiliary_sessions = config.grammers_auxiliary_sessions,
+            media_connections = config.mtproto_media_connections,
+            auxiliary_sessions = config.mtproto_auxiliary_sessions,
             "Telegram transfer limits"
         );
         Self {

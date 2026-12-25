@@ -30,17 +30,17 @@ impl Login {
     pub fn new(config: &TelegramConfig) -> Result<Self> {
         Ok(Self {
             api_id: config
-                .grammers_api_id
-                .context("grammers.api_id is required for grammers")?,
+                .mtproto_api_id
+                .context("telegram.mtproto.api_id is required for MTProto")?,
             api_hash: config
-                .grammers_api_hash
+                .mtproto_api_hash
                 .clone()
-                .context("grammers.api_hash is required for grammers")?,
+                .context("telegram.mtproto.api_hash is required for MTProto")?,
             token: config.bot_token.clone(),
             bot_id: bot_id_from_token(&config.bot_token)?,
             checks: Reads::new(
-                Duration::from_secs(config.timeout_secs),
-                Duration::from_secs(config.grammers_max_flood_wait_secs),
+                Duration::from_secs(config.request_timeout_secs),
+                Duration::from_secs(config.mtproto_max_flood_wait_secs),
             ),
         })
     }

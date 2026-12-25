@@ -37,7 +37,7 @@ pub async fn preview_gc(config: &Config, limit: usize) -> Result<Vec<(GarbageRec
     for job in snapshot.due(now, limit).await? {
         let action = match stores.get(&job.message.storage_id) {
             Some((chat, settings)) if *chat == settings.chat_id => {
-                match deletion_route(&job, *chat, settings.delete_backend, now) {
+                match deletion_route(&job, *chat, settings.cleanup_backend, now) {
                     Ok(backend) => format!("delete via {backend}"),
                     Err(reason) => format!("block {}", reason.as_str()),
                 }
@@ -56,10 +56,10 @@ pub async fn prepare(config: Config) -> Result<Engine> {
         data_dir = %config.data_dir.display(),
         database = %config.db_path.display(),
         buckets = ?config.buckets.keys(),
-        upload_concurrency = config.upload_concurrency,
-        download_concurrency = config.download_concurrency,
+        max_concurrent_uploads = config.max_concurrent_uploads,
+        max_concurrent_downloads = config.max_concurrent_downloads,
         max_object_size = config.max_object_size,
-        max_active_transfers = config.max_active_transfers,
+        max_concurrent_transfers = config.max_concurrent_transfers,
         "configuration validated"
     );
     let db = Db::open_with_packing(&config.db_path, config.packing_enabled()).await?;
@@ -120,7 +120,7 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
             storage_id = id,
             chat = check.title,
             backend = %settings.backend,
-            chunk_size = settings.chunk_size,
+            document_size = settings.document_size,
             "Telegram storage verified"
         );
         stores.insert(name, id, &check, settings, client, issues);
@@ -145,7 +145,7 @@ async fn verify_protocols(
             .iter()
             .copied()
             .chain([settings.backend])
-            .any(|original| settings.delete_backend.resolve(original) == backend)
+            .any(|original| settings.cleanup_backend.resolve(original) == backend)
     };
     let mut issues = HashMap::new();
     let mut block = |backend, reason: BlockReason, error: Option<anyhow::Error>| {
@@ -169,10 +169,13 @@ async fn verify_protocols(
                 .with_context(|| format!("verify existing {other} blocks"))?)
         } else {
             // A secondary protocol needed only for cleanup must not stall startup.
-            tokio::time::timeout(Duration::from_secs(settings.timeout_secs.min(15)), verify)
-                .await
-                .context("cleanup protocol verification timed out")
-                .and_then(|result| result)
+            tokio::time::timeout(
+                Duration::from_secs(settings.request_timeout_secs.min(15)),
+                verify,
+            )
+            .await
+            .context("cleanup protocol verification timed out")
+            .and_then(|result| result)
         };
         match secondary {
             Ok(check) if delete && !check.can_delete => {

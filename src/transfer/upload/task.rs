@@ -18,7 +18,7 @@ impl UploadContext {
             db: &self.db,
             store: &self.store,
             slots: &self.upload_slots,
-            window: self.config.upload_concurrency,
+            window: self.config.max_concurrent_uploads,
         }
     }
 

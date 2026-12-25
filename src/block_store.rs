@@ -1,4 +1,4 @@
-use crate::config::{DeleteBackend, TelegramConfig};
+use crate::config::{CleanupBackend, TelegramConfig};
 use crate::model::{DocumentRef, GarbageRecord, RemoteDocument, TelegramBackend};
 use crate::telegram::{ChatCheck, PreparedDocument};
 use crate::transfer::SendSchedule;
@@ -145,9 +145,9 @@ pub(crate) struct Store {
     pub schedule: Option<Arc<SendSchedule>>,
     pub group: bool,
     pub chat_id: i64,
-    pub delete_backend: DeleteBackend,
+    pub cleanup_backend: CleanupBackend,
     pub cleanup_issues: HashMap<TelegramBackend, BlockReason>,
-    pub chunk_size: usize,
+    pub document_size: usize,
     pub client: SharedBlockStore,
 }
 
@@ -189,9 +189,9 @@ impl Stores {
                     .then(|| self.schedules.entry(check.bot_id).or_default().clone()),
                 client,
                 cleanup_issues,
-                delete_backend: config.delete_backend,
+                cleanup_backend: config.cleanup_backend,
                 chat_id: config.chat_id,
-                chunk_size: config.chunk_size,
+                document_size: config.document_size,
             },
         );
     }
@@ -226,7 +226,7 @@ impl Stores {
                 BlockReason::IdentityMismatch
             });
         };
-        let backend = deletion_route(job, store.chat_id, store.delete_backend, timestamp)?;
+        let backend = deletion_route(job, store.chat_id, store.cleanup_backend, timestamp)?;
         if let Some(reason) = store.cleanup_issues.get(&backend) {
             return Err(*reason);
         }
@@ -258,7 +258,7 @@ impl Stores {
 pub(crate) fn deletion_route(
     job: &GarbageRecord,
     chat: i64,
-    policy: DeleteBackend,
+    policy: CleanupBackend,
     timestamp: i64,
 ) -> Result<TelegramBackend, BlockReason> {
     if job.message.chat_id != chat {
@@ -299,30 +299,30 @@ mod tests {
         };
         let route = |job: &GarbageRecord, policy| deletion_route(job, -100, policy, timestamp);
         assert_eq!(
-            route(&job, DeleteBackend::Original),
+            route(&job, CleanupBackend::Original),
             Err(BlockReason::WindowExpired)
         );
         assert_eq!(
-            route(&job, DeleteBackend::Grammers),
+            route(&job, CleanupBackend::Mtproto),
             Ok(TelegramBackend::Grammers)
         );
         job.backend = TelegramBackend::Grammers;
         assert_eq!(
-            route(&job, DeleteBackend::Original),
+            route(&job, CleanupBackend::Original),
             Ok(TelegramBackend::Grammers)
         );
         assert_eq!(
-            route(&job, DeleteBackend::BotApi),
+            route(&job, CleanupBackend::BotApi),
             Err(BlockReason::WindowExpired)
         );
         job.message_date += 1;
         assert_eq!(
-            route(&job, DeleteBackend::BotApi),
+            route(&job, CleanupBackend::BotApi),
             Ok(TelegramBackend::BotApi)
         );
         job.message_date = 0;
         assert_eq!(
-            route(&job, DeleteBackend::BotApi),
+            route(&job, CleanupBackend::BotApi),
             Ok(TelegramBackend::BotApi)
         );
     }

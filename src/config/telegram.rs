@@ -1,33 +1,54 @@
 use super::*;
 use serde::Deserialize;
 
+fn deserialize_backend<'de, D>(de: D) -> std::result::Result<Option<TelegramBackend>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(de)?;
+    value
+        .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "bot_api" => Ok(TelegramBackend::BotApi),
+            "mtproto" => Ok(TelegramBackend::Grammers),
+            _ => Err(serde::de::Error::custom("expected bot_api or mtproto")),
+        })
+        .transpose()
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Telegram {
     #[serde(deserialize_with = "secret_string")]
     bot_token: Option<String>,
     chat_id: Option<i64>,
+    #[serde(deserialize_with = "deserialize_backend")]
     backend: Option<TelegramBackend>,
-    delete_backend: Option<DeleteBackend>,
-    api_url: Option<String>,
-    proxy_url: Option<String>,
-    local_bot_api: Option<bool>,
-    local_files_root: Option<PathBuf>,
-    chunk_size: Option<usize>,
-    grammers: Grammers,
-    timeout_secs: Option<u64>,
+    cleanup_backend: Option<CleanupBackend>,
+    document_size: Option<usize>,
+    bot_api: BotApi,
+    mtproto: Mtproto,
+    request_timeout_secs: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Grammers {
+struct BotApi {
+    endpoint: Option<String>,
+    proxy: Option<String>,
+    local_files: Option<bool>,
+    files_root: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Mtproto {
     api_id: Option<i32>,
     #[serde(deserialize_with = "secret_string")]
     api_hash: Option<String>,
-    session_path: Option<PathBuf>,
-    chat_username: Option<String>,
-    chat_access_hash: Option<i64>,
-    extra_connections: Option<usize>,
+    session_file: Option<PathBuf>,
+    channel_username: Option<String>,
+    channel_access_hash: Option<i64>,
+    connections: Option<usize>,
     media_connections: Option<usize>,
     auxiliary_sessions: Option<usize>,
     max_flood_wait_secs: Option<u64>,
@@ -35,19 +56,19 @@ struct Grammers {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum DeleteBackend {
+pub enum CleanupBackend {
     #[default]
     Original,
     BotApi,
-    Grammers,
+    Mtproto,
 }
 
-impl DeleteBackend {
+impl CleanupBackend {
     pub fn resolve(self, original: TelegramBackend) -> TelegramBackend {
         match self {
             Self::Original => original,
             Self::BotApi => TelegramBackend::BotApi,
-            Self::Grammers => TelegramBackend::Grammers,
+            Self::Mtproto => TelegramBackend::Grammers,
         }
     }
 }
@@ -57,22 +78,22 @@ pub struct TelegramConfig {
     pub bot_token: String,
     pub chat_id: i64,
     pub backend: TelegramBackend,
-    pub delete_backend: DeleteBackend,
+    pub cleanup_backend: CleanupBackend,
     pub api_url: String,
     pub proxy_url: Option<String>,
-    pub local_bot_api: bool,
-    pub local_files_root: PathBuf,
-    pub chunk_size: usize,
+    pub local_files: bool,
+    pub files_root: PathBuf,
+    pub document_size: usize,
     pub pool_size: usize,
-    pub timeout_secs: u64,
-    pub grammers_api_id: Option<i32>,
-    pub grammers_api_hash: Option<String>,
-    pub grammers_session_path: PathBuf,
-    pub grammers_chat_username: Option<String>,
-    pub grammers_chat_access_hash: Option<i64>,
-    pub grammers_media_connections: usize,
-    pub grammers_auxiliary_sessions: usize,
-    pub grammers_max_flood_wait_secs: u64,
+    pub request_timeout_secs: u64,
+    pub mtproto_api_id: Option<i32>,
+    pub mtproto_api_hash: Option<String>,
+    pub mtproto_session_file: PathBuf,
+    pub mtproto_channel_username: Option<String>,
+    pub mtproto_channel_access_hash: Option<i64>,
+    pub mtproto_media_connections: usize,
+    pub mtproto_auxiliary_sessions: usize,
+    pub mtproto_max_flood_wait_secs: u64,
 }
 
 impl Telegram {
@@ -88,9 +109,11 @@ impl Telegram {
     ) -> Result<TelegramConfig> {
         let inherited_backend = parent.backend.unwrap_or_default();
         let backend = self.backend.unwrap_or(inherited_backend);
-        let chunk_size = self
-            .chunk_size
-            .or(parent.chunk_size.filter(|_| inherited_backend == backend))
+        let document_size = self
+            .document_size
+            .or(parent
+                .document_size
+                .filter(|_| inherited_backend == backend))
             .unwrap_or(match backend {
                 TelegramBackend::BotApi => DEFAULT_BOT_API_CHUNK_SIZE,
                 TelegramBackend::Grammers => DEFAULT_GRAMMERS_CHUNK_SIZE,
@@ -102,90 +125,99 @@ impl Telegram {
             .or(parent.bot_token.as_deref())
             .unwrap_or_default()
             .trim();
-        let g = &self.grammers;
-        let defaults = &parent.grammers;
-        // A bucket's common setting overrides both inherited limits.
-        let connections = |specific: Option<usize>, inherited: Option<usize>| {
-            specific
-                .or(g.extra_connections)
-                .or(inherited)
-                .or(defaults.extra_connections)
-                .unwrap_or(3)
-        };
-        let same_chat = Some(chat_id) == parent.chat_id
-            && g.chat_username.is_none()
-            && g.chat_access_hash.is_none();
-        let session = g
-            .session_path
+        let mtproto = &self.mtproto;
+        let defaults = &parent.mtproto;
+        let common_connections = mtproto.connections.or(defaults.connections).unwrap_or(3);
+        let media_connections = mtproto.media_connections.unwrap_or_else(|| {
+            mtproto
+                .connections
+                .or(defaults.media_connections)
+                .unwrap_or(common_connections)
+        });
+        let auxiliary_sessions = mtproto.auxiliary_sessions.unwrap_or_else(|| {
+            mtproto
+                .connections
+                .or(defaults.auxiliary_sessions)
+                .unwrap_or(common_connections)
+        });
+        let same_channel = Some(chat_id) == parent.chat_id
+            && mtproto.channel_username.is_none()
+            && mtproto.channel_access_hash.is_none();
+        let session = mtproto
+            .session_file
             .as_ref()
             .map(|p| base.join(p))
             .unwrap_or_else(|| {
                 if name.is_empty() {
-                    data.join("grammers.session.sqlite3")
+                    data.join("mtproto.session.sqlite3")
                 } else {
-                    data.join(format!("grammers.{name}.session.sqlite3"))
+                    data.join(format!("mtproto.{name}.session.sqlite3"))
                 }
             });
-        let username = g
-            .chat_username
+        let username = mtproto.channel_username.as_deref().or(defaults
+            .channel_username
             .as_deref()
-            .or(defaults.chat_username.as_deref().filter(|_| same_chat));
-        let access_hash = g.chat_access_hash.or(defaults
-            .chat_access_hash
-            .filter(|_| same_chat && self.bot_token.is_none()));
+            .filter(|_| same_channel));
+        let access_hash = mtproto.channel_access_hash.or(defaults
+            .channel_access_hash
+            .filter(|_| same_channel && self.bot_token.is_none()));
         Ok(TelegramConfig {
             bot_token: token.to_owned(),
             chat_id,
             backend,
-            delete_backend: self
-                .delete_backend
-                .or(parent.delete_backend)
+            cleanup_backend: self
+                .cleanup_backend
+                .or(parent.cleanup_backend)
                 .unwrap_or_default(),
-            api_url: normalize_telegram_api_url(
-                self.api_url
+            api_url: normalize_bot_api_endpoint(
+                self.bot_api
+                    .endpoint
                     .as_deref()
-                    .or(parent.api_url.as_deref())
+                    .or(parent.bot_api.endpoint.as_deref())
                     .unwrap_or("https://api.telegram.org"),
             )?,
             proxy_url: self
-                .proxy_url
+                .bot_api
+                .proxy
                 .as_ref()
-                .or(parent.proxy_url.as_ref())
+                .or(parent.bot_api.proxy.as_ref())
                 .filter(|p| !p.is_empty())
                 .cloned(),
-            local_bot_api: self.local_bot_api.or(parent.local_bot_api).unwrap_or(false),
-            local_files_root: self
-                .local_files_root
+            local_files: self
+                .bot_api
+                .local_files
+                .or(parent.bot_api.local_files)
+                .unwrap_or(false),
+            files_root: self
+                .bot_api
+                .files_root
                 .as_ref()
-                .or(parent.local_files_root.as_ref())
+                .or(parent.bot_api.files_root.as_ref())
                 .map(|p| base.join(p))
                 .unwrap_or_else(|| "/var/lib/telegram-bot-api".into()),
-            chunk_size,
+            document_size,
             pool_size,
-            timeout_secs: self.timeout_secs.or(parent.timeout_secs).unwrap_or(300),
-            grammers_api_id: g.api_id.or(defaults.api_id),
-            grammers_api_hash: g
+            request_timeout_secs: self
+                .request_timeout_secs
+                .or(parent.request_timeout_secs)
+                .unwrap_or(300),
+            mtproto_api_id: mtproto.api_id.or(defaults.api_id),
+            mtproto_api_hash: mtproto
                 .api_hash
                 .as_deref()
                 .or(defaults.api_hash.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            grammers_session_path: session,
-            grammers_chat_username: username
+            mtproto_session_file: session,
+            mtproto_channel_username: username
                 .map(|s| s.trim().trim_start_matches('@'))
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            grammers_chat_access_hash: access_hash,
-            grammers_media_connections: connections(
-                g.media_connections,
-                defaults.media_connections,
-            ),
-            grammers_auxiliary_sessions: connections(
-                g.auxiliary_sessions,
-                defaults.auxiliary_sessions,
-            ),
-            grammers_max_flood_wait_secs: g
+            mtproto_channel_access_hash: access_hash,
+            mtproto_media_connections: media_connections,
+            mtproto_auxiliary_sessions: auxiliary_sessions,
+            mtproto_max_flood_wait_secs: mtproto
                 .max_flood_wait_secs
                 .or(defaults.max_flood_wait_secs)
                 .unwrap_or(30),
@@ -195,7 +227,7 @@ impl Telegram {
 
 impl TelegramConfig {
     pub(crate) fn auxiliary_dir(&self) -> PathBuf {
-        let mut path = self.grammers_session_path.as_os_str().to_owned();
+        let mut path = self.mtproto_session_file.as_os_str().to_owned();
         path.push(".aux");
         path.into()
     }
@@ -207,43 +239,43 @@ impl TelegramConfig {
             );
         }
         if self.backend == TelegramBackend::Grammers {
-            self.require_grammers()?;
+            self.require_mtproto()?;
         }
         Ok(())
     }
 
-    pub(crate) fn require_grammers(&self) -> Result<()> {
-        if self.grammers_api_id.is_none_or(|id| id <= 0) || self.grammers_api_hash.is_none() {
+    pub(crate) fn require_mtproto(&self) -> Result<()> {
+        if self.mtproto_api_id.is_none_or(|id| id <= 0) || self.mtproto_api_hash.is_none() {
             bail!(
-                "grammers requires a positive telegram.grammers.api_id and telegram.grammers.api_hash"
+                "mtproto requires a positive telegram.mtproto.api_id and telegram.mtproto.api_hash"
             );
         }
-        if self.grammers_chat_username.is_some() == self.grammers_chat_access_hash.is_some() {
+        if self.mtproto_channel_username.is_some() == self.mtproto_channel_access_hash.is_some() {
             bail!(
-                "configure exactly one of telegram.grammers.chat_username and telegram.grammers.chat_access_hash"
+                "configure exactly one of telegram.mtproto.channel_username and telegram.mtproto.channel_access_hash"
             );
         }
         Ok(())
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        if self.chunk_size == 0 {
-            bail!("telegram.chunk_size must be greater than zero");
+        if self.document_size == 0 {
+            bail!("telegram.document_size must be greater than zero");
         }
         if self.backend == TelegramBackend::BotApi
-            && !self.local_bot_api
-            && self.chunk_size > 20 * 1024 * 1024
+            && !self.local_files
+            && self.document_size > 20 * 1024 * 1024
         {
-            bail!("public Bot API requires telegram.chunk_size <= 20 MiB");
+            bail!("public Bot API requires telegram.document_size <= 20 MiB");
         }
-        if !(1..=MAX_TIMEOUT_SECS).contains(&self.timeout_secs) {
-            bail!("telegram.timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}");
+        if !(1..=MAX_TIMEOUT_SECS).contains(&self.request_timeout_secs) {
+            bail!("telegram.request_timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}");
         }
-        if self.grammers_max_flood_wait_secs > MAX_TIMEOUT_SECS {
-            bail!("grammers.max_flood_wait_secs is too large");
+        if self.mtproto_max_flood_wait_secs > MAX_TIMEOUT_SECS {
+            bail!("mtproto.max_flood_wait_secs is too large");
         }
-        if self.grammers_media_connections > MAX_TELEGRAM_CONCURRENCY {
-            bail!("grammers.media_connections must be at most {MAX_TELEGRAM_CONCURRENCY}");
+        if self.mtproto_media_connections > MAX_TELEGRAM_CONCURRENCY {
+            bail!("mtproto.media_connections must be at most {MAX_TELEGRAM_CONCURRENCY}");
         }
         Ok(())
     }

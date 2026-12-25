@@ -1,7 +1,6 @@
-# Copy to config.toml. Relative paths start at the directory of this file.
+# Copy to config.toml. Relative paths start at this file's directory.
 # For Docker, change listen to "0.0.0.0:9000".
 listen = "127.0.0.1:9000"
-# Logs go to stderr. "warn,tg2s3=debug" also logs hosts and object paths.
 log = "info"
 data_dir = "data"
 # db_path = "data/tg2s3.sqlite3"
@@ -9,61 +8,60 @@ data_dir = "data"
 [telegram]
 bot_token = ""                     # BotFather
 chat_id = -1001234567890           # Private supergroup or channel
-backend = "bot_api"
-delete_backend = "original"        # original, bot_api or grammers (same bot and chat)
-# api_url = "http://telegram-bot-api:8081"   # Local Bot API Compose overlay
-# local_bot_api = true
-# proxy_url = "http://127.0.0.1:8080"       # Optional HTTP proxy for the Bot API
-# local_files_root = "/var/lib/telegram-bot-api"
-# chunk_size = 16_777_216          # Defaults to 16 MiB for Bot API or 128 MiB for grammers
-timeout_secs = 300
+backend = "bot_api"                # bot_api or mtproto
+cleanup_backend = "original"      # original, bot_api or mtproto
+document_size = 16_777_216         # 16 MiB for Bot API, 128 MiB for MTProto
+request_timeout_secs = 300
 
-# For grammers reads, writes or deletion, use one channel selector and credentials from my.telegram.org.
-# [telegram.grammers]
+[telegram.bot_api]
+# endpoint = "http://telegram-bot-api:8081"
+# proxy = "http://127.0.0.1:8080"
+# local_files = true
+# files_root = "/var/lib/telegram-bot-api"
+
+# MTProto is optional. It uses the same bot account and needs credentials from my.telegram.org.
+# [telegram.mtproto]
 # api_id = 123456
 # api_hash = ""
-# chat_username = "storage_channel"
-# chat_access_hash = 1234567890123456789
-# session_path = "data/grammers.session.sqlite3"
-# extra_connections = 3           # Common limit. Set to 0 without overrides for single-connection mode.
-# media_connections = 8           # Optional override for dedicated sockets per media DC.
-# auxiliary_sessions = 2          # Optional override for extra logins on the home DC without media.
-# Keep <session_path>.aux/ private and persistent alongside the primary session.
-# max_flood_wait_secs = 30         # Maximum wait for a grammers read. Zero fails fast.
+# channel_username = "storage_channel"
+# channel_access_hash = 1234567890123456789
+# session_file = "data/mtproto.session.sqlite3"
+# connections = 3                 # Common connection limit
+# media_connections = 8           # Optional media DC override
+# auxiliary_sessions = 2          # Optional home DC override
+# max_flood_wait_secs = 30
 
 [s3]
 # This key pair administers all buckets. Omit both for scoped credentials only.
 access_key = ""
 secret_key = ""
 region = "us-east-1"
-# public_host = "s3.example.com"  # For bucket.s3.example.com
-public_max_age = 300               # Seconds for public reads with no object cache metadata
-# allow_anonymous = true           # Unrestricted access, including deletes, for isolated testing only
+# public_host = "s3.example.com"
+public_max_age = 300
+# allow_anonymous = true          # Unrestricted access for isolated testing only
 
 # Each table creates a bucket at startup. Empty tables inherit the shared storage.
 [buckets.A]
 
 # [buckets.photos]
-# access_key = "photos-client"      # Optional credential restricted to this bucket
+# access_key = "photos-client"
 # secret_key = ""
-# public_read = true                # Only unsigned GET and HEAD of objects
+# public_read = true
 # public_max_age = 3600
-# telegram.chat_id = -1002222222222 # Inherit the global Bot
+# telegram.chat_id = -1002222222222
 
 # [buckets.cloudreve]
-# packing = true                    # Override the global packing.enabled for this bucket
+# packing = true
 # public_prefixes = ["images/", "public/"]
 # [buckets.cloudreve.telegram]
 # bot_token = ""
 # chat_id = -1003333333333
 
-# Packed uploads succeed once the bytes and metadata are durable locally.
-# Keep <db_path>.packs on persistent storage and back it up with the catalog.
 [packing]
 enabled = false
-idle_secs = 10                    # Since the last successful append
-max_age_secs = 60                 # Since the first successful append
-max_pending_bytes = 1_073_741_824 # All local packs together, separate from spool
+idle_secs = 10
+max_age_secs = 60
+max_pending_bytes = 1_073_741_824
 
 [cors]
 allowed_origins = ["*"]
@@ -72,20 +70,20 @@ allowed_headers = ["*"]
 expose_headers = ["ETag", "Content-Disposition", "Content-Range", "Accept-Ranges"]
 max_age_seconds = 3600
 
-[limits]
-# Shared by all buckets and clients. Sizes in bytes, rates in bytes per second.
-upload_concurrency = 4            # Includes each in-flight grammers file part.
-download_concurrency = 16         # Shared by downloads and read-ahead. Defaults to 16.
+[transfer]
+# Shared by all buckets and clients. Sizes are bytes, rates are bytes per second.
+max_concurrent_uploads = 4
+max_concurrent_downloads = 16
 max_object_size = 53_687_091_200
-# Only the Bot API needs spool space for unknown lengths. Grammers streams them directly.
-# max_spool_bytes = 8_589_934_592  # Default 8 GiB. Zero disables unknown-length Bot API uploads.
-max_active_transfers = 16
-limit_wait_secs = 5               # Admission, pack space and upload rate. Zero disables waiting.
+# Bot API only, for unknown-length uploads.
+# upload_spool_limit = 8_589_934_592
+max_concurrent_transfers = 16
+max_wait_secs = 5
 upload_idle_timeout_secs = 300
-upload_rate_bps = 0                # Zero disables the rate limit
+upload_rate_bps = 0
 download_rate_bps = 0
 
-[gc]
+[lifecycle]
 interval_secs = 300
 limit = 100
-multipart_ttl_hours = 24           # Applied at initiation. Complete receipts last 7 days.
+multipart_ttl_hours = 24

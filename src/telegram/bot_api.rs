@@ -20,7 +20,7 @@ pub struct BotApiClient {
     token: String,
     chat_id: i64,
     api_url: String,
-    local_files_root: Option<PathBuf>,
+    files_root: Option<PathBuf>,
     client: Client,
     timeout: Duration,
 }
@@ -192,11 +192,9 @@ impl BotApiClient {
             token: config.bot_token.clone(),
             chat_id: config.chat_id,
             api_url: config.api_url.clone(),
-            local_files_root: config
-                .local_bot_api
-                .then(|| config.local_files_root.clone()),
+            files_root: config.local_files.then(|| config.files_root.clone()),
             client,
-            timeout: Duration::from_secs(config.timeout_secs),
+            timeout: Duration::from_secs(config.request_timeout_secs),
         })
     }
 
@@ -332,7 +330,7 @@ impl BotApiClient {
         .map_err(|_| anyhow!("Telegram range is too large"))?;
         if Path::new(&path).is_absolute() {
             let root = self
-                .local_files_root
+                .files_root
                 .as_deref()
                 .ok_or_else(|| anyhow!("Telegram returned a local file path in public API mode"))?;
             let path = confined_local_path(root, Path::new(&path)).await?;
@@ -723,7 +721,7 @@ mod tests {
             token: String::new(),
             chat_id: 0,
             api_url: String::new(),
-            local_files_root: None,
+            files_root: None,
             client: reqwest::Client::new(),
             timeout: Duration::from_secs(5),
         };
@@ -774,7 +772,7 @@ mod tests {
             token: "token".to_string(),
             chat_id: -100,
             api_url: format!("http://{address}"),
-            local_files_root: None,
+            files_root: None,
             client: reqwest::Client::new(),
             timeout: Duration::from_secs(5),
         };

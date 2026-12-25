@@ -46,8 +46,8 @@ pub struct AdmissionPermit {
 impl AdmissionController {
     pub fn new(config: &Config) -> Self {
         Self {
-            global: Arc::new(Semaphore::new(config.max_active_transfers)),
-            wait: Duration::from_secs(config.limit_wait_secs),
+            global: Arc::new(Semaphore::new(config.max_concurrent_transfers)),
+            wait: Duration::from_secs(config.max_wait_secs),
         }
     }
 
@@ -87,7 +87,7 @@ impl BandwidthLimiter {
             global_download: Arc::new(Mutex::new(RateSchedule::default())),
             upload_rate: config.upload_rate_bps,
             download_rate: config.download_rate_bps,
-            wait: Duration::from_secs(config.limit_wait_secs),
+            wait: Duration::from_secs(config.max_wait_secs),
         }
     }
 
@@ -217,12 +217,12 @@ impl TransferLimits {
     pub fn new(config: &Config, retained_spool_bytes: u64) -> Self {
         Self {
             admission: AdmissionController::new(config),
-            downloads: DownloadSlots::new(config.download_concurrency),
+            downloads: DownloadSlots::new(config.max_concurrent_downloads),
             bandwidth: BandwidthLimiter::new(config),
             max_object_size: config.max_object_size,
             upload_idle: Duration::from_secs(config.upload_idle_timeout_secs),
             spool: Arc::new(SpoolBudget::new(
-                config.max_spool_bytes,
+                config.upload_spool_limit,
                 retained_spool_bytes,
             )),
         }

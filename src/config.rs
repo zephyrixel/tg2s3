@@ -10,7 +10,7 @@ use url::Url;
 mod file;
 mod telegram;
 
-pub use telegram::{DeleteBackend, TelegramConfig};
+pub use telegram::{CleanupBackend, TelegramConfig};
 
 const MAX_TELEGRAM_CONCURRENCY: usize = 1024;
 const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
@@ -62,8 +62,8 @@ pub struct Config {
     pub telegram: TelegramConfig,
     pub adopt_legacy_storage: bool,
     pub packing: PackingConfig,
-    pub upload_concurrency: usize,
-    pub download_concurrency: usize,
+    pub max_concurrent_uploads: usize,
+    pub max_concurrent_downloads: usize,
     pub upload_idle_timeout_secs: u64,
     pub allow_anonymous: bool,
     pub auth: crate::auth::SigV4,
@@ -74,9 +74,9 @@ pub struct Config {
     pub gc_limit: usize,
     pub multipart_ttl_hours: u32,
     pub max_object_size: i64,
-    pub max_spool_bytes: u64,
-    pub max_active_transfers: usize,
-    pub limit_wait_secs: u64,
+    pub upload_spool_limit: u64,
+    pub max_concurrent_transfers: usize,
+    pub max_wait_secs: u64,
     pub upload_rate_bps: u64,
     pub download_rate_bps: u64,
 }
@@ -143,17 +143,17 @@ impl Config {
         if self.auth.region.is_empty() {
             bail!("s3.region must not be empty");
         }
-        if self.upload_concurrency == 0
-            || self.download_concurrency == 0
-            || self.upload_concurrency > MAX_TELEGRAM_CONCURRENCY
-            || self.download_concurrency > MAX_TELEGRAM_CONCURRENCY
+        if self.max_concurrent_uploads == 0
+            || self.max_concurrent_downloads == 0
+            || self.max_concurrent_uploads > MAX_TELEGRAM_CONCURRENCY
+            || self.max_concurrent_downloads > MAX_TELEGRAM_CONCURRENCY
         {
             bail!(
                 "upload and download concurrency must be between 1 and {MAX_TELEGRAM_CONCURRENCY}"
             );
         }
         if !(1..=MAX_TIMEOUT_SECS).contains(&self.upload_idle_timeout_secs) {
-            bail!("limits.upload_idle_timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}");
+            bail!("transfer.upload_idle_timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}");
         }
         if self.gc_interval == 0
             || self.gc_interval > MAX_GC_INTERVAL_SECS
@@ -165,23 +165,25 @@ impl Config {
             );
         }
         if self.multipart_ttl_hours == 0 {
-            bail!("gc.multipart_ttl_hours must be greater than zero");
+            bail!("lifecycle.multipart_ttl_hours must be greater than zero");
         }
         if !(1..=MAX_OBJECT_SIZE as i64).contains(&self.max_object_size) {
-            bail!("limits.max_object_size must be between 1 and {MAX_OBJECT_SIZE} bytes");
+            bail!("transfer.max_object_size must be between 1 and {MAX_OBJECT_SIZE} bytes");
         }
-        if self.max_spool_bytes > MAX_OBJECT_SIZE {
-            bail!("limits.max_spool_bytes exceeds {MAX_OBJECT_SIZE}");
+        if self.upload_spool_limit > MAX_OBJECT_SIZE {
+            bail!("transfer.upload_spool_limit exceeds {MAX_OBJECT_SIZE}");
         }
-        if self.max_active_transfers == 0 || self.max_active_transfers > MAX_ACTIVE_TRANSFERS {
-            bail!("limits.max_active_transfers must be between 1 and {MAX_ACTIVE_TRANSFERS}");
+        if self.max_concurrent_transfers == 0
+            || self.max_concurrent_transfers > MAX_ACTIVE_TRANSFERS
+        {
+            bail!("transfer.max_concurrent_transfers must be between 1 and {MAX_ACTIVE_TRANSFERS}");
         }
-        if self.limit_wait_secs > MAX_LIMIT_WAIT_SECS {
-            bail!("limits.limit_wait_secs must be at most {MAX_LIMIT_WAIT_SECS}");
+        if self.max_wait_secs > MAX_LIMIT_WAIT_SECS {
+            bail!("transfer.max_wait_secs must be at most {MAX_LIMIT_WAIT_SECS}");
         }
         for (name, value) in [
-            ("limits.upload_rate_bps", self.upload_rate_bps),
-            ("limits.download_rate_bps", self.download_rate_bps),
+            ("transfer.upload_rate_bps", self.upload_rate_bps),
+            ("transfer.download_rate_bps", self.download_rate_bps),
         ] {
             if value > MAX_RATE_BPS {
                 bail!("{name} must be at most {MAX_RATE_BPS} bytes per second");
@@ -200,10 +202,10 @@ impl Config {
         let mut sessions = HashSet::new();
         let mut auxiliary_dirs = HashSet::new();
         for (_, storage) in self.storages() {
-            if !sessions.insert(&storage.grammers_session_path) {
-                bail!("independent Telegram storages need distinct grammers session paths");
+            if !sessions.insert(&storage.mtproto_session_file) {
+                bail!("independent Telegram storages need distinct mtproto session files");
             }
-            if storage.grammers_auxiliary_sessions > 0 {
+            if storage.mtproto_auxiliary_sessions > 0 {
                 auxiliary_dirs.insert(storage.auxiliary_dir());
             }
         }
@@ -211,7 +213,7 @@ impl Config {
             .iter()
             .any(|p| p.ancestors().any(|dir| auxiliary_dirs.contains(dir)))
         {
-            bail!("grammers session paths must be outside auxiliary session directories");
+            bail!("mtproto session files must be outside auxiliary session directories");
         }
         if self.allow_anonymous && (self.auth.has_keys() || self.has_public_reads()) {
             bail!(
@@ -254,15 +256,15 @@ fn normalize_public_host(value: Option<String>) -> Result<Option<String>> {
     }))
 }
 
-fn normalize_telegram_api_url(value: &str) -> Result<String> {
+fn normalize_bot_api_endpoint(value: &str) -> Result<String> {
     let trimmed = value.trim().trim_end_matches('/');
-    let url = Url::parse(trimmed).context("parse telegram.api_url")?;
+    let url = Url::parse(trimmed).context("parse telegram.bot_api.endpoint")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("telegram.api_url must be an HTTP(S) URL without a query or fragment");
+        bail!("telegram.bot_api.endpoint must be an HTTP(S) URL without a query or fragment");
     }
     Ok(trimmed.to_string())
 }
@@ -338,57 +340,57 @@ mod tests {
     }
 
     #[test]
-    fn download_concurrency_defaults_to_sixteen_and_respects_explicit_limits() -> Result<()> {
+    fn max_concurrent_downloads_defaults_to_sixteen_and_respects_explicit_limits() -> Result<()> {
         let config = Config::parse("", Path::new("."))?;
-        assert_eq!(config.download_concurrency, 16);
-        assert_eq!(config.upload_concurrency, 4);
-        let explicit = Config::parse("limits.download_concurrency = 1", Path::new("."))?;
-        assert_eq!(explicit.download_concurrency, 1);
+        assert_eq!(config.max_concurrent_downloads, 16);
+        assert_eq!(config.max_concurrent_uploads, 4);
+        let explicit = Config::parse("transfer.max_concurrent_downloads = 1", Path::new("."))?;
+        assert_eq!(explicit.max_concurrent_downloads, 1);
         Ok(())
     }
 
     #[test]
     fn transfer_connections_resolve_locally_before_inheriting() -> Result<()> {
         let parse = |s: &str| Config::parse(s, Path::new("."));
-        let limits =
-            |t: &TelegramConfig| (t.grammers_media_connections, t.grammers_auxiliary_sessions);
-        assert_eq!(limits(&parse("")?.telegram), (3, 3));
+        let connections =
+            |t: &TelegramConfig| (t.mtproto_media_connections, t.mtproto_auxiliary_sessions);
+        assert_eq!(connections(&parse("")?.telegram), (3, 3));
         assert_eq!(
-            limits(&parse("telegram.grammers.media_connections=0")?.telegram),
+            connections(&parse("telegram.mtproto.media_connections=0")?.telegram),
             (0, 3)
         );
         let config = parse(
             r#"
-            [telegram.grammers]
-            extra_connections = 4
+            [telegram.mtproto]
+            connections = 4
             media_connections = 24
-            [buckets.A.telegram.grammers]
+            [buckets.A.telegram.mtproto]
             auxiliary_sessions = 0
-            [buckets.B.telegram.grammers]
-            extra_connections = 0
-            [buckets.C.telegram.grammers]
-            extra_connections = 8
+            [buckets.B.telegram.mtproto]
+            connections = 0
+            [buckets.C.telegram.mtproto]
+            connections = 8
             auxiliary_sessions = 24
-            session_path = "private/channel.session.db"
+            session_file = "private/channel.session.db"
         "#,
         )?;
         let bucket = |name: &str| config.buckets[name].telegram.as_ref().unwrap();
-        assert_eq!(limits(&config.telegram), (24, 4));
-        assert_eq!(limits(bucket("A")), (24, 0));
-        assert_eq!(limits(bucket("B")), (0, 0));
-        assert_eq!(limits(bucket("C")), (8, 24));
+        assert_eq!(connections(&config.telegram), (24, 4));
+        assert_eq!(connections(bucket("A")), (24, 0));
+        assert_eq!(connections(bucket("B")), (0, 0));
+        assert_eq!(connections(bucket("C")), (8, 24));
         assert_eq!(
             bucket("C").auxiliary_dir(),
             Path::new("./private/channel.session.db.aux")
         );
         assert_eq!(
-            limits(&parse("telegram.grammers.extra_connections = 32")?.telegram),
+            connections(&parse("telegram.mtproto.connections = 32")?.telegram),
             (32, 32)
         );
         for invalid in [
-            "telegram.grammers.auxiliary_sessions = -1",
-            "telegram.grammers.media_connections = 1025",
-            "buckets.A.telegram.grammers.session_path = 'a.db'\nbuckets.B.telegram.grammers.session_path = 'a.db.aux/1.sqlite3'",
+            "telegram.mtproto.auxiliary_sessions = -1",
+            "telegram.mtproto.media_connections = 1025",
+            "buckets.A.telegram.mtproto.session_file = 'a.db'\nbuckets.B.telegram.mtproto.session_file = 'a.db.aux/1.sqlite3'",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
@@ -398,50 +400,50 @@ mod tests {
     #[test]
     fn validates_file_settings_and_backend_defaults() -> Result<()> {
         let parse = |s: &str| Config::parse(s, Path::new("."));
-        let grammers = parse("telegram.backend = 'grammers'")?;
-        assert_eq!(grammers.telegram.delete_backend, DeleteBackend::Original);
-        assert_eq!(grammers.multipart_ttl_hours, 24);
+        let mtproto = parse("telegram.backend = 'mtproto'")?;
+        assert_eq!(mtproto.telegram.cleanup_backend, CleanupBackend::Original);
+        assert_eq!(mtproto.multipart_ttl_hours, 24);
         let config = parse(
-            "telegram.delete_backend = 'grammers'\ntelegram.grammers.media_connections = 6\n[buckets.A.telegram]\nchat_id = -2\n[buckets.B.telegram]\ngrammers.media_connections = 0\ndelete_backend = 'original'",
+            "telegram.cleanup_backend = 'mtproto'\ntelegram.mtproto.media_connections = 6\n[buckets.A.telegram]\nchat_id = -2\n[buckets.B.telegram]\nmtproto.media_connections = 0\ncleanup_backend = 'original'",
         )?;
         assert_eq!(
             config.buckets["A"]
                 .telegram
                 .as_ref()
                 .unwrap()
-                .delete_backend,
-            DeleteBackend::Grammers
+                .cleanup_backend,
+            CleanupBackend::Mtproto
         );
         assert_eq!(
             config.buckets["B"]
                 .telegram
                 .as_ref()
                 .unwrap()
-                .delete_backend,
-            DeleteBackend::Original
+                .cleanup_backend,
+            CleanupBackend::Original
         );
-        assert_eq!(grammers.telegram.grammers_media_connections, 3);
+        assert_eq!(mtproto.telegram.mtproto_media_connections, 3);
         let connections = |bucket: &str| {
             config.buckets[bucket]
                 .telegram
                 .as_ref()
                 .unwrap()
-                .grammers_media_connections
+                .mtproto_media_connections
         };
         assert_eq!((connections("A"), connections("B")), (6, 0));
-        assert_eq!(grammers.telegram.chunk_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
-        let large = "telegram.chunk_size = 3221225472";
+        assert_eq!(mtproto.telegram.document_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
+        let large = "telegram.document_size = 3221225472";
         assert_eq!(
-            parse(&format!("{large}\ntelegram.backend = 'grammers'"))?
+            parse(&format!("{large}\ntelegram.backend = 'mtproto'"))?
                 .telegram
-                .chunk_size,
+                .document_size,
             3 * 1024 * 1024 * 1024
         );
         for invalid in [
             large,
-            "telegram.timeout_secs = 0",
-            "telegram.delete_backend = 'automatic'",
-            "gc.multipart_ttl_hours = 0",
+            "telegram.request_timeout_secs = 0",
+            "telegram.cleanup_backend = 'automatic'",
+            "lifecycle.multipart_ttl_hours = 0",
             "packing.idle_secs = 0",
             "packing.max_age_secs = 0",
             "packing.max_pending_bytes = 0",
@@ -458,6 +460,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_removed_configuration_names() {
+        let parse = |s: &str| Config::parse(s, Path::new("."));
+        for invalid in [
+            "telegram.backend = 'grammers'",
+            "telegram.backend = 'bot-api'",
+            "telegram.cleanup_backend = 'grammers'",
+            "[limits]\nmax_concurrent_downloads = 1",
+            "[gc]\ninterval_secs = 1",
+            "[telegram.grammers]\napi_id = 1",
+            "[telegram.mtproto]\nextra_connections = 1",
+            "[packing]\nmax_file_size = 1",
+            "telegram.local_bot_api = true",
+            "telegram.api_url = 'http://telegram-bot-api:8081'",
+        ] {
+            assert!(
+                parse(invalid).is_err(),
+                "removed setting was accepted: {invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_credentials_report_the_field_without_the_value() {
         let err = Config::parse("buckets.A.secret_key = 12345678", Path::new("."))
             .err()
@@ -469,11 +493,11 @@ mod tests {
     #[test]
     fn validates_telegram_api_base_url() -> Result<()> {
         assert_eq!(
-            normalize_telegram_api_url("http://telegram-bot-api:8081/")?,
+            normalize_bot_api_endpoint("http://telegram-bot-api:8081/")?,
             "http://telegram-bot-api:8081"
         );
-        assert!(normalize_telegram_api_url("telegram-bot-api:8081").is_err());
-        assert!(normalize_telegram_api_url("https://api.telegram.org?x=1").is_err());
+        assert!(normalize_bot_api_endpoint("telegram-bot-api:8081").is_err());
+        assert!(normalize_bot_api_endpoint("https://api.telegram.org?x=1").is_err());
         Ok(())
     }
 }

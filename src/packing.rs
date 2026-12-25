@@ -141,7 +141,7 @@ impl Destination {
         offset: i64,
         size: u64,
     ) -> Option<Self> {
-        let target = (store.chunk_size as u64).min(config.packing.max_pending_bytes);
+        let target = (store.document_size as u64).min(config.packing.max_pending_bytes);
         // A full document has nothing to gain from sharing an append file.
         if !config.pack_bucket(bucket) || size == 0 || size >= target {
             return None;

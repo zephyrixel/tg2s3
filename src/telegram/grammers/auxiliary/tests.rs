@@ -71,7 +71,7 @@ fn pool(dir: &std::path::Path) -> Arc<AuxiliaryPool> {
     let config = Config::parse(
         r#"
         telegram.bot_token = '1:test'
-        [telegram.grammers]
+        [telegram.mtproto]
         api_id = 1
         api_hash = 'test'
         auxiliary_sessions = 1

@@ -71,7 +71,7 @@ impl Packs {
                 state.pressure = true;
                 self.changed.notify_one();
                 deadline.get_or_insert_with(|| {
-                    Instant::now() + Duration::from_secs(config.limit_wait_secs)
+                    Instant::now() + Duration::from_secs(config.max_wait_secs)
                 });
             }
             // Subscribe while holding the lock. No wait holds the allocator,

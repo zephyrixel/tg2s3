@@ -6,63 +6,63 @@ metadata, Telegram message references, multipart state, CORS overrides, and
 garbage-collection state. Optional [upload packing](#upload-packing) lets
 serial uploads from clients such as Cloudreve share one Telegram message.
 
-The default transport is the Bot API. An optional `grammers` MTProto transport
+The default transport is the Bot API. An optional MTProto transport
 can be selected for streaming Telegram downloads and larger document chunks.
 The transport is recorded for every stored block, so existing Bot API objects
-remain readable when new objects use grammers.
+remain readable when new objects use MTProto.
 
 Direct uploads with a known `Content-Length` (or `x-amz-decoded-content-length`
 for `aws-chunked`) stream through bounded 1 MiB pipes. Up to
-`limits.upload_concurrency` documents per request can be in flight. When the
+`transfer.max_concurrent_uploads` documents per request can be in flight. When the
 decoded length is unknown, the transport determines how a PUT or UploadPart
 reaches Telegram.
 
-- **grammers** streams 512 KiB segments and holds the last segment until
+- **MTProto** streams 512 KiB segments and holds the last segment until
   more input arrives, the document reaches its chunk boundary or the
   request ends. It needs no spool space, even with
-  `limits.max_spool_bytes = 0`.
+  `transfer.upload_spool_limit = 0`.
 - **Bot API** determines each document's exact length with an anonymous
   file under `data_dir/upload-spool`. Closing the reader releases the file
   and its reservation, including on cancellation. Startup removes legacy
   `.part` files.
 
-`limits.max_spool_bytes` applies only to unknown-length Bot API uploads
+`transfer.upload_spool_limit` applies only to unknown-length Bot API uploads
 (8 GiB shared by default). Allow space for at least one chunk per concurrent
 upload. A file may be much larger than the quota. An exhausted quota returns
 `503 SlowDown` without publishing a partial object. Setting it to `0` disables
-nonempty requests on this path. You can omit the setting for grammers-only
+nonempty requests on this path. You can omit the setting for MTProto-only
 deployments. Leave separate space for the catalog, WAL and durable packs.
 
 HEAD reads only object metadata. Range GET seeks to the first matching block
 and pins just the blocks needed for the response. GET waits for the first
 data frame before sending success headers. Near the end of a block, a spare
 download slot can open the next block while the client consumes the current
-one. With grammers this starts the first data RPC for that block. Each
+one. With MTProto this starts the first data RPC for that block. Each
 request can open at most one block ahead. Later stream failures are logged
 with the request ID, block number and number of bytes produced.
 
-With grammers, GET, Range and streaming copies use precise MTProto reads.
+With MTProto, GET, Range and streaming copies use precise MTProto reads.
 The service rounds the physical range out to 1 KiB boundaries and splits
 it at Telegram's 1 MiB boundaries, with at most 512 KiB per RPC. A small file
 inside a pack needs less than 2 KiB of extra data for alignment. The first
 request runs alone. As the reader continues, one GET can use all spare
-`limits.download_concurrency` slots. Segments start as soon as they enter
+`transfer.max_concurrent_downloads` slots. Segments start as soon as they enter
 the queue and are delivered in order.
 
 Let `D` be the configured download concurrency (default 16). A completed
-grammers GET segment immediately frees its network slot. A separate pool
+MTProto GET segment immediately frees its network slot. A separate pool
 bounds speculative data across all readers to `D - 1` segments of at most
 512 KiB each, including the first segment of the next block. This lets other
 readers make progress while a slow client holds buffered results. Streaming
 copies reserve one slot across blocks to avoid waiting on their own upload.
 With `D = 1`, downloads run serially without speculation.
 
-Each grammers client keeps up to 256 document references in memory. A cache
+Each MTProto client keeps up to 256 document references in memory. A cache
 hit skips the Telegram message lookup, including when seeking within a video
 or reading another file from the same pack. The service checks the document
 ID and size and refreshes a rejected reference once per segment. Readers
 requesting the same physical segment share the in-flight request. The last
-disconnect stops further reads, though an RPC already submitted to grammers
+disconnect stops further reads, though an RPC already submitted to MTProto
 can still finish. Completed file data is not cached.
 
 This is a single-process local service. Stop the server before running
@@ -142,7 +142,7 @@ chat_id = -1003333333333
 - A bucket without Telegram overrides shares the global client. A bucket
   with overrides inherits missing options and has a dedicated storage
   binding. Switching backend selects that backend's default chunk size.
-  Provide a matching grammers channel selector when changing chats.
+  Provide a matching MTProto channel selector when changing chats.
   Independent stores have separate session files by default.
 - All buckets share the catalog, transfer limits, bandwidth, spool budget
   and GC worker. Each block retains its original store and backend. Changes
@@ -186,9 +186,9 @@ contents and back it up together with the stopped catalog. Losing it can
 lose acknowledged data. Startup truncates uncommitted tails and refuses
 to serve if a required file is missing or short.
 
-- Full `telegram.chunk_size` documents stream directly. For each PUT or
+- Full `telegram.document_size` documents stream directly. For each PUT or
   UploadPart, only the final fragment smaller than both the chunk size and
-  `packing.max_pending_bytes` is eligible for packing. With the grammers
+  `packing.max_pending_bytes` is eligible for packing. With the MTProto
   default of 128 MiB, a known-length 300 MiB request streams two full documents and can
   pack the remaining 44 MiB. The public Bot API defaults to 16 MiB.
 - If there is too little space after streaming a prefix, the tail streams
@@ -212,7 +212,7 @@ to serve if a required file is missing or short.
   PUTs that fit in the 128 KiB write buffer finish reading before waiting
   for the bucket tail. Disconnects and validation failures roll back the
   append.
-- For an unknown-length grammers request, only a last document **under
+- For an unknown-length MTProto request, only a last document **under
   512 KiB** is eligible for packing. A document of exactly 512 KiB
   finishes directly. Bot API requests can pack any
   eligible final fragment after spooling.
@@ -221,18 +221,18 @@ to serve if a required file is missing or short.
   sealing the largest idle document. On Unix the service also checks
   filesystem space, leaving up to 16 MiB (1% on small volumes) for the
   catalog and WAL. Allow extra room for other writers and filesystem overhead.
-- A request that fits entirely in a pack waits up to `limits.limit_wait_secs`
+- A request that fits entirely in a pack waits up to `transfer.max_wait_secs`
   (5 seconds by default) for space. Cleanup or rollback wakes waiting
   requests. The deadline starts at the first shortage and stays fixed.
   A timeout returns `503 SlowDown` with `Retry-After: 5`. Set the wait to
   `0` for immediate rejection. This setting also controls transfer admission
   and upload bandwidth waits.
 
-When upgrading, `max_wait_secs` is accepted as an alias for `max_age_secs`.
-Remove `max_file_size`, `target_size` and `max_files` from older configs.
-They now produce a warning and have no effect.
+Packing accepts only `enabled`, `idle_secs`, `max_age_secs` and
+`max_pending_bytes`. Unknown or removed packing fields fail configuration
+validation.
 
-The Bot API sends a sealed pack as one document. With grammers,
+The Bot API sends a sealed pack as one document. With MTProto,
 [MTProto streamed uploads](https://core.telegram.org/api/files#streamed-uploads)
 pre-upload a full 512 KiB segment once the writer has flushed at least one
 byte beyond it. At sealing, the last segment carries the final part count
@@ -282,7 +282,7 @@ The optional `compose.local-bot-api.yaml` overlay builds the Bot API server
 from the upstream Telegram source and runs it only on the Compose network. It
 mounts the Bot API working directory at the same absolute path in both
 containers because local `getFile` responses contain absolute file paths.
-Absolute paths must resolve inside `telegram.local_files_root`
+Absolute paths must resolve inside `telegram.bot_api.files_root`
 (default `/var/lib/telegram-bot-api`); point this at your read-only mount
 when using a custom location.
 
@@ -290,7 +290,7 @@ Store the API ID and hash from `my.telegram.org` in two local files named
 `telegram-api-id` and `telegram-api-hash`, one value per file. Compose mounts
 these as secrets only in the Bot API container. Make both readable by its
 service user (UID 101). In the relevant Telegram table, set
-`local_bot_api = true` and `api_url = "http://telegram-bot-api:8081"`. Log
+`[telegram.bot_api]` with `local_files = true` and `endpoint = "http://telegram-bot-api:8081"`. Log
 each affected bot out of the public Bot API once, then start the overlay.
 
 ```sh
@@ -315,8 +315,8 @@ the requested range from that path. A Cloudreve range request can therefore
 consume one complete tg2s3 block on the Bot API volume even when the client
 requested only a few bytes.
 
-Let `D` be `limits.download_concurrency` and `U` be
-`limits.upload_concurrency`:
+Let `D` be `transfer.max_concurrent_downloads` and `U` be
+`transfer.max_concurrent_uploads`:
 
 ```text
 tg2s3 process working set ~= 1 MiB * (D + U) + Telegram SDK overhead
@@ -348,7 +348,7 @@ reclaim all local copies, stop the stack and remove/recreate only the
 `telegram-bot-api-data` volume after accepting that subsequent reads will
 download the blocks again.
 
-### grammers MTProto backend
+### MTProto backend
 
 Use this backend when Bot API `getFile` behavior or its public file-size limit
 is unsuitable. It uses the same BotFather bot account, but also requires an
@@ -356,26 +356,26 @@ API ID and API hash from `my.telegram.org`:
 
 ```toml
 [telegram]
-backend = "grammers"
+backend = "mtproto"
 # Keep bot_token and chat_id in this table.
 
-[telegram.grammers]
+[telegram.mtproto]
 api_id = 123456
 api_hash = "replace-with-api-hash"
-chat_username = "storage_channel"
-# chat_access_hash = 1234567890123456789
-# session_path = "data/grammers.session.sqlite3"
-extra_connections = 3
+channel_username = "storage_channel"
+# channel_access_hash = 1234567890123456789
+# session_file = "data/mtproto.session.sqlite3"
+connections = 3
 # media_connections = 8
 # auxiliary_sessions = 2
 
-[limits]
-upload_concurrency = 4
-download_concurrency = 16  # Global limit, including read-ahead.
+[transfer]
+max_concurrent_uploads = 4
+max_concurrent_downloads = 16  # Global limit, including read-ahead.
 ```
 
-Configure exactly one of `chat_username` and `chat_access_hash` under
-`telegram.grammers`. The resolved channel must match
+Configure exactly one of `channel_username` and `channel_access_hash` under
+`telegram.mtproto`. The resolved channel must match
 `telegram.chat_id`. On the first start, tg2s3 signs the bot into MTProto and
 persists the authorization session separately from `tg2s3.sqlite3`; back up
 both files together and restrict the session file permissions. The bot must
@@ -384,9 +384,9 @@ deletion available.
 
 #### Parallel file transfers
 
-`extra_connections` defaults to 3 per grammers storage. It sets both limits
+`connections` defaults to 3 per MTProto storage. It sets both limits
 below. An explicit limit overrides the common value in the same table.
-A bucket's `[buckets.NAME.telegram.grammers]` settings take precedence over
+A bucket's `[buckets.NAME.telegram.mtproto]` settings take precedence over
 global values, including a bucket's common value over either global limit.
 
 | Setting | Where it applies | Default behavior |
@@ -400,21 +400,21 @@ The primary session handles message sends, lookups, reference refreshes and
 deletes. Only file parts can use other connections.
 
 **Upgrading from single-connection mode** — `media_connections = 0` now
-disables only dedicated media sockets. Use `extra_connections = 0` with no
+disables only dedicated media sockets. Use `connections = 0` with no
 overrides to disable both pools, or `auxiliary_sessions = 0` to keep only
 the previous media pool.
 
 Sessions start one at a time when all ready connections are busy. Uploads
 and downloads share these connections, including parts of a single document,
-pack pre-uploads and repairs. Global `limits.upload_concurrency` and
-`limits.download_concurrency` bound in-flight parts. Ordinary connections
+pack pre-uploads and repairs. Global `transfer.max_concurrent_uploads` and
+`transfer.max_concurrent_downloads` bound in-flight parts. Ordinary connections
 can carry multiple outstanding RPCs per session. Dedicated media sockets
 serve one request at a time, so a single read there is also bounded by
 `media_connections`. If you see frequent rate-limit warnings, try lowering
-`download_concurrency` from 16 to 8. Compare throughput on the same large
+`max_concurrent_downloads` from 16 to 8. Compare throughput on the same large
 object after the auxiliary sessions are ready.
 
-Keep `<session_path>.aux/` with the primary session, including in backups.
+Keep `<session_file>.aux/` with the primary session, including in backups.
 Each numbered SQLite file holds an independent authorization. Protect these
 files like the bot token. Never copy a primary session into an auxiliary
 slot. Reducing the limit leaves unused files in place for later reuse.
@@ -424,13 +424,13 @@ count. A login flood wait pauses further logins while established clients
 continue transferring. File rate limits apply across sessions. Enable
 `tg2s3::telegram::grammers::auxiliary=debug` to see individual assignments.
 
-In grammers mode each upload block is sent as a Telegram document and reads
+In MTProto mode each upload block is sent as a Telegram document and reads
 use MTProto range downloads. No Bot API `getFile` call or local Bot API file
 cache is involved. The default chunk size is 128 MiB when
-`telegram.chunk_size` is omitted. Set it explicitly to tune memory and Telegram
+`telegram.document_size` is omitted. Set it explicitly to tune memory and Telegram
 request behavior. Switching the backend does not move old messages. Existing
 blocks continue to use the backend stored in their metadata, so keep the
-grammers credentials available while live blocks need MTProto reads or
+MTProto credentials available while live blocks need MTProto reads or
 the configured deletion policy uses that protocol.
 
 ## Cloudreve and CDN delivery
@@ -547,51 +547,51 @@ response descriptions can contain credentials and are omitted.
 
 ## Transfer limits
 
-`limits.max_object_size` sets the maximum size of a complete object (50 GiB by
+`transfer.max_object_size` sets the maximum size of a complete object (50 GiB by
 default, configurable up to 5 TiB). Larger single PUTs and multipart objects
 return `413 EntityTooLarge`. Each object is split automatically into documents
-of up to `telegram.chunk_size` bytes. Local Bot API and grammers configurations
+of up to `telegram.document_size` bytes. Local Bot API and MTProto configurations
 accept chunk sizes above 2 GB. Choose a size your backend accepts for a single
-document. For grammers, check Telegram's
+document. For MTProto, check Telegram's
 [file part limits](https://core.telegram.org/api/config#upload-max-fileparts-default).
 A 2 GiB document requires 4096 parts. With a limit of 4000 parts, set
-`telegram.chunk_size` to at most `2097152000` bytes (2000 MiB).
+`telegram.document_size` to at most `2097152000` bytes (2000 MiB).
 Public Bot API mode requires chunks of at most 20 MiB for downloads.
 
-`limits.max_active_transfers` is the global
-in-flight transfer limit, shared by all clients. `limits.limit_wait_secs`
+`transfer.max_concurrent_transfers` is the global
+in-flight transfer limit, shared by all clients. `transfer.max_wait_secs`
 bounds admission waiting. If no slot becomes available, the service
 returns `503 SlowDown` with `Retry-After: 5`. When a Telegram rate limit
 blocks a direct upload, `Retry-After` gives the remaining bot cooldown in
 seconds. Uploads and cleanup share this deadline across restarts.
 
-`limits.upload_idle_timeout_secs` (300 by default) limits how long PUT and
+`transfer.upload_idle_timeout_secs` (300 by default) limits how long PUT and
 UploadPart wait for the next bytes from the S3 client. An idle request
 returns `408 RequestTimeout` and releases its transfer slot. Rate limiting,
 spooling, and backend writes do not count toward this wait.
 
-`telegram.timeout_secs` (300 by default) bounds inactivity during
+`telegram.request_timeout_secs` (300 by default) bounds inactivity during
 Bot API file transfers. Each upload frame consumed by the HTTP client resets
 the wait for progress. Downloads time out while waiting for headers or the
 next chunk. Time spent serving a slow S3 reader is excluded. Bot API control
 requests keep a total deadline per attempt.
 
-For grammers, `telegram.timeout_secs` bounds each download and temporary
+For MTProto, `telegram.request_timeout_secs` bounds each download and temporary
 upload RPC. An auxiliary `getFile` uses at most half that budget before
 falling back once to the primary within the original deadline. A timed-out
 auxiliary pauses for 30 seconds. Endpoint discovery and dialing each use at
 most a third of the RPC budget, capped at five seconds. A transport-level
 429 pauses new media connections to the affected DC for 30 seconds.
 Readers on the same client share a Telegram flood cooldown. A read can wait up to
-`telegram.grammers.max_flood_wait_secs` (default 30) and retry once. Longer
+`telegram.mtproto.max_flood_wait_secs` (default 30) and retry once. Longer
 waits or a repeated flood return `503 SlowDown` with `Retry-After` before
 headers are sent. A failure after headers interrupts the stream. An ambiguous
 send outcome is never retried automatically.
 
-`limits.upload_rate_bps` and `limits.download_rate_bps` apply global
+`transfer.upload_rate_bps` and `transfer.download_rate_bps` apply global
 byte-per-second backpressure. A value of `0` disables that rate. Upload
 throttling can return `SlowDown` if the next bounded wait exceeds
-`limits.limit_wait_secs`; download throttling applies backpressure while the
+`transfer.max_wait_secs`; download throttling applies backpressure while the
 response stream is being produced.
 
 Increasing the chunk size changes the number and size of documents while
@@ -664,10 +664,10 @@ permission stops the writer. Missing deletion permission leaves affected
 jobs blocked and makes `doctor` fail. Public Bot API mode defaults to 16 MiB
 chunks because of the public `getFile` download limit. A colocated local
 Bot API Server can be selected with
-`telegram.local_bot_api=true` and a custom `telegram.api_url`.
+`telegram.bot_api.local_files = true` and a custom `telegram.bot_api.endpoint`.
 
-The grammers backend additionally needs an API ID/API hash and persistent
-session storage. It defaults to 128 MiB chunks when `telegram.chunk_size` is omitted
+The MTProto backend additionally needs an API ID/API hash and persistent
+session storage. It defaults to 128 MiB chunks when `telegram.document_size` is omitted
 and does not use the local Bot API cache.
 
 ## Storage boundaries and Multipart listing
@@ -692,7 +692,7 @@ Migration files are kept in the repository-level `migrations/` directory and
 are embedded into the binary by SQLx. Production migrations are forward-only;
 back up the SQLite volume before upgrading. Existing databases created by
 older tg2s3 versions are adopted by the baseline migration without deleting
-objects or Telegram references. The grammers authorization session is a
+objects or Telegram references. The MTProto authorization session is a
 separate SQLite file and is not part of SQLx migrations.
 
 The range-read migration replaces duplicate listing and ordinal indexes with
@@ -758,17 +758,17 @@ the blocks they read until they finish or disconnect.
 
 ```toml
 [telegram]
-delete_backend = "original"
+cleanup_backend = "original"
 
-[gc]
+[lifecycle]
 interval_secs = 300
 limit = 100
 multipart_ttl_hours = 24
 ```
 
-Each bucket can override `telegram.delete_backend`. The default `original`
+Each bucket can override `telegram.cleanup_backend`. The default `original`
 uses the protocol recorded when the block was uploaded. Select `bot_api` or
-`grammers` to choose a deletion protocol independently of writes and reads.
+`mtproto` to choose a deletion protocol independently of writes and reads.
 Both protocols must verify the same bot and chat. If a protocol needed only
 for deletion is unavailable, `serve` warns and blocks affected jobs.
 `doctor` exits with an error. Required read and write protocols must verify
@@ -776,7 +776,7 @@ before the server starts.
 
 The [Bot API deletion window](https://core.telegram.org/bots/api#deletemessage)
 ends at 48 hours. Jobs with an unknown message date go to Telegram for a
-decision. With `grammers`, the bot may attempt
+decision. With `MTProto`, the bot may attempt
 [MTProto deletion](https://core.telegram.org/method/channels.deleteMessages)
 of older messages. Telegram decides whether to allow it. Message deletion
 provides no guarantee of physical erasure. The worker leaves the local
@@ -823,7 +823,7 @@ tg2s3 gc --limit 100
 - `gc` without a subcommand or `--dry-run` is live. It performs normal startup
   recovery and may delete remote messages. It reports completed, retried,
   blocked and skipped work, expired uploads and receipts, and newly queued stale blocks.
-  `gc.limit` sets separate budgets for maintenance and remote work. The
+  `lifecycle.limit` sets separate budgets for maintenance and remote work. The
   background worker continues full maintenance batches without waiting a full
   interval. It also wakes when references are released or retries are due.
 
@@ -845,7 +845,7 @@ tg2s3 pack retry --id 123
   The error identifies one blocked pack. For new failures, `pack flush`
   and `inspect --packs` include the upstream status when available, such as
   `request_rejected/403` for the Bot API or
-  `request_rejected/400/FILE_PART_INVALID` for grammers.
+  `request_rejected/400/FILE_PART_INVALID` for MTProto.
   `serve` automatically resumes eligible jobs after a cooldown.
 - For `failed`, fix the reported cause, then run `pack retry --id ID`.
   This offline command requeues one pack. Run `pack flush` or start `serve`

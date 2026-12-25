@@ -67,8 +67,8 @@ pub struct Engine {
 impl Engine {
     pub(crate) fn new(config: Config, db: Db, stores: Stores, retained_spool_bytes: u64) -> Self {
         let limits = Arc::new(TransferLimits::new(&config, retained_spool_bytes));
-        let upload_slots = Arc::new(Semaphore::new(config.upload_concurrency));
-        let send_slots = Arc::new(Semaphore::new(config.upload_concurrency));
+        let upload_slots = Arc::new(Semaphore::new(config.max_concurrent_uploads));
+        let send_slots = Arc::new(Semaphore::new(config.max_concurrent_uploads));
         Self {
             db,
             stores: Arc::new(stores),

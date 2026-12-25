@@ -277,19 +277,21 @@ async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<(
     let config = Config::parse(
         &format!(
             r#"
-        limits.max_active_transfers = 1
-        limits.download_concurrency = 1
-        limits.limit_wait_secs = 0
+        transfer.max_concurrent_transfers = 1
+        transfer.max_concurrent_downloads = 1
+        transfer.max_wait_secs = 0
         [telegram]
         bot_token = "test"
         chat_id = -100
-        api_url = "http://{source}"
-        chunk_size = 2
+        document_size = 2
+        [telegram.bot_api]
+        endpoint = "http://{source}"
         [buckets.source]
         [buckets.images.telegram]
         chat_id = -200
-        api_url = "http://{target}"
-        chunk_size = 3
+        document_size = 3
+        [buckets.images.telegram.bot_api]
+        endpoint = "http://{target}"
     "#
         ),
         dir.path(),
@@ -371,12 +373,13 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         [telegram]
         bot_token = "token"
         chat_id = -100
-        api_url = "http://{address}"
-        chunk_size = 8
-        [limits]
-        upload_concurrency = 2
-        download_concurrency = 2
-        max_spool_bytes = 64
+        document_size = 8
+        [telegram.bot_api]
+        endpoint = "http://{address}"
+        [transfer]
+        max_concurrent_uploads = 2
+        max_concurrent_downloads = 2
+        upload_spool_limit = 64
     "#
         ),
         directory.path(),

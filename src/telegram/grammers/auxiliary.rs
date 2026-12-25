@@ -166,8 +166,8 @@ impl AuxiliaryPool {
             login: Arc::new(login),
             reads,
             dir: config.auxiliary_dir(),
-            limit: config.grammers_auxiliary_sessions,
-            timeout: Duration::from_secs(config.timeout_secs),
+            limit: config.mtproto_auxiliary_sessions,
+            timeout: Duration::from_secs(config.request_timeout_secs),
             state: Mutex::new(State::new(main)),
         })
     }

@@ -84,10 +84,10 @@ pub(crate) async fn upload<T: UploadTarget>(
     let spool = expected_length.is_none()
         && context.store.client.active_backend() == TelegramBackend::BotApi;
     let concurrency = if spool {
-        (config.max_spool_bytes / context.store.chunk_size as u64)
-            .clamp(1, config.upload_concurrency as u64) as usize
+        (config.upload_spool_limit / context.store.document_size as u64)
+            .clamp(1, config.max_concurrent_uploads as u64) as usize
     } else {
-        config.upload_concurrency
+        config.max_concurrent_uploads
     };
 
     // A known-length part can wait for pack space before polling its body.
@@ -99,7 +99,7 @@ pub(crate) async fn upload<T: UploadTarget>(
         }
         let offset = input.position;
         let size = block_size(
-            context.store.chunk_size,
+            context.store.document_size,
             offset,
             expected_length.unwrap_or(config.max_object_size),
         )?;
@@ -232,8 +232,8 @@ impl InFlight {
     }
 }
 
-fn block_size(chunk_size: usize, offset: i64, total: i64) -> Result<u64> {
-    if chunk_size == 0 {
+fn block_size(document_size: usize, offset: i64, total: i64) -> Result<u64> {
+    if document_size == 0 {
         anyhow::bail!("chunk size must be greater than zero");
     }
     let remaining = total
@@ -242,5 +242,5 @@ fn block_size(chunk_size: usize, offset: i64, total: i64) -> Result<u64> {
     if remaining <= 0 {
         anyhow::bail!("object storage layout is invalid");
     }
-    Ok((remaining as u64).min(chunk_size as u64))
+    Ok((remaining as u64).min(document_size as u64))
 }

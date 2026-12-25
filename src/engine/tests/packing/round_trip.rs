@@ -157,7 +157,7 @@ async fn one_upload_slot_handles_an_unaligned_chunk_then_an_aligned_eof() -> Res
     tg.resume.notify_one();
     let slots = engine.upload_slots.clone();
     let _busy = slots
-        .acquire_many(engine.config.upload_concurrency as u32 - 1)
+        .acquire_many(engine.config.max_concurrent_uploads as u32 - 1)
         .await?;
     let data = Bytes::from(
         (0..(chunk + 2 * SEGMENT))

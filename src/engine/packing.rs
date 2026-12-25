@@ -11,7 +11,7 @@ impl Engine {
             stores: self.stores.clone(),
             slots: self.upload_slots.clone(),
             send_slots: self.send_slots.clone(),
-            concurrency: self.config.upload_concurrency,
+            concurrency: self.config.max_concurrent_uploads,
         }
     }
 

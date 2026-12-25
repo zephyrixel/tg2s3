@@ -215,7 +215,7 @@ mod tests {
             transport::Transport,
         };
         let config = crate::config::Config::parse(
-            "telegram.bot_token='1:test'\n[telegram.grammers]\napi_id=1\napi_hash='test'\nmedia_connections=6",
+            "telegram.bot_token='1:test'\n[telegram.mtproto]\napi_id=1\napi_hash='test'\nmedia_connections=6",
             dir.path(),
         )?.telegram;
         let primary = Authorized {

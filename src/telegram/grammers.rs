@@ -37,12 +37,12 @@ pub struct GrammersClient {
 impl GrammersClient {
     pub async fn connect(config: &TelegramConfig) -> Result<Self> {
         let login = Login::new(config)?;
-        let timeout = Duration::from_secs(config.timeout_secs);
+        let timeout = Duration::from_secs(config.request_timeout_secs);
         let reads = Arc::new(Reads::new(
             timeout,
-            Duration::from_secs(config.grammers_max_flood_wait_secs),
+            Duration::from_secs(config.mtproto_max_flood_wait_secs),
         ));
-        let primary = login.open(&config.grammers_session_path, None).await?;
+        let primary = login.open(&config.mtproto_session_file, None).await?;
         let peer = resolve_storage_peer(&primary.client, config, &reads).await?;
         let transport = Arc::new(Transport::new(config, &primary, login, reads.clone()));
         let origin = Telegram::new(primary.transfer.clone(), peer, transport.clone());
@@ -236,12 +236,12 @@ async fn resolve_storage_peer(
     config: &TelegramConfig,
     reads: &Reads,
 ) -> Result<PeerRef> {
-    let peer = if let Some(username) = &config.grammers_chat_username {
+    let peer = if let Some(username) = &config.mtproto_channel_username {
         reads
             .call("resolveUsername", || client.resolve_username(username))
             .await?
             .ok_or_else(|| anyhow!("grammers storage username was not found"))?
-    } else if let Some(access_hash) = config.grammers_chat_access_hash {
+    } else if let Some(access_hash) = config.mtproto_channel_access_hash {
         let peer_id = PeerId::from_bot_api_dialog_id(config.chat_id)
             .ok_or_else(|| anyhow!("invalid Telegram Bot API chat ID"))?;
         let channel_id = peer_id

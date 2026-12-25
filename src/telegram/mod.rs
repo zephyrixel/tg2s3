@@ -111,7 +111,7 @@ impl TelegramClient {
                 Ok(check)
             }
             TelegramBackend::Grammers => {
-                config.require_grammers()?;
+                config.require_mtproto()?;
                 let client = grammers::GrammersClient::connect(config).await?;
                 let check = client.verify().await?;
                 check_identity(&check)?;

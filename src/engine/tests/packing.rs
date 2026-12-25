@@ -159,17 +159,17 @@ async fn streamed_engine(dir: &tempfile::TempDir) -> Result<(Engine, Arc<Streame
 
 async fn streamed_engine_with(
     dir: &tempfile::TempDir,
-    chunk_size: u64,
+    document_size: u64,
     idle: u64,
 ) -> Result<(Engine, Arc<Streamed>)> {
     let config = Config::parse(
         &format!(
-            "limits.max_spool_bytes=0
+            "transfer.upload_spool_limit=0
             s3.allow_anonymous=true
             [telegram]
             chat_id=-100
-            backend='grammers'
-            chunk_size={chunk_size}
+            backend='mtproto'
+            document_size={document_size}
             [packing]
             enabled=true
             idle_secs={idle}
@@ -439,7 +439,7 @@ async fn bot_config(dir: &tempfile::TempDir, setting: &str) -> Result<(Config, M
             r#"
             telegram.chat_id = -100
             telegram.bot_token = "fixture"
-            telegram.api_url = "http://{address}"
+            telegram.bot_api.endpoint = "http://{address}"
             buckets.bucket.packing = true
             {setting}
         "#
@@ -454,7 +454,7 @@ async fn multipart_splits_only_its_own_tail_and_releases_it_on_completion() -> R
     use crate::model::{CompletionRequest, RequestedPart};
 
     let dir = tempdir()?;
-    let (config, _) = bot_config(&dir, "telegram.chunk_size = 8").await?;
+    let (config, _) = bot_config(&dir, "telegram.document_size = 8").await?;
     let engine = crate::bootstrap::prepare(config).await?;
     let start = async |key: &str| {
         engine
@@ -586,7 +586,7 @@ async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> R
     let dir = tempdir()?;
     let (config, tg) = bot_config(
         &dir,
-        "packing.max_pending_bytes = 6\nlimits.limit_wait_secs = 0",
+        "packing.max_pending_bytes = 6\ntransfer.max_wait_secs = 0",
     )
     .await?;
     let engine = crate::bootstrap::prepare(config.clone()).await?;

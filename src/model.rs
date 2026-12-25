@@ -57,9 +57,9 @@ impl std::str::FromStr for TelegramBackend {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "bot_api" | "bot-api" => Ok(Self::BotApi),
+            "bot_api" => Ok(Self::BotApi),
             "grammers" | "mtproto" => Ok(Self::Grammers),
-            _ => Err("expected bot_api or grammers"),
+            _ => Err("expected bot_api or mtproto"),
         }
     }
 }
