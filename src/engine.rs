@@ -20,6 +20,7 @@ pub use gc::GcReport;
 mod multipart;
 mod object;
 mod packing;
+mod tagging;
 #[cfg(test)]
 mod tests;
 mod transfer;

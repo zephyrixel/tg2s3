@@ -38,6 +38,14 @@ response descriptions can contain credentials and are omitted.
 
 ## Database migrations
 
+### Upgrading to bucket and object tags
+
+Back up the catalog and data directory before upgrading. Startup adds
+`bucket_tags`, `object_tags` and a persistent owner ID. Existing objects and
+in-flight uploads start without tags. No TOML change or Telegram data
+transfer is required. If upgrading from a pre-versioning release, also
+follow the steps below.
+
 ### Upgrading to object versioning
 
 Stop the service and back up the database and local data directory together.

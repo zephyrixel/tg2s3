@@ -2,7 +2,7 @@
 
 本文记录当前源码的进展与后续计划。已支持的接口以 [S3 兼容性说明](s3.md#compatibility) 为准。版本控制的表结构、事务、接口和验收场景见[版本控制设计](versioning.zh-CN.md)。
 
-**首要目标是恢复误覆盖、误删除的对象。** 第一轮已实现单桶版本控制，以及恢复所需的探测、列举、复制和权限检查。升级不自动启用版本控制，不自动清理历史。第一轮之后完善客户端兼容性，再开放可能永久删除数据的生命周期规则。
+**首要目标是恢复误覆盖、误删除的对象。** 第一轮已实现单桶版本控制，以及恢复所需的探测、列举、复制和权限检查。升级不自动启用版本控制，不自动清理历史。第二轮已补齐分页列桶、统一的 Owner 和桶及版本标签。后续先完善访问控制，再开放可能永久删除数据的生命周期规则。
 
 ## 已完成的基础工作
 
@@ -29,14 +29,28 @@
 4. 单独验证管理员移除最新标记的恢复路径。连续两个标记要依次移除，才会重新露出 C。暂停后写入和删除只替换 `null` 位置，重新启用后继续生成编号版本。
 5. 重启后重复查询。清空当前可见对象仍不能删除含历史记录的桶。管理员清除所有版本、标记和在途上传后，可删除并重建空桶。
 
-## P0 后续 · 客户端接入
+## P0 第二轮 · 列表和标签（已实现）
 
-各项复用第一轮的身份、选版、事务和响应处理。优先用实际客户端的请求固定行为。客户端探测只报告已实现的能力。
+| 次序 | 交付内容 | 验证入口 |
+| --- | --- | --- |
+| 6 | [ListBuckets](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html) 先限定密钥范围，再按前缀、区域和桶名分页。ListObjects 和版本列表返回同一个 Owner，ListObjectsV2 支持 FetchOwner | [跨密钥续页、桶增删、区域过滤和 Owner](../src/engine/tests/signed/listing.rs) |
+| 7 | 桶和对象支持 Get/Put/Delete Tagging。对象标签按版本保存，修改不创建版本，也不访问 Telegram。上传、分片完成和复制与标签一起提交 | [版本标签、删除标记、非法请求和复制指令](../src/engine/tests/signed/tagging.rs)、[失败回滚](../src/db/tests/versioning.rs)、[换路由和重启](../src/engine/tests/routing.rs) |
+
+### 客户端验证
+
+以下操作在 SQLite 和 PostgreSQL 上分别验证。使用真实客户端和本地模拟的 Telegram Bot API。先用上一版创建桶、对象和未完成上传，再升级并重启。已有对象和上传的标签集为空，Owner 在重启前后保持一致。
+
+| 客户端 | 最小验证操作与结果 |
+| --- | --- |
+| AWS CLI 1.42.72 | `s3api list-buckets --prefix photos --max-buckets 1 --no-paginate` 返回下一页令牌。按 [README 示例](../README.zh-CN.md#5-给指定版本添加标签)写入、读取，再用 `delete-object-tagging` 清空指定版本的标签 |
+| boto3 1.40.72 | `get_paginator('list_buckets').paginate(Prefix='photos', BucketRegion='us-east-1', PaginationConfig={'PageSize': 1})` 按名称遍历。验证历史版本复制、分片跨重启完成及预签名标签读取 |
+| rclone 1.76.1 | `--s3-provider Other --s3-no-check-bucket`，不设置 `--s3-acl`。验证 `lsd`、`lsf -R`、`copyto`、`cat` 和 `deletefile`。1.60.1 强制发送 `x-amz-acl: private`，上传返回 501 |
+| Cloudreve 4.20.0 | S3 存储策略启用路径样式，使用桶级密钥设置 CORS。导入 `public/` 前缀触发 ListObjects V1，核对导入的文件名和大小 |
+
+## P0 后续 · 客户端接入
 
 | 次序 | 改动及依赖 | 可验收的结果 |
 | --- | --- | --- |
-| 6 | [ListBuckets](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html) 支持前缀、区域、页大小和续页令牌。统一 ListObjects 和版本列表的 Owner，支持 ListObjectsV2 的 FetchOwner | 先限定凭据可见范围，再过滤和分页。另一把密钥复用令牌不能扩大可见范围。令牌不依赖可变的桶总数。Owner 不含机器人、聊天或密钥信息 |
-| 7 | 桶、对象的 Get/Put/Delete Tagging。对象标签按版本行 ID 保存，上传时的标签随发布提交，分片在发起时保存。COPY 支持 COPY 与 REPLACE 标签指令 | 修改标签不发新版本，不写 Telegram。不同版本互不影响。校验重复键、编码及[每个对象最多 10 个标签](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html)。删除标记不能附加标签 |
 | 8 | 明确单一所有者、ACL 和 Public Access Block 的范围。先支持可真实执行的私有访问语义，分别评估 rclone 的 `private` 和 [Bucket owner enforced](https://docs.aws.amazon.com/AmazonS3/latest/userguide/acl-overview.html) 行为 | 不可兑现的授权明确拒绝。阻止公开访问时，覆盖 TOML 公开前缀、匿名请求及后续策略路径。签名访问仍按凭据授权。未支持的配置不能返回伪成功 |
 | 9 | [预签名表单直传](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html)。核对 `s3s` 的 POST 支持，复用现有上传管线、版本发布、标签与访问限制 | 对签名、有效期、桶、键前缀、表单字段和实际大小逐一验证。测试 CORS、成功状态、重定向、超限和中断清理。失败不发布版本，文件不整份进内存 |
 

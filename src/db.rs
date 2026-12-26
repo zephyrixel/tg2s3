@@ -25,6 +25,7 @@ mod read;
 mod recovery;
 mod storage;
 mod support;
+mod tagging;
 #[cfg(test)]
 mod tests;
 mod version;
@@ -64,6 +65,7 @@ pub struct CatalogStats {
 #[derive(Clone)]
 pub struct Db {
     catalog: Arc<Catalog>,
+    pub(crate) owner_id: Arc<str>,
     reads: Arc<read::ReadLeases>,
     uploads: Arc<expiry::UploadLeases>,
     gc_ready: Arc<Notify>,
@@ -82,6 +84,9 @@ impl Db {
 
     async fn start(database: &Database, data_dir: &Path, enabled: bool) -> Result<Self> {
         let catalog = Catalog::open(database, Mode::Serve).await?;
+        let owner_id = sqlx::query_scalar::<_, String>("SELECT owner_id FROM catalog_identity")
+            .fetch_one(&catalog.pool)
+            .await?;
         let pack_dir = catalog.pack_dir(data_dir).await?;
         // No prior sender survived acquiring the exclusive catalog lock.
         sqlx::query(
@@ -98,6 +103,7 @@ impl Db {
         .await?;
         let db = Self {
             catalog: Arc::new(catalog),
+            owner_id: owner_id.into(),
             reads: Arc::default(),
             uploads: Arc::default(),
             gc_ready: Arc::default(),

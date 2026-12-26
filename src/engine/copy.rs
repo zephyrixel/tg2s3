@@ -1,7 +1,7 @@
 use super::Engine;
 use crate::checksum::Checksums;
 use crate::limits::check_size;
-use crate::model::{ObjectCondition, ObjectHead, ObjectKey, ObjectMetadata, PartRecord, VersionId};
+use crate::model::{ObjectCondition, ObjectHead, ObjectKey, PartRecord, UploadMetadata, VersionId};
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
@@ -14,7 +14,7 @@ impl Engine {
         (origin, source): (ObjectKey<'_>, &ObjectHead),
         bucket: &str,
         key: &str,
-        mut metadata: ObjectMetadata,
+        mut metadata: UploadMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectHead> {
         let destination = self.stores.for_bucket(bucket)?;
@@ -26,7 +26,7 @@ impl Engine {
         {
             return self
                 .db
-                .copy_object(source, origin.version, bucket, key, &metadata, condition)
+                .copy_object(source, origin.version, bucket, key, metadata, condition)
                 .await;
         }
         check_size(Some(source.size), self.config.max_object_size)?;
@@ -44,11 +44,13 @@ impl Engine {
         let mut body = self.copy_input(read);
         body.checksums.prepare(algorithm)?;
         // A physical copy writes a new single-part representation.
-        metadata.part_count = None;
+        metadata.object.part_count = None;
+        let tag_count = metadata.tags.len() as i32;
         let object = self
             .put_admitted(bucket, key, body, metadata, condition)
             .await?;
         Ok(ObjectHead {
+            tag_count,
             id: object.id,
             generation: object.generation,
             version_id: object.version_id,

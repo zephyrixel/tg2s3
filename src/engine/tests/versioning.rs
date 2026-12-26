@@ -111,7 +111,10 @@ async fn version_ownership(url: Option<url::Url>) -> Result<()> {
             (origin, &source),
             "photos",
             "file",
-            source.metadata.clone(),
+            UploadMetadata {
+                object: source.metadata.clone(),
+                ..Default::default()
+            },
             &Default::default(),
         )
         .await?;
@@ -191,14 +194,28 @@ async fn versioned_packs(url: Option<url::Url>) -> Result<()> {
     let b = put(b"beta").await?;
     assert_eq!(a.blocks[0].id, b.blocks[0].id);
     let origin = exact(a.version_id.unwrap());
-    let source = engine.head_object(origin, None).await?;
+    let labels = [("status".into(), "draft".into())].into();
+    engine.set_object_tags(origin, &labels).await?;
+    let (source, tags) = engine.tagged_object(origin).await?;
+    assert_eq!(tags, labels);
+    assert_eq!(
+        engine
+            .head_object(exact(b.version_id.unwrap()), None)
+            .await?
+            .tag_count,
+        0
+    );
     engine.create_bucket("archive").await?;
     engine
         .copy_object(
             (origin, &source),
             "archive",
             "file",
-            source.metadata.clone(),
+            UploadMetadata {
+                object: source.metadata.clone(),
+                tags,
+                ..Default::default()
+            },
             &Default::default(),
         )
         .await?;
@@ -214,6 +231,13 @@ async fn versioned_packs(url: Option<url::Url>) -> Result<()> {
         if flush {
             engine.flush_packs().await?;
         }
+        assert_eq!(
+            engine
+                .tagged_object(ObjectKey::current("archive", "file"))
+                .await?
+                .1,
+            labels
+        );
         let read = engine
             .open_read(ObjectKey::current("archive", "file"), None, |h| {
                 Ok(0..h.size)

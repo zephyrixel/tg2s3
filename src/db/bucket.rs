@@ -1,4 +1,4 @@
-use crate::model::{BucketRecord, CorsConfiguration, Versioning};
+use crate::model::{BucketRecord, CorsConfiguration, Versioning, key_successor};
 use crate::request_error::RequestError;
 use anyhow::{Context, Result, ensure};
 use sqlx::{Any, Row, Transaction};
@@ -98,13 +98,42 @@ impl Db {
         Ok(exists != 0)
     }
 
-    pub async fn list_buckets(&self, scope: Option<&str>) -> Result<Vec<BucketRecord>> {
-        let query = match scope {
-            Some(name) => {
-                sqlx::query_as("SELECT name, created_at FROM buckets WHERE name = $1").bind(name)
+    pub(crate) async fn list_buckets(
+        &self,
+        scope: Option<&str>,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<BucketRecord>> {
+        if let Some(name) = scope {
+            if !name.starts_with(prefix) || name <= after {
+                return Ok(Vec::new());
             }
-            None => sqlx::query_as("SELECT name, created_at FROM buckets ORDER BY name"),
+            return Ok(
+                sqlx::query_as("SELECT name, created_at FROM buckets WHERE name=$1")
+                    .bind(name)
+                    .fetch_all(&self.catalog.pool)
+                    .await?,
+            );
+        }
+        let (comparison, lower) = if after < prefix {
+            (">=", prefix)
+        } else {
+            (">", after)
         };
+        let upper = key_successor(prefix);
+        let end = if upper.is_some() {
+            " AND name < $3"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT name, created_at FROM buckets WHERE name {comparison} $1{end} ORDER BY name LIMIT $2"
+        );
+        let mut query = sqlx::query_as(&sql).bind(lower).bind(limit as i64);
+        if let Some(upper) = upper {
+            query = query.bind(upper);
+        }
         Ok(query.fetch_all(&self.catalog.pool).await?)
     }
 

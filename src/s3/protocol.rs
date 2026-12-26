@@ -1,7 +1,7 @@
 use super::access::{Policy, PublicHost};
 use super::{
     Engine, Query, Response, S3Request, S3Response, access, attributes, body, bucket, cors,
-    empty_response, list, multipart, object, read, readyz, response, versions,
+    empty_response, list, multipart, object, read, readyz, response, tagging, versions,
 };
 use anyhow::Result;
 use axum::body::Body;
@@ -42,6 +42,9 @@ operations! {
     get_bucket_versioning(GetBucketVersioningInput) -> GetBucketVersioningOutput = bucket::get_versioning;
     put_bucket_versioning(PutBucketVersioningInput) -> PutBucketVersioningOutput = bucket::put_versioning;
     get_bucket_location(GetBucketLocationInput) -> GetBucketLocationOutput = bucket::location;
+    get_bucket_tagging(GetBucketTaggingInput) -> GetBucketTaggingOutput = tagging::get_bucket;
+    put_bucket_tagging(PutBucketTaggingInput) -> PutBucketTaggingOutput = tagging::put_bucket;
+    delete_bucket_tagging(DeleteBucketTaggingInput) -> DeleteBucketTaggingOutput = tagging::delete_bucket;
     get_bucket_cors(GetBucketCorsInput) -> GetBucketCorsOutput = cors::get;
     put_bucket_cors(PutBucketCorsInput) -> PutBucketCorsOutput = cors::put;
     delete_bucket_cors(DeleteBucketCorsInput) -> DeleteBucketCorsOutput = cors::delete;
@@ -50,6 +53,9 @@ operations! {
     get_object(GetObjectInput) -> GetObjectOutput = read::get;
     head_object(HeadObjectInput) -> HeadObjectOutput = read::head;
     get_object_attributes(GetObjectAttributesInput) -> GetObjectAttributesOutput = attributes::get;
+    get_object_tagging(GetObjectTaggingInput) -> GetObjectTaggingOutput = tagging::get_object;
+    put_object_tagging(PutObjectTaggingInput) -> PutObjectTaggingOutput = tagging::put_object;
+    delete_object_tagging(DeleteObjectTaggingInput) -> DeleteObjectTaggingOutput = tagging::delete_object;
     put_object(PutObjectInput) -> PutObjectOutput = object::put;
     delete_object(DeleteObjectInput) -> DeleteObjectOutput = object::delete;
     delete_objects(DeleteObjectsInput) -> DeleteObjectsOutput = object::multi_delete;

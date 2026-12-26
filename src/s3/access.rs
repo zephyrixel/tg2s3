@@ -114,7 +114,12 @@ fn validate(cx: &S3AccessContext<'_>, query: &Query) -> Result<()> {
     for (name, value) in query {
         if matches!(
             name.as_str(),
-            "versionId" | "versions" | "versioning" | "version-id-marker" | "key-marker"
+            "tagging"
+                | "versionId"
+                | "versions"
+                | "versioning"
+                | "version-id-marker"
+                | "key-marker"
         ) {
             ensure!(selectors.insert(name), RequestError::InvalidArgument);
             match name.as_str() {
@@ -123,11 +128,29 @@ fn validate(cx: &S3AccessContext<'_>, query: &Query) -> Result<()> {
                     ensure!(
                         matches!(
                             op,
-                            "GetObject" | "HeadObject" | "GetObjectAttributes" | "DeleteObject"
+                            "GetObject"
+                                | "HeadObject"
+                                | "GetObjectAttributes"
+                                | "DeleteObject"
+                                | "GetObjectTagging"
+                                | "PutObjectTagging"
+                                | "DeleteObjectTagging"
                         ),
                         RequestError::InvalidRequest
                     );
                 }
+                "tagging" => ensure!(
+                    matches!(
+                        op,
+                        "GetObjectTagging"
+                            | "PutObjectTagging"
+                            | "DeleteObjectTagging"
+                            | "GetBucketTagging"
+                            | "PutBucketTagging"
+                            | "DeleteBucketTagging"
+                    ) && value.is_empty(),
+                    RequestError::InvalidRequest
+                ),
                 "versioning" => ensure!(
                     matches!(op, "GetBucketVersioning" | "PutBucketVersioning") && value.is_empty(),
                     RequestError::InvalidRequest
@@ -197,6 +220,9 @@ fn validate(cx: &S3AccessContext<'_>, query: &Query) -> Result<()> {
         );
     }
     if headers.contains_key("x-amz-copy-source") && !matches!(op, "CopyObject" | "UploadPartCopy")
+        || headers::single(headers, "x-amz-tagging")?.is_some()
+            && !matches!(op, "PutObject" | "CreateMultipartUpload" | "CopyObject")
+        || headers::single(headers, "x-amz-tagging-directive")?.is_some() && op != "CopyObject"
         || headers.contains_key("x-amz-copy-source-range") && op != "UploadPartCopy"
         || headers.contains_key("x-amz-checksum-algorithm")
             && !matches!(

@@ -20,6 +20,7 @@ mod object;
 mod protocol;
 mod read;
 mod response;
+mod tagging;
 #[cfg(test)]
 mod tests;
 mod versions;

@@ -9,6 +9,7 @@
 tg2s3 把 Telegram 私有超级群组或频道变成兼容 S3 的对象存储。它以单个 Rust 进程运行，将对象拆分成文件发送到 Telegram，并在[目录数据库](docs/configuration.md#catalog-database)中记录对象键与消息的对应关系。默认使用 SQLite，也可[切换到 PostgreSQL](#数据库配置)。
 
 - 直接使用现有 S3 客户端，支持 SigV4 签名、预签名 URL、分片上传和按字节范围读取。
+- [保留对象历史版本](#4-开启版本控制并恢复误删对象)，为桶或[指定版本添加标签](#5-给指定版本添加标签)。
 - 为每个存储桶单独配置访问密钥、公开可读的对象前缀和 Telegram 存储位置。
 - 默认使用 Bot API。需要发送更大的文件或流式读取时，可切换到 MTProto。
 - 可选用[小文件打包](docs/transfers.md#upload-packing)，减少发送到 Telegram 的消息数量。
@@ -42,7 +43,7 @@ chmod 600 config.toml
 
 ### 2. 启动网关
 
-Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。使用版本控制、新版数据库配置或命名存储路由时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
+Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。使用版本控制、标签、分页列桶、新版数据库配置或命名存储路由时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
 
 在 Linux 上，使用 `acl` 软件包提供的 `setfacl` 授予容器用户读取配置文件的权限。使用 Docker Desktop 时，请通过宿主机的文件共享设置授权，跳过下面以 `uid=` 和 `setfacl` 开头的两行。
 
@@ -90,6 +91,19 @@ aws --profile tg2s3 --endpoint-url "$endpoint" s3api copy-object \
 ```
 
 桶级密钥可以读取和复制历史版本。只有全局密钥能改变版本状态或指定版本永久删除。历史不会自动过期。**暂停后，普通写入和删除仍会永久替换 `null` 版。** 升级前请停服备份数据库和数据目录。详见[版本语义、权限与升级说明](docs/versioning.zh-CN.md)。
+
+### 5. 给指定版本添加标签
+
+用同一套凭据可以[分页列桶](docs/s3.md#listing-buckets-and-owners)、管理桶标签，或给某个数据版本添加标签。以下命令会替换 `hello.txt` 原始版本（`null`）的全部标签。省略 `--version-id` 则操作当前版本。
+
+```sh
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api put-object-tagging \
+  --bucket assets --key hello.txt --version-id null --tagging 'TagSet=[{Key=stage,Value=review}]'
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api get-object-tagging \
+  --bucket assets --key hello.txt --version-id null
+```
+
+修改标签不创建版本，也不重新上传文件。每个桶最多 50 个标签，每个对象版本最多 10 个。复制恢复默认继承源版本的标签。详见[上传和复制时的标签规则](docs/s3.md#bucket-and-object-tags)。
 
 ## 存储路由
 

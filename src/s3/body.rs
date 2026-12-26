@@ -135,8 +135,12 @@ pub(super) async fn prepare(
     {
         bail!(RequestError::NotImplemented);
     }
+    let tagging = parts.method == Method::PUT && query.iter().any(|(name, _)| name == "tagging");
     if !matches!(parts.method, Method::PUT | Method::POST | Method::DELETE)
-        || (parts.method == Method::PUT && object && !headers.contains_key("x-amz-copy-source"))
+        || (parts.method == Method::PUT
+            && object
+            && !headers.contains_key("x-amz-copy-source")
+            && !tagging)
     {
         return Ok(body);
     }
@@ -161,7 +165,9 @@ pub(super) async fn prepare(
         .await
         .map_err(|_| RequestError::InvalidRequest)?;
     checks.verify_bytes(&bytes)?;
-    if parts.method == Method::PUT && query.iter().any(|(name, _)| name == "versioning") {
+    if tagging {
+        super::tagging::validate_xml(&bytes)?;
+    } else if parts.method == Method::PUT && query.iter().any(|(name, _)| name == "versioning") {
         validate_versioning_fields(&bytes)?;
     }
     Ok(Body::from(bytes))

@@ -1,7 +1,7 @@
 use super::bucket::Bucket;
 use super::version::{NewVersion, check_condition};
 use crate::model::{
-    ListingRecord, ObjectCondition, ObjectHead, ObjectMetadata, ObjectRecord, VersionId,
+    ListingRecord, ObjectCondition, ObjectHead, ObjectRecord, UploadMetadata, VersionId,
     VersionSelector, key_successor,
 };
 use crate::request_error::RequestError;
@@ -155,7 +155,7 @@ impl Db {
         selector: VersionSelector,
         bucket: &str,
         key: &str,
-        metadata: &ObjectMetadata,
+        mut metadata: UploadMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectHead> {
         let mut tx = self.catalog.write().await?;
@@ -174,9 +174,8 @@ impl Db {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(RequestError::PreconditionFailed)?;
-        let mut metadata = metadata.clone();
-        metadata.part_count = source.metadata.part_count;
-        metadata.checksum = source.metadata.checksum.clone();
+        metadata.object.part_count = source.metadata.part_count;
+        metadata.object.checksum = source.metadata.checksum.clone();
         let published = bucket
             .publish(
                 &mut tx,
@@ -220,10 +219,11 @@ impl Db {
         tx.commit().await?;
         self.released(published.released);
         Ok(ObjectHead {
+            tag_count: metadata.tags.len() as i32,
             id: object_id,
             generation: published.generation,
             version_id: published.version_id,
-            metadata,
+            metadata: metadata.object,
             modified_at: published.modified_at,
             ..source.clone()
         })

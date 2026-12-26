@@ -100,6 +100,7 @@ pub(super) async fn list(
                             s.content(
                                 "Version",
                                 &ObjectVersion {
+                                    owner: Some(super::bucket::owner(engine)),
                                     key,
                                     version_id,
                                     is_latest,
@@ -116,11 +117,11 @@ pub(super) async fn list(
                             s.content(
                                 "DeleteMarker",
                                 &DeleteMarkerEntry {
+                                    owner: Some(super::bucket::owner(engine)),
                                     key,
                                     version_id,
                                     is_latest,
                                     last_modified,
-                                    ..Default::default()
                                 },
                             )?;
                         }

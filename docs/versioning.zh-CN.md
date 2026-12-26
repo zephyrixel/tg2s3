@@ -2,7 +2,7 @@
 
 [返回 S3 兼容性规划](s3-roadmap.zh-CN.md) · [当前可用接口](s3.md#compatibility)
 
-本文说明 P0 第一轮的实现。服务采用单进程，支持 SQLite 和 PostgreSQL。版本控制只改变目录记录的发布、选择和保留方式。Telegram 仍负责存放数据块，无需为开启版本控制搬运已有数据。
+本文说明版本控制和按版本保存标签的实现。服务采用单进程，支持 SQLite 和 PostgreSQL。版本控制只改变目录记录的发布、选择和保留方式。Telegram 仍负责存放数据块，无需为开启版本控制搬运已有数据。
 
 ## 1. 开启与恢复
 
@@ -26,6 +26,7 @@
 | --- | --- | --- | --- |
 | 读取当前对象 | 允许 | 仅本桶 | 仅公开范围 |
 | 查询版本状态、列举和读取历史版本 | 允许 | 仅本桶 | 拒绝 |
+| 查询、替换或清空桶标签和数据版本标签 | 允许 | 仅本桶 | 拒绝 |
 | 上传、复制历史版进行恢复、普通删除 | 允许 | 仅本桶 | 拒绝 |
 | 显式指定版本永久删除，含标记和 `null` | 允许 | 拒绝 | 拒绝 |
 | 设置版本状态、删除已配置版本状态的空桶 | 允许 | 拒绝 | 拒绝 |
@@ -60,7 +61,9 @@
 | `object_parts`、`object_blocks` | 沿用指向 `objects.id` 的外键和块反向索引 | 转为历史只改一行。删除具体版本时才级联释放清单。标记没有块、分片、ETag 或标签，零字节数据仍是数据版 |
 | `multipart_uploads` | 按 `bucket_id` 关联，保留 `target_storage_id`。分片上传另存发起时的 `sort_order` | 目标固定，发布时复核桶状态。普通 PUT 的临时预留无需发起顺序 |
 | `multipart_receipts` | 按 `bucket_id` 关联，保存首次成功返回的版本号，允许 SQL NULL。保留现有指纹和有效期 | 重试按原始响应重放，即使该版后来已删除。不能把回执外键指向可被永久删除的版本 |
-| `bucket_cors` 和后续桶级设置 | 按 `bucket_id` 关联，随桶删除。后续对象标签计划按 `objects.id` 关联 | 同名桶重建不会继承旧设置。后续标签更新也将保留版本标识 |
+| `catalog_identity` | 单行保存随机生成的 `owner_id`。PostgreSQL 另有独立的 `pack_id` | 更换密钥或切换存储时所有者不变。响应只返回 Owner ID |
+| `bucket_cors`、`bucket_tags` | 按 `bucket_id` 关联，随桶删除。标签主键为 `(bucket_id, key)` | 同名桶重建不会继承旧设置 |
+| `object_tags` | 主键为 `(object_id, key)`，外键指向 `objects.id`，随版本删除 | 标签与数据块独立。修改标签不改变版本号、ETag 或修改时间 |
 | `local_packs` | 使用可空的 `bucket_id`，删桶后解除关联。选择可追加包时同时匹配桶 ID、上传通道、存储和协议 | 同名新桶不能向旧包追加。待发送文件与清理任务继续跟随原始块 |
 | 存储绑定、数据块、发送尝试、GC 队列 | 沿用现有主键和物理位置。存储绑定不随删桶删除 | 一个块可被不同版本、不同对象和打包内容共享。保持未知发送结果可追查 |
 
@@ -128,6 +131,8 @@ LIMIT $4;
 | --- | --- |
 | GET、[HEAD](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)、GetObjectAttributes | 返回选中版本对应的时间、ETag、校验和及分片。显式指定不存在的版本时 GET 返回 `NoSuchVersion`，当前键缺失时为 `NoSuchKey`。HEAD 保留状态和头，响应体为空 |
 | GET、HEAD 遇到[删除标记](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html) | 当前标记为 404，显式选择标记为 405 并带 Last-Modified。两者均带 `x-amz-delete-marker: true`。错误路径也要保留适用的版本头 |
+| Get/Put/DeleteObjectTagging | 使用与 GET 相同的选版规则和标记错误。替换整个标签集，省略版本号时在写事务内选中当前版 |
+| 上传和复制时的标签 | 分片发起时将标签保存在上传记录。发布时标签与版本一起提交，重试完成不会回写旧标签。复制默认继承所选版本的标签，`REPLACE` 独立于元数据指令，同键复用 `null` 行时也会清除旧标签 |
 | PUT、CopyObject、CompleteMultipartUpload | 返回实际发布的 `x-amz-version-id`。复制响应还要分别核对 `x-amz-copy-source-version-id`。分片完成重试重放首次响应 |
 | [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)、[UploadPartCopy](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html) | 从 `x-amz-copy-source` 选择源版本，分别校验源读和目标写权限。测试带编码问号和斜杠的键、源条件、Range、跨桶复制。分片复制遇到当前标记为 404，显式标记为 400 |
 | [DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)、DeleteObjects | 分别核对创建的标记、删除已有标记、删除指定数据版的响应。批删中被拒绝的指定版本项不得转为普通删除。区分未给版本、字面值 `null` 和缺失目标 |

@@ -3,8 +3,9 @@
 use super::Db;
 use super::bucket::Bucket;
 use super::support::now;
+use super::tagging::TagOwner;
 use crate::model::{
-    DeleteTarget, Deleted, ObjectCondition, ObjectMetadata, VersionId, VersionSelector, Versioning,
+    DeleteTarget, Deleted, ObjectCondition, UploadMetadata, VersionId, VersionSelector, Versioning,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, bail, ensure};
@@ -16,7 +17,7 @@ pub(super) struct NewVersion<'a> {
     pub created_at: i64,
     pub size: i64,
     pub etag: Option<&'a str>,
-    pub metadata: &'a ObjectMetadata,
+    pub metadata: &'a UploadMetadata,
     pub condition: &'a ObjectCondition,
     pub upload_order: Option<i64>,
     // A self-copy replacing the same null row must keep its source spans.
@@ -108,7 +109,7 @@ impl Bucket {
             Versioning::Suspended => Some(VersionId::Null),
             Versioning::Enabled => Some(VersionId::Numbered(generation)),
         };
-        let metadata = serde_json::to_string(write.metadata)?;
+        let metadata = serde_json::to_string(&write.metadata.object)?;
         let id = if let Some(id) = reuse {
             sqlx::query(
                 "UPDATE objects SET metadata_json=$2, created_at=$3, modified_at=$3,
@@ -143,6 +144,12 @@ impl Bucket {
             .fetch_one(&mut **tx)
             .await?
         };
+        if reuse.is_some() {
+            TagOwner::Object(id).clear(tx).await?;
+        }
+        TagOwner::Object(id)
+            .insert(tx, &write.metadata.tags)
+            .await?;
         Ok(Published {
             id,
             generation: generation.simple().to_string(),
@@ -163,7 +170,7 @@ impl Bucket {
                             created_at: now(),
                             size: 0,
                             etag: None,
-                            metadata: &ObjectMetadata::default(),
+                            metadata: &UploadMetadata::default(),
                             condition: &target.condition,
                             upload_order: None,
                             reuse_null: None,

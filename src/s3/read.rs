@@ -52,6 +52,7 @@ pub(super) async fn head(
         content_encoding: o.content_encoding,
         content_language: o.content_language,
         metadata: o.metadata,
+        tag_count: o.tag_count,
         parts_count: o.parts_count,
         checksum_type: o.checksum_type,
         checksum_crc32: o.checksum_crc32,
@@ -162,6 +163,9 @@ fn reply(
                 .unwrap_or_else(|| "application/octet-stream".into()),
         );
         output.metadata = Some(m.user.clone());
+        if head.tag_count > 0 && !matches!(access, Access::Public(_)) {
+            output.tag_count = Some(head.tag_count);
+        }
         if i.part_number.is_some() {
             output.parts_count = m.part_count.map(|n| n as i32);
         }

@@ -98,7 +98,7 @@ fn stored_part(row: &AnyRow) -> Result<StoredPart> {
     })
 }
 
-async fn head<'c>(
+pub(super) async fn head<'c>(
     connection: impl Executor<'c, Database = Any>,
     object: ObjectKey<'_>,
     part_number: Option<i32>,
@@ -110,6 +110,7 @@ async fn head<'c>(
     };
     let sql = format!(
         "SELECT o.id, o.generation, o.numbered, o.is_marker, b.versioning, o.size, o.etag, o.metadata_json, o.modified_at,
+                CAST((SELECT count(*) FROM object_tags WHERE object_id=o.id) AS INTEGER) AS tag_count,
                 p.part_number, p.byte_offset, p.size AS part_size, p.etag AS part_etag, p.checksum_json
          FROM buckets b LEFT JOIN objects o ON o.bucket_id=b.id AND o.object_key=$2 AND {predicate}
          LEFT JOIN object_parts p ON p.object_id=o.id AND p.part_number=$3
@@ -158,6 +159,7 @@ async fn head<'c>(
         Some(_) => return Err(RequestError::InvalidRange(size).into()),
     };
     Ok(ObjectHead {
+        tag_count: row.get("tag_count"),
         generation: hex::encode(generation),
         version_id,
         part,

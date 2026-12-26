@@ -93,6 +93,38 @@ async fn upgrade_and_rollback(config: Config, pg: bool) -> Result<()> {
     let key = ObjectKey::current(bucket, "k");
     let head = db.object_head(key, None).await?;
     assert_eq!(head.version_id, Some(VersionId::Null));
+    assert_eq!(head.tag_count, 0);
+    let original = [("state".into(), "draft".into())].into();
+    db.set_object_tags(key, &original).await?;
+    let reject_tag = if pg {
+        "ALTER TABLE object_tags ADD CONSTRAINT fail_tag CHECK (key<>'fail')"
+    } else {
+        "CREATE TRIGGER fail_tag BEFORE INSERT ON object_tags WHEN NEW.key='fail'
+          BEGIN SELECT RAISE(ABORT,'injected tag failure'); END"
+    };
+    sqlx::query(reject_tag).execute(db.pool()).await?;
+    let tags = [("fail".into(), "publish".into())].into();
+    assert!(db.set_object_tags(key, &tags).await.is_err());
+    // Failing after inserting the version must roll back both the new row
+    // and the change to the old version's current status.
+    assert!(
+        db.copy_object(
+            &head,
+            key.version,
+            bucket,
+            key.key,
+            UploadMetadata {
+                tags,
+                ..Default::default()
+            },
+            &Default::default()
+        )
+        .await
+        .is_err()
+    );
+    let (restored, tags) = db.tagged_object(key).await?;
+    assert_eq!(restored.generation, head.generation);
+    assert_eq!(tags, original);
     let failure = if pg {
         "ALTER TABLE objects ADD CONSTRAINT fail_write CHECK (object_key<>'fail')"
     } else {

@@ -1,7 +1,7 @@
 use super::object::validate_object_layout;
 use super::*;
 use crate::config::Config;
-use crate::model::{BlockRef, ObjectCondition, ObjectMetadata, ObjectRecord, TelegramBackend};
+use crate::model::{BlockRef, ObjectCondition, ObjectRecord, TelegramBackend, UploadMetadata};
 use anyhow::{Context, Result, anyhow};
 use axum::body::Body;
 use axum::extract::State;
@@ -224,7 +224,7 @@ fn validates_object_block_layout() {
         key: "key".to_string(),
         size: 3,
         etag: "etag".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: Default::default(),
         created_at: 0,
         modified_at: 0,
         blocks: vec![BlockRef {
@@ -323,10 +323,10 @@ async fn cross_store_copy(postgres: Option<url::Url>) -> Result<()> {
         config.database = crate::config::Database::Postgres(url);
     }
     let engine = crate::bootstrap::prepare(config).await?;
-    assert!(engine.list_buckets(None).await?.is_empty());
+    assert!(engine.list_buckets(None, "", "", 1).await?.is_empty());
     engine.create_bucket("source").await?;
     engine.create_bucket("images").await?;
-    let scoped = engine.list_buckets(Some("images")).await?;
+    let scoped = engine.list_buckets(Some("images"), "", "", 1).await?;
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].name, "images");
     let bytes = Bytes::from_static(b"photo");
@@ -465,7 +465,7 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
                     "bucket",
                     "streamed",
                     UploadInput::new(Box::pin(body_stream.map_err(anyhow::Error::from)), Some(8)),
-                    ObjectMetadata::default(),
+                    UploadMetadata::default(),
                     ObjectCondition::default(),
                 )
                 .await
@@ -486,7 +486,7 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
                 write_bytes(Bytes::from_static(b"unknown length body")),
                 None,
             ),
-            ObjectMetadata::default(),
+            UploadMetadata::default(),
             ObjectCondition::default(),
         )
         .await?;
@@ -505,7 +505,7 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
             "bucket",
             "file",
             source,
-            ObjectMetadata::default(),
+            UploadMetadata::default(),
             ObjectCondition::default(),
         )
         .await?;
@@ -623,8 +623,16 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
 
     // None of these operations may fall through to replacing or deleting
     // the current object, even when the versioned key is last in a batch.
+    assert_eq!(
+        client
+            .put(format!("{endpoint}?tagging"))
+            .body("<Tagging/>")
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     for request in [
-        client.put(format!("{endpoint}?tagging")).body("<Tagging/>"),
         client
             .put(format!("{endpoint}?unknown-write"))
             .body("unsafe"),
@@ -732,7 +740,7 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
                     "bucket",
                     "raced-create",
                     UploadInput::new(Box::pin(source), Some(5)),
-                    ObjectMetadata::default(),
+                    UploadMetadata::default(),
                     ObjectCondition {
                         if_none_match: Some(s3s::dto::ETagCondition::Any),
                         ..ObjectCondition::default()

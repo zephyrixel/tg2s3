@@ -22,8 +22,6 @@ pub(super) fn check_features(headers: &HeaderMap) -> Result<()> {
                 | "x-amz-if-match-last-modified-time"
                 | "x-amz-if-match-initiated-time"
                 | "x-amz-acl"
-                | "x-amz-tagging"
-                | "x-amz-tagging-directive"
                 | "x-amz-website-redirect-location"
                 | "x-amz-expected-bucket-owner"
                 | "x-amz-source-expected-bucket-owner"

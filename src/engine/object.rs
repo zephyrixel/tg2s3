@@ -2,7 +2,7 @@ use super::Engine;
 use crate::db::{Db, Put};
 use crate::engine::UploadInput;
 use crate::limits::check_size;
-use crate::model::{DeleteTarget, Deleted, ObjectCondition, ObjectMetadata, ObjectRecord};
+use crate::model::{DeleteTarget, Deleted, ObjectCondition, ObjectRecord, UploadMetadata};
 use crate::request_error::RequestError;
 use anyhow::Result;
 use uuid::Uuid;
@@ -39,7 +39,7 @@ impl Engine {
         bucket: &str,
         key: &str,
         mut body: UploadInput,
-        metadata: ObjectMetadata,
+        metadata: UploadMetadata,
         condition: ObjectCondition,
     ) -> Result<ObjectRecord> {
         body.checksums.prepare(None)?;
@@ -55,7 +55,7 @@ impl Engine {
         bucket: &str,
         key: &str,
         body: UploadInput,
-        metadata: ObjectMetadata,
+        metadata: UploadMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectRecord> {
         let destination = self.stores.for_bucket(bucket)?;

@@ -13,6 +13,8 @@ pub(crate) enum RequestError {
         explicit: bool,
     },
     NoSuchBucket,
+    NoSuchTagSet,
+    InvalidTag,
     NoSuchUpload,
     EntityTooLarge,
     /// Seconds until an upstream cooldown expires, if known.
@@ -47,6 +49,8 @@ impl RequestError {
             Self::DeleteMarker { explicit: true, .. } => Code::MethodNotAllowed,
             Self::NoSuchVersion => Code::NoSuchVersion,
             Self::NoSuchBucket => Code::NoSuchBucket,
+            Self::NoSuchTagSet => Code::NoSuchTagSet,
+            Self::InvalidTag => Code::InvalidTag,
             Self::NoSuchUpload => Code::NoSuchUpload,
             Self::EntityTooLarge => Code::EntityTooLarge,
             Self::SlowDown(_) => Code::SlowDown,

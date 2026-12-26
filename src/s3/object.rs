@@ -1,20 +1,27 @@
 use super::{
     Engine, Reply, RequestError, S3Request, S3Response, access, body, headers, metadata, read,
-    timestamp,
+    tagging, timestamp,
 };
-use crate::model::{DeleteTarget, ObjectCondition, ObjectKey as Key, VersionSelector};
+use crate::model::{
+    DeleteTarget, ObjectCondition, ObjectKey as Key, UploadMetadata, VersionSelector,
+};
 use anyhow::{Result, bail, ensure};
 use s3s::dto::*;
 
 pub(super) async fn put(engine: &Engine, req: S3Request<PutObjectInput>) -> Reply<PutObjectOutput> {
     let i = req.input;
+    let metadata = UploadMetadata {
+        object: metadata!(i),
+        tags: tagging::from_header(i.tagging.as_deref())?,
+        checksum_spec: None,
+    };
     let input = body::upload_input(&req.headers, i.body, i.content_length, req.trailing_headers)?;
     let object = engine
         .put_object(
             &i.bucket,
             &i.key,
             input,
-            metadata!(i),
+            metadata,
             ObjectCondition {
                 if_match: i.if_match,
                 if_none_match: i.if_none_match,
@@ -182,7 +189,20 @@ pub(super) async fn copy(
     let scope = access::scope(&engine.config, &req);
     let i = req.input;
     let origin = source(scope, req.credentials.is_some(), &i.copy_source)?;
-    let head = engine.head_object(origin, None).await.map_err(copy_error)?;
+    let (head, tags) = match i.tagging_directive.as_ref().map(TaggingDirective::as_str) {
+        Some("COPY") | None => {
+            ensure!(i.tagging.is_none(), RequestError::InvalidRequest);
+            engine.tagged_object(origin).await.map_err(copy_error)?
+        }
+        Some("REPLACE") => {
+            let tags = tagging::from_header(i.tagging.as_deref())?;
+            (
+                engine.head_object(origin, None).await.map_err(copy_error)?,
+                tags,
+            )
+        }
+        _ => bail!(RequestError::InvalidArgument),
+    };
     ensure!(
         read::modified(
             &head,
@@ -212,7 +232,11 @@ pub(super) async fn copy(
             (origin, &head),
             &i.bucket,
             &i.key,
-            metadata,
+            UploadMetadata {
+                object: metadata,
+                tags,
+                checksum_spec: None,
+            },
             &ObjectCondition {
                 if_match: i.if_match,
                 if_none_match: i.if_none_match,

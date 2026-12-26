@@ -147,7 +147,7 @@ async fn put(engine: &Engine, key: &str, bytes: Bytes) -> Result<ObjectRecord> {
             "bucket",
             key,
             UploadInput::new(write_bytes(bytes), Some(size)),
-            ObjectMetadata::default(),
+            UploadMetadata::default(),
             ObjectCondition::default(),
         )
         .await
@@ -265,7 +265,7 @@ async fn unknown_length_streams_before_eof_and_packs_a_short_last_document() -> 
             "bucket",
             "chunked",
             UploadInput::new(Box::pin(frames), None),
-            ObjectMetadata::default(),
+            UploadMetadata::default(),
             ObjectCondition::default(),
         ),
     )
@@ -296,7 +296,7 @@ async fn segment_flood_interrupts_a_stalled_unknown_length_body() -> Result<()> 
             "bucket",
             "stalled",
             UploadInput::new(Box::pin(frames), None),
-            ObjectMetadata::default(),
+            UploadMetadata::default(),
             ObjectCondition::default(),
         ),
     )
@@ -332,7 +332,7 @@ async fn rollback_discards_preuploads_before_reusing_the_same_pack() -> Result<(
             "bucket",
             "aborted",
             UploadInput::new(Box::pin(short), Some(2 * SEGMENT as i64 + 1)),
-            ObjectMetadata::default(),
+            UploadMetadata::default(),
             ObjectCondition::default(),
         ),
     )
@@ -496,7 +496,7 @@ async fn multipart_packing(postgres: Option<url::Url>) -> Result<()> {
     engine.create_bucket("bucket").await?;
     let start = async |key: &str| {
         engine
-            .create_multipart("bucket", key, ObjectMetadata::default())
+            .create_multipart("bucket", key, UploadMetadata::default())
             .await
     };
     let part = async |key: &str, id: &str, n| {

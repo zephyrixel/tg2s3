@@ -3,7 +3,7 @@ use crate::block_store::Store;
 use crate::checksum::{Algorithm, ChecksumSpec};
 use crate::limits::check_size;
 use crate::model::{
-    MultipartPage, MultipartSearch, ObjectMetadata, PartListing, PartRecord, UploadRecord,
+    MultipartPage, MultipartSearch, PartListing, PartRecord, UploadMetadata, UploadRecord,
     common_prefix, key_successor,
 };
 use crate::request_error::RequestError;
@@ -16,7 +16,7 @@ impl Engine {
         &self,
         bucket: &str,
         key: &str,
-        metadata: ObjectMetadata,
+        metadata: UploadMetadata,
     ) -> Result<String> {
         let initiated = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let created_at = i64::try_from(initiated.as_secs())?;

@@ -103,7 +103,8 @@ public_max_age = 3600
   Create buckets with write credentials before switching to public reads only.
   Only the global key can change [versioning](s3.md#object-versioning),
   permanently delete specific versions or remove versioning-configured buckets.
-  Bucket keys can read and restore versions in their own bucket.
+  Bucket keys can read and restore versions and manage [bucket and object
+  tags](s3.md#bucket-and-object-tags) in their own bucket.
   `s3.allow_anonymous = true` permits ordinary writes and deletions for isolated
   tests. It excludes version administration, explicit versions and history
   listings and cannot be combined with keys or scoped public reads.

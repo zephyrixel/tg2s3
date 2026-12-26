@@ -1,56 +1,4 @@
 use super::*;
-use axum::http::{HeaderMap, request::Builder};
-
-const KEY: &str = "/photos/public/report";
-const CONFIG: &str = "/photos?versioning";
-const VERSION: &str = "x-amz-version-id";
-const MARKER: &str = "x-amz-delete-marker";
-
-struct Client<'a>(&'a axum::Router, &'static str, &'static str);
-
-struct Reply {
-    headers: HeaderMap,
-    body: String,
-}
-
-impl Reply {
-    fn version(&self) -> &str {
-        self.headers[VERSION].to_str().unwrap()
-    }
-}
-
-impl Client<'_> {
-    async fn call(&self, builder: Builder, body: &str, status: u16) -> Result<Reply> {
-        let mut request = builder
-            .header("content-length", body.len())
-            .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-            .body(Body::from(body.to_owned()))?;
-        sign_as(&mut request, &date(), Payload::Unsigned, self.1, self.2);
-        let uri = request.uri().clone();
-        let response = self.0.clone().oneshot(request).await?;
-        let (parts, body) = response.into_parts();
-        let body = String::from_utf8(axum::body::to_bytes(body, 65536).await?.to_vec())?;
-        assert_eq!(parts.status, status, "{uri}: {body}");
-        Ok(Reply {
-            headers: parts.headers,
-            body,
-        })
-    }
-
-    async fn get(&self, path: &str, status: u16) -> Result<Reply> {
-        self.call(Request::get(path), "", status).await
-    }
-
-    async fn state(&self, value: &str, status: u16) -> Result<()> {
-        self.call(
-            Request::put(CONFIG),
-            &format!("<VersioningConfiguration><Status>{value}</Status></VersioningConfiguration>"),
-            status,
-        )
-        .await?;
-        Ok(())
-    }
-}
 
 postgres_test!(postgres_versioning, versioning);
 
@@ -370,33 +318,6 @@ async fn sqlite_versioned_multipart() -> Result<()> {
     versioned_multipart(None).await
 }
 postgres_test!(postgres_versioned_multipart, versioned_multipart);
-
-fn field<'a>(xml: &'a str, name: &str) -> &'a str {
-    xml.split_once(&format!("<{name}>"))
-        .unwrap()
-        .1
-        .split_once(&format!("</{name}>"))
-        .unwrap()
-        .0
-}
-
-impl Client<'_> {
-    async fn upload(&self, key: &str) -> Result<String> {
-        let xml = self
-            .call(Request::post(format!("{key}?uploads")), "", 200)
-            .await?
-            .body;
-        Ok(format!("{key}?uploadId={}", field(&xml, "UploadId")))
-    }
-
-    async fn finish(&self, url: &str, etag: &str, status: u16) -> Result<Reply> {
-        let xml = format!(
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>\
-             <ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-        );
-        self.call(Request::post(url), &xml, status).await
-    }
-}
 
 async fn versioned_multipart(url: Option<url::Url>) -> Result<()> {
     let (_temp, app) = signed_app(url).await?;

@@ -17,8 +17,18 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn list_buckets(&self, scope: Option<&str>) -> Result<Vec<BucketRecord>> {
-        self.db.list_buckets(scope).await
+    pub(crate) fn owner_id(&self) -> &str {
+        &self.db.owner_id
+    }
+
+    pub(crate) async fn list_buckets(
+        &self,
+        scope: Option<&str>,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<BucketRecord>> {
+        self.db.list_buckets(scope, prefix, after, limit).await
     }
 
     pub(crate) async fn create_bucket(&self, bucket: &str) -> Result<()> {

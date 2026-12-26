@@ -3,14 +3,14 @@
 use super::Db;
 use super::bucket::Bucket;
 use super::parts::record_object_parts;
-use super::support::{insert_object_blocks, parse_metadata, validate_parts_layout};
+use super::support::{insert_object_blocks, validate_parts_layout};
 use super::version::NewVersion;
 use crate::checksum::Checksum;
 use crate::model::{
-    BlockRef, ObjectCondition, ObjectMetadata, ObjectRecord, PartRecord, Versioning,
+    BlockRef, ObjectCondition, ObjectRecord, PartRecord, UploadMetadata, Versioning,
 };
 use crate::request_error::RequestError;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use sqlx::{Any, Row, Transaction};
 
 pub(crate) trait UploadTarget: Send + 'static {
@@ -25,7 +25,7 @@ pub(crate) trait UploadTarget: Send + 'static {
 
 pub(crate) struct Part(pub i32);
 pub(crate) struct Put {
-    pub metadata: ObjectMetadata,
+    pub metadata: UploadMetadata,
     pub condition: ObjectCondition,
 }
 
@@ -138,7 +138,7 @@ pub(super) struct Pending {
     bucket: Bucket,
     name: String,
     key: String,
-    metadata: ObjectMetadata,
+    metadata: UploadMetadata,
     created_at: i64,
     order: Option<i64>,
 }
@@ -150,7 +150,7 @@ impl Pending {
     pub(super) async fn claim(
         tx: &mut Transaction<'_, Any>,
         id: &str,
-        put_metadata: Option<ObjectMetadata>,
+        put_metadata: Option<UploadMetadata>,
     ) -> Result<Option<Self>> {
         let sql = if put_metadata.is_some() {
             "DELETE FROM multipart_uploads WHERE upload_id=$1 AND kind='put'
@@ -177,7 +177,8 @@ impl Pending {
                 key: r.get("object_key"),
                 metadata: match put_metadata {
                     Some(metadata) => metadata,
-                    None => parse_metadata(r.get("metadata_json"))?,
+                    None => serde_json::from_str(r.get("metadata_json"))
+                        .context("decode upload metadata")?,
                 },
                 created_at: r.get("created_at"),
                 order: r.get("sort_order"),
@@ -205,12 +206,11 @@ pub(super) async fn publish(
         created_at,
         order,
     } = upload;
-    metadata.checksum_spec = None;
     if let Some((_, checksum)) = &completion {
-        metadata.part_count = Some(parts.len());
-        metadata.checksum = checksum.clone();
+        metadata.object.part_count = Some(parts.len());
+        metadata.object.checksum = checksum.clone();
     } else {
-        metadata.checksum = parts.first().and_then(|part| part.checksum.clone());
+        metadata.object.checksum = parts.first().and_then(|part| part.checksum.clone());
     }
     let published = bucket
         .publish(
@@ -259,7 +259,7 @@ pub(super) async fn publish(
         key,
         size,
         etag: etag.to_string(),
-        metadata,
+        metadata: metadata.object,
         created_at,
         modified_at,
         blocks,

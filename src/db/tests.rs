@@ -1,7 +1,7 @@
 use super::Db;
 use super::support::{now, validate_parts_layout};
 use crate::model::{
-    BlockRef, ObjectCondition, ObjectMetadata, PartRecord, TelegramBackend, UploadRecord,
+    BlockRef, ObjectCondition, PartRecord, TelegramBackend, UploadMetadata, UploadRecord,
 };
 use anyhow::Result;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -60,7 +60,7 @@ async fn loads_public_and_internal_part_blocks() -> Result<()> {
         upload_id: "multipart-1".to_string(),
         bucket: "bucket".to_string(),
         key: "object".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "multipart".to_string(),
         created_at: now(),
     };
@@ -221,7 +221,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         upload_id: "upload-1".to_string(),
         bucket: "bucket".to_string(),
         key: "one".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "put".to_string(),
         created_at: now(),
     };
@@ -272,7 +272,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         upload_id: "conditional-upload".to_string(),
         bucket: "bucket".to_string(),
         key: "one".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "put".to_string(),
         created_at: now(),
     };
@@ -329,7 +329,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
             crate::model::VersionSelector::Current,
             "bucket",
             "two",
-            &ObjectMetadata::default(),
+            UploadMetadata::default(),
             &stale_condition,
         )
         .await
@@ -349,7 +349,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
             crate::model::VersionSelector::Current,
             "missing",
             "two",
-            &ObjectMetadata::default(),
+            UploadMetadata::default(),
             &ObjectCondition::default(),
         )
         .await
@@ -364,7 +364,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         crate::model::VersionSelector::Current,
         "bucket",
         "two",
-        &ObjectMetadata::default(),
+        UploadMetadata::default(),
         &ObjectCondition::default(),
     )
     .await?;
@@ -390,7 +390,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
             crate::model::VersionSelector::Current,
             "bucket",
             "stale-copy",
-            &ObjectMetadata::default(),
+            UploadMetadata::default(),
             &ObjectCondition::default(),
         )
         .await
@@ -434,7 +434,7 @@ async fn bucket_delete_rejects_active_uploads() -> Result<()> {
         upload_id: "multipart-1".to_string(),
         bucket: "bucket".to_string(),
         key: "pending".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "multipart".to_string(),
         created_at: now(),
     })
@@ -457,7 +457,7 @@ async fn upload_creation_requires_an_existing_bucket() -> Result<()> {
         upload_id: "missing-bucket-upload".to_string(),
         bucket: "missing".to_string(),
         key: "object".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "put".to_string(),
         created_at: now(),
     };
@@ -475,7 +475,7 @@ async fn queued_stale_block_cannot_be_reused_for_commit() -> Result<()> {
         upload_id: "upload-stale".to_string(),
         bucket: "bucket".to_string(),
         key: "object".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "put".to_string(),
         created_at: now(),
     };
@@ -511,7 +511,7 @@ async fn commit_rejects_a_stale_part_snapshot() -> Result<()> {
         upload_id: "snapshot-upload".to_string(),
         bucket: "bucket".to_string(),
         key: "object".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "put".to_string(),
         created_at: now(),
     };
@@ -565,7 +565,7 @@ async fn replacing_a_part_with_the_same_block_preserves_its_reference() -> Resul
         upload_id: "same-block-upload".to_string(),
         bucket: "bucket".to_string(),
         key: "object".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "put".to_string(),
         created_at: now(),
     };
@@ -610,7 +610,7 @@ async fn completing_and_aborting_upload_are_serialized() -> Result<()> {
         upload_id: "racing-upload".to_string(),
         bucket: "bucket".to_string(),
         key: "object".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "put".to_string(),
         created_at: now(),
     };
@@ -692,7 +692,7 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
         upload_id: "active".to_string(),
         bucket: "bucket".to_string(),
         key: "object".to_string(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "multipart".to_string(),
         created_at: now(),
     };
@@ -769,7 +769,7 @@ async fn expiry_respects_live_operations_deadlines_and_puts() -> Result<()> {
         upload_id: "active".into(),
         bucket: "bucket".into(),
         key: "key".into(),
-        metadata: ObjectMetadata::default(),
+        metadata: UploadMetadata::default(),
         kind: "multipart".into(),
         created_at: 100,
     };

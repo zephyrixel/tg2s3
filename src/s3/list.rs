@@ -44,7 +44,7 @@ pub(super) async fn v1(
     let limit = page_limit(i.max_keys)?;
     let prefix = i.prefix.unwrap_or_default();
     let delimiter = i.delimiter.unwrap_or_default();
-    let page = scan(
+    let mut page = scan(
         engine,
         &i.bucket,
         &prefix,
@@ -54,6 +54,7 @@ pub(super) async fn v1(
         &encoding,
     )
     .await?;
+    page.set_owner(engine);
     Ok(S3Response::new(ListObjectsOutput {
         name: Some(i.bucket),
         encoding_type: i.encoding_type,
@@ -87,10 +88,13 @@ pub(super) async fn v2(
         .map_err(|_| RequestError::InvalidArgument)?,
         None => i.start_after.clone().unwrap_or_default(),
     };
-    let page = scan(
+    let mut page = scan(
         engine, &i.bucket, &prefix, &delimiter, after, limit, &encoding,
     )
     .await?;
+    if i.fetch_owner.unwrap_or_default() {
+        page.set_owner(engine);
+    }
     Ok(S3Response::new(ListObjectsV2Output {
         name: Some(i.bucket),
         encoding_type: i.encoding_type,
@@ -113,6 +117,14 @@ struct Page {
     contents: Vec<Object>,
     prefixes: Vec<CommonPrefix>,
     next: Option<String>,
+}
+
+impl Page {
+    fn set_owner(&mut self, engine: &Engine) {
+        for object in &mut self.contents {
+            object.owner = Some(super::bucket::owner(engine));
+        }
+    }
 }
 
 async fn scan(

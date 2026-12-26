@@ -45,7 +45,7 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
         config.database = crate::config::Database::Postgres(url);
     }
     let engine = prepare(config.clone()).await?;
-    assert!(engine.list_buckets(None).await?.is_empty());
+    assert!(engine.list_buckets(None, "", "", 1).await?.is_empty());
     let denied = engine.create_bucket("unmapped").await.unwrap_err();
     assert_eq!(denied.downcast_ref(), Some(&RequestError::AccessDenied));
     assert!(!engine.db.bucket_exists("unmapped").await?);
@@ -57,9 +57,12 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
     ));
     engine.delete_bucket("images", true).await?;
     engine.set_versioning("photos", Versioning::Enabled).await?;
-    let id = engine
-        .create_multipart("photos", "old", Default::default())
-        .await?;
+    let owner = engine.owner_id().to_owned();
+    let metadata = UploadMetadata {
+        tags: [("origin".into(), "primary".into())].into(),
+        ..Default::default()
+    };
+    let id = engine.create_multipart("photos", "old", metadata).await?;
     engine.db.pool().close().await;
     drop(engine);
 
@@ -74,6 +77,7 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
         .context("missing store accepted")?;
     assert!(error.to_string().contains("primary"), "{error}");
     let engine = prepare(config).await?;
+    assert_eq!(engine.owner_id(), owner);
     assert!(!engine.db.bucket_exists("images").await?);
     let part = engine
         .upload_part("photos", "old", &id, 1, body(b"first"))
@@ -113,9 +117,9 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
     engine
         .complete_multipart("photos", "old", &id, &request, &Default::default())
         .await?;
-    let old = engine
-        .head_object(crate::model::ObjectKey::current("photos", "old"), None)
-        .await?;
+    let current = ObjectKey::current("photos", "old");
+    let (old, tags) = engine.tagged_object(current).await?;
+    assert_eq!(tags["origin"], "primary");
     engine
         .delete_object("photos", "old", &Default::default())
         .await?;
@@ -129,11 +133,15 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
             (origin, &old),
             "photos",
             "old",
-            Default::default(),
+            UploadMetadata {
+                tags,
+                ..Default::default()
+            },
             &Default::default(),
         )
         .await?;
     let copied = engine.get_object("photos", "old").await?;
+    assert_eq!(engine.tagged_object(current).await?.1["origin"], "primary");
     assert_eq!(copied.blocks[0].chat_id, -200);
     assert_eq!(primary.files.lock().unwrap().len(), 2);
     assert_eq!(archive.files.lock().unwrap().len(), 2);

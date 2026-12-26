@@ -11,6 +11,7 @@ tg2s3 runs as one Rust process. It splits objects into Telegram documents and
 keeps the mapping from S3 keys to messages in [SQLite or PostgreSQL](docs/configuration.md#catalog-database). SQLite is the default.
 
 - Use existing S3 clients with SigV4, presigned URLs, multipart uploads and range reads.
+- [Keep previous versions](docs/s3.md#object-versioning) and [tag buckets or individual versions](docs/s3.md#bucket-and-object-tags).
 - Assign credentials, public read prefixes and Telegram storage per bucket.
 - Start with the Bot API or switch to MTProto for larger documents and streaming reads.
 - Optionally [pack small writes](docs/transfers.md#upload-packing) into fewer Telegram messages.
@@ -54,7 +55,7 @@ and binds the host port to `127.0.0.1:9000`. On Linux, grant the container
 user read access to the configuration. The following uses `setfacl` from the `acl` package.
 
 The pinned `0.1.0` image supports the default SQLite setup. To use
-versioning, `[database]`, `[stores.NAME]` or `[routes.BUCKET]`, replace the first
+versioning, tags, paginated bucket listings, `[database]`, `[stores.NAME]` or `[routes.BUCKET]`, replace the first
 command below with `docker compose build tg2s3` to build this checkout.
 
 ```sh

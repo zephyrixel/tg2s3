@@ -3,7 +3,7 @@ mod version;
 use crate::checksum::{Algorithm, Checksum, ChecksumSpec, Kind};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 pub(crate) use version::{
@@ -126,6 +126,20 @@ pub fn key_successor(value: &str) -> Option<String> {
     None
 }
 
+pub type Tags = BTreeMap<String, String>;
+
+/// Only pending multipart uploads serialize this envelope. Flattening keeps
+/// existing uploads and the checksum_spec SQL projection compatible.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UploadMetadata {
+    #[serde(flatten)]
+    pub object: ObjectMetadata,
+    #[serde(default, skip_serializing_if = "Tags::is_empty")]
+    pub tags: Tags,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum_spec: Option<ChecksumSpec>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ObjectMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,8 +148,6 @@ pub struct ObjectMetadata {
     pub content_language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<Checksum>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum_spec: Option<ChecksumSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +221,7 @@ pub(crate) struct StoredPart {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectHead {
+    pub tag_count: i32,
     pub version_id: Option<VersionId>,
     pub generation: String,
     pub part: Option<StoredPart>,
@@ -407,7 +420,7 @@ pub struct UploadRecord {
     pub upload_id: String,
     pub bucket: String,
     pub key: String,
-    pub metadata: ObjectMetadata,
+    pub metadata: UploadMetadata,
     pub kind: String,
     pub created_at: i64,
 }

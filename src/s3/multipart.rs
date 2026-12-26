@@ -3,7 +3,9 @@ use super::{
     Engine, Reply, RequestError, S3Request, S3Response, body, headers, metadata, timestamp,
 };
 use crate::checksum::Algorithm;
-use crate::model::{CompletionRequest, MultipartSearch, ObjectCondition, RequestedPart};
+use crate::model::{
+    CompletionRequest, MultipartSearch, ObjectCondition, RequestedPart, UploadMetadata,
+};
 use anyhow::{Result, bail, ensure};
 use s3s::dto::*;
 
@@ -13,8 +15,11 @@ pub(super) async fn create(
 ) -> Reply<CreateMultipartUploadOutput> {
     let spec = headers::multipart_spec(&req.headers)?;
     let i = req.input;
-    let mut metadata = metadata!(i);
-    metadata.checksum_spec = spec;
+    let metadata = UploadMetadata {
+        object: metadata!(i),
+        tags: super::tagging::from_header(i.tagging.as_deref())?,
+        checksum_spec: spec,
+    };
     let upload_id = engine.create_multipart(&i.bucket, &i.key, metadata).await?;
     Ok(S3Response::new(CreateMultipartUploadOutput {
         bucket: Some(i.bucket),

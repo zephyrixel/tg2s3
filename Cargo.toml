@@ -28,6 +28,8 @@ hex = "0.4"
 http = "1"
 md-5 = "0.10"
 percent-encoding = "2"
+quick-xml = "0.42"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
