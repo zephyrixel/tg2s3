@@ -54,10 +54,6 @@ Compose pins a version of [the GHCR image](https://github.com/zephyrixel/tg2s3/p
 and binds the host port to `127.0.0.1:9000`. On Linux, grant the container
 user read access to the configuration. The following uses `setfacl` from the `acl` package.
 
-The pinned `0.1.0` image supports the default SQLite setup. To use
-versioning, tags, paginated bucket listings, access controls, browser POST, `[database]`, `[stores.NAME]` or `[routes.BUCKET]`, replace the first
-command below with `docker compose build tg2s3` to build this checkout.
-
 ```sh
 docker compose pull tg2s3 || docker compose build tg2s3
 uid=$(docker compose run --rm --no-deps --entrypoint id tg2s3 -u)

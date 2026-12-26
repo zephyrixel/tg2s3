@@ -11,7 +11,7 @@ Run these commands in an empty directory. Set `arch` to your CPU architecture.
 The Docker archive has an extra `-docker` before `.tar.gz`.
 
 ```sh
-tag=v0.1.0
+tag=v0.1.1
 arch=amd64
 name=tg2s3-$tag-linux-$arch
 base=https://github.com/zephyrixel/tg2s3/releases/download/$tag

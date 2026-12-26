@@ -1,6 +1,6 @@
 services:
   tg2s3:
-    image: ${TG2S3_IMAGE:-ghcr.io/zephyrixel/tg2s3:0.1.0}
+    image: ${TG2S3_IMAGE:-ghcr.io/zephyrixel/tg2s3:0.1.1}
     build: .
     restart: unless-stopped
     stop_grace_period: 1m

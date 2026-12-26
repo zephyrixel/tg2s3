@@ -49,7 +49,7 @@
 | [版本类型](../src/model/version.rs)、[访问检查](../src/s3/access.rs)、[错误响应](../src/s3/response.rs) | 区分当前版、字面值 null 和编号版，检查操作权限，保留错误响应头 |
 | [版本发布和删除](../src/db/version.rs)、[清单发布](../src/db/publication.rs) | 在同一写事务中切换当前版、挂接数据块、持久化分片回执和释放暂存引用 |
 | [快照读取](../src/db/read.rs)、[复制](../src/engine/copy.rs) | 在选定版本上读取元数据、分片和块。跨存储复制沿用读取租约和传输管线 |
-| [版本列表](../src/db/version_listing.rs)、[XML 输出](../src/s3/versions.rs) | 按索引顺序合并数据、标记与目录，生成游标和有序 XML |
+| [版本列表](../src/db/listing.rs)、[XML 输出](../src/s3/versions.rs) | 按索引顺序合并数据、标记与目录，生成游标和有序 XML |
 | [打包](../src/db/packs/append.rs)、[回收](../src/db/gc.rs)、[检查](../src/db/inspection.rs) | 按桶 ID 隔离包，根据块引用和租约回收，显式检查版本一致性 |
 
 ## 3. 目录设计
