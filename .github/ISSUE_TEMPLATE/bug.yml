@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible problem with the gateway or its packaging.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report vulnerabilities [privately](https://github.com/zephyrixel/tg2s3/security/advisories/new).
+        Remove secrets, signed URLs, chat IDs and private object names from examples and logs.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the tg2s3 version or commit, OS and CPU, installation method, Telegram backend and S3 client version.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Give the shortest sequence of commands or requests that triggers the problem, using dummy credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual results
+      description: Include relevant HTTP status codes, S3 errors or redacted log lines.
+    validations:
+      required: true

@@ -59,4 +59,4 @@ Tests are `#[cfg(test)]` modules next to their subject (`engine/tests.rs`, `db/t
 ## Repo notes
 
 - `data/` and `tmp/` contain local runtime artifacts (live SQLite DBs, grammers session, scratch files) — not source; don't commit or edit them.
-- The README documents operational details worth knowing before changing behavior: local Bot API disk-sizing math, chunk-size defaults per backend (16 MiB Bot API / 128 MiB grammers), reverse-proxy `Host`-preservation requirement for SigV4, and the Telegram cleanup caveats.
+- The guides in `docs/` document operational details worth knowing before changing behavior: local Bot API disk-sizing math, chunk-size defaults per backend (16 MiB Bot API / 128 MiB grammers), reverse-proxy `Host`-preservation requirement for SigV4, and the Telegram cleanup caveats.

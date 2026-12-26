@@ -1,8 +1,15 @@
 [package]
 name = "tg2s3"
 version = "0.1.0"
+description = "A single-process S3-compatible gateway backed by Telegram and SQLite"
+license = "MIT"
+repository = "https://github.com/zephyrixel/tg2s3"
+readme = "README.md"
 edition = "2024"
 rust-version = "1.96"
+
+[profile.release]
+strip = "symbols"
 
 [dependencies]
 anyhow = "1"

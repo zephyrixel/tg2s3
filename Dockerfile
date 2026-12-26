@@ -1,22 +1,28 @@
-FROM rust:1-bookworm AS builder
-
+# syntax=docker/dockerfile:1
+FROM rust:1.96-bookworm AS builder
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
+COPY Cargo.toml Cargo.lock config.example.toml ./
 COPY migrations ./migrations
-RUN cargo build --release
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --locked --release --bin tg2s3 \
+    && install -m 0755 target/release/tg2s3 /usr/local/bin/tg2s3
 
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.title="tg2s3" \
+      org.opencontainers.image.description="S3-compatible object storage backed by Telegram and SQLite" \
+      org.opencontainers.image.source="https://github.com/zephyrixel/tg2s3" \
+      org.opencontainers.image.licenses="MIT"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates wget \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /app tg2s3 \
-    && mkdir -p /app/data \
-    && chown -R tg2s3:tg2s3 /app
+    && install -d -o tg2s3 -g tg2s3 /app/data
 
-COPY --from=builder /build/target/release/tg2s3 /usr/local/bin/tg2s3
-
+COPY --from=builder /usr/local/bin/tg2s3 /usr/local/bin/
+COPY LICENSE config.example.toml /usr/share/doc/tg2s3/
 WORKDIR /app
 USER tg2s3
 VOLUME ["/app/data"]

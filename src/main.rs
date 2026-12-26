@@ -14,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "tg2s3",
+    version,
     about = "S3-compatible object storage backed by Telegram"
 )]
 struct Cli {
@@ -26,8 +27,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Initialize the catalog and verify Telegram access.
     Init,
+    /// Start the S3 gateway.
     Serve,
+    /// Verify the catalog, Telegram access and cleanup permissions.
     Doctor,
     /// Inspect a stopped catalog without migration, recovery or Telegram access.
     Inspect(inspect::Inspect),

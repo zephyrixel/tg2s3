@@ -1,9 +1,15 @@
 services:
   tg2s3:
+    image: ${TG2S3_IMAGE:-ghcr.io/zephyrixel/tg2s3:0.1.0}
     build: .
     restart: unless-stopped
+    stop_grace_period: 1m
     ports:
-      - "9000:9000"
+      - "${TG2S3_BIND:-127.0.0.1:9000}:9000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     volumes:
       - tg2s3-data:/app/data
       - type: bind
