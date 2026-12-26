@@ -31,9 +31,11 @@ pub(super) async fn open(path: &Path, mode: Mode) -> Result<Catalog> {
     let file = snapshot
         .as_ref()
         .map(|dir| dir.path().join("catalog.sqlite3"));
-    let pool = connect(file.as_deref().unwrap_or(&path), mode, snapshot.is_none()).await?;
+    let (pool, writer) =
+        connect(file.as_deref().unwrap_or(&path), mode, snapshot.is_none()).await?;
     Ok(Catalog {
         pool,
+        writer,
         lease: Lease::Sqlite {
             path,
             _owner: owner,
@@ -50,7 +52,7 @@ fn sqlite_options(path: &Path) -> SqliteConnectOptions {
         .synchronous(SqliteSynchronous::Full)
 }
 
-async fn connect(path: &Path, mode: Mode, immutable: bool) -> Result<AnyPool> {
+async fn connect(path: &Path, mode: Mode, immutable: bool) -> Result<(AnyPool, AnyPool)> {
     if mode == Mode::Serve {
         let mut conn = sqlite_options(path)
             .create_if_missing(true)
@@ -71,9 +73,8 @@ async fn connect(path: &Path, mode: Mode, immutable: bool) -> Result<AnyPool> {
         _ => "mode=rw",
     }));
     let writable = mode != Mode::Inspect;
-    Ok(AnyPoolOptions::new()
+    let options = AnyPoolOptions::new()
         .test_before_acquire(false)
-        .max_connections(if mode == Mode::Serve { 8 } else { 1 })
         .after_connect(move |conn, _| {
             Box::pin(async move {
                 if writable {
@@ -84,9 +85,8 @@ async fn connect(path: &Path, mode: Mode, immutable: bool) -> Result<AnyPool> {
                 }
                 Ok(())
             })
-        })
-        .connect(url.as_str())
-        .await?)
+        });
+    Ok(super::pools(options, url.as_str(), mode).await?)
 }
 
 async fn read_snapshot(path: &Path) -> Result<(Option<CatalogLock>, Option<tempfile::TempDir>)> {

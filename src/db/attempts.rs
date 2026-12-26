@@ -38,7 +38,7 @@ impl Db {
         .bind(block.size)
         .bind(now())
         .bind(block.storage_id)
-        .execute(&self.catalog.pool)
+        .execute(self.catalog.autocommit())
         .await?;
         if result.rows_affected() != 1 {
             bail!(RequestError::NoSuchUpload);
@@ -49,7 +49,7 @@ impl Db {
     pub(crate) async fn discard_rejected_attempt(&self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM telegram_upload_attempts WHERE attempt_id=$1")
             .bind(id)
-            .execute(&self.catalog.pool)
+            .execute(self.catalog.autocommit())
             .await?;
         Ok(())
     }
@@ -140,7 +140,7 @@ impl Db {
     }
 
     pub async fn add_staged_block(&self, block: &BlockRef) -> Result<i64> {
-        let mut connection = self.catalog.pool.acquire().await?;
+        let mut connection = self.catalog.autocommit().acquire().await?;
         insert_staged_block(&mut connection, block, None).await
     }
 }

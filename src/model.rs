@@ -460,7 +460,19 @@ pub(crate) struct MultipartSearch<'a> {
     pub limit: usize,
 }
 
+pub(crate) enum ListEntry<T> {
+    Prefix(String),
+    Value(T),
+}
+
+pub(crate) struct ListPage<T> {
+    pub entries: Vec<ListEntry<T>>,
+    pub truncated: bool,
+}
+
+#[derive(sqlx::FromRow)]
 pub(crate) struct UploadListing {
+    #[sqlx(rename = "object_key")]
     pub key: String,
     pub upload_id: String,
     pub created_at: i64,

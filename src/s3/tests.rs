@@ -136,3 +136,54 @@ async fn public_revalidation_respects_prefixes_and_never_retries_bad_signatures(
 }
 
 mod diagnostics;
+
+#[test]
+fn operation_headers_are_singletons_and_stay_on_the_intended_writes() -> Result<()> {
+    for (name, value, allowed, rejected) in [
+        (
+            "x-amz-copy-source",
+            "/bucket/key?versionId=null",
+            "CopyObject",
+            "PutObject",
+        ),
+        (
+            "x-amz-copy-source-range",
+            "bytes=0-1",
+            "UploadPartCopy",
+            "CopyObject",
+        ),
+        (
+            "x-amz-tagging",
+            "a=b",
+            "CreateMultipartUpload",
+            "UploadPart",
+        ),
+        ("x-amz-tagging-directive", "COPY", "CopyObject", "PutObject"),
+        (
+            "x-amz-checksum-type",
+            "COMPOSITE",
+            "CompleteMultipartUpload",
+            "CopyObject",
+        ),
+        (
+            "x-amz-object-ownership",
+            "BucketOwnerEnforced",
+            "CreateBucket",
+            "PutObject",
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value.parse()?);
+        headers::validate(allowed, &headers)?;
+        assert!(
+            headers::validate(rejected, &headers).is_err(),
+            "{name} {rejected}"
+        );
+        headers.append(name, value.parse()?);
+        assert!(
+            headers::validate(allowed, &headers).is_err(),
+            "duplicate {name}"
+        );
+    }
+    Ok(())
+}

@@ -105,6 +105,8 @@ impl CatalogSnapshot {
         Ok(sqlx::query_as(DUE_JOBS)
             .bind(now)
             .bind(i64::try_from(limit)?)
+            .bind(i64::MIN)
+            .bind(i64::MIN)
             .fetch_all(&self.catalog.pool)
             .await?)
     }

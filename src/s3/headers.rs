@@ -13,7 +13,7 @@ pub(super) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'
 }
 
 /// Never acknowledge an unimplemented storage, retention or access policy.
-pub(super) fn check_features(headers: &HeaderMap) -> Result<()> {
+pub(super) fn validate(op: &str, headers: &HeaderMap) -> Result<()> {
     for name in headers.keys() {
         let key = name.as_str();
         if key.starts_with("x-amz-grant-") {
@@ -21,7 +21,8 @@ pub(super) fn check_features(headers: &HeaderMap) -> Result<()> {
         }
         if matches!(
             key,
-            "x-amz-if-match-size"
+            "x-amz-mfa"
+                | "x-amz-if-match-size"
                 | "x-amz-if-match-last-modified-time"
                 | "x-amz-if-match-initiated-time"
                 | "x-amz-website-redirect-location"
@@ -41,8 +42,67 @@ pub(super) fn check_features(headers: &HeaderMap) -> Result<()> {
     if single(headers, "x-amz-storage-class")?.is_some_and(|class| class != "STANDARD") {
         bail!(RequestError::NotImplemented);
     }
+    for &(name, operations) in OPERATION_HEADERS {
+        let Some(value) = single(headers, name)? else {
+            continue;
+        };
+        ensure!(operations.contains(&op), RequestError::InvalidRequest);
+        match name {
+            "x-amz-acl" => super::acl::check_canned(value)?,
+            "x-amz-object-ownership" => super::acl::check_ownership(value)?,
+            "x-amz-copy-source" => {
+                if let Some((_, query)) = value.split_once('?') {
+                    ensure!(
+                        query.starts_with("versionId=") && !query.contains(['&', '?']),
+                        RequestError::InvalidArgument
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
+
+const OPERATION_HEADERS: &[(&str, &[&str])] = &[
+    (
+        "x-amz-acl",
+        &[
+            "CreateBucket",
+            "PutObject",
+            "CopyObject",
+            "CreateMultipartUpload",
+            "PutBucketAcl",
+            "PutObjectAcl",
+        ],
+    ),
+    ("x-amz-object-ownership", &["CreateBucket"]),
+    ("x-amz-copy-source", &["CopyObject", "UploadPartCopy"]),
+    ("x-amz-copy-source-range", &["UploadPartCopy"]),
+    (
+        "x-amz-tagging",
+        &["PutObject", "CreateMultipartUpload", "CopyObject"],
+    ),
+    ("x-amz-tagging-directive", &["CopyObject"]),
+    (
+        "x-amz-checksum-algorithm",
+        &[
+            "PutObject",
+            "UploadPart",
+            "CreateMultipartUpload",
+            "CopyObject",
+        ],
+    ),
+    (
+        "x-amz-checksum-type",
+        &[
+            "PutObject",
+            "UploadPart",
+            "CreateMultipartUpload",
+            "CompleteMultipartUpload",
+        ],
+    ),
+];
 
 pub(super) fn checksum_kind(headers: &HeaderMap) -> Result<Option<Kind>> {
     match single(headers, "x-amz-checksum-type")? {

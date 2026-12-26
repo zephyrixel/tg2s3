@@ -40,7 +40,7 @@ pub(super) async fn open(url: &Url, mode: Mode) -> Result<Catalog> {
             .await
             .context("run PostgreSQL migrations")?;
     }
-    let pool = AnyPoolOptions::new()
+    let options = AnyPoolOptions::new()
         // Do not spend a network round trip pinging a connection just used.
         .test_before_acquire(false)
         .before_acquire(|conn, meta| {
@@ -51,12 +51,11 @@ pub(super) async fn open(url: &Url, mode: Mode) -> Result<Catalog> {
                 Ok(true)
             })
         })
-        .max_connections(if mode == Mode::Serve { 8 } else { 1 })
-        .after_connect(move |conn, _| Box::pin(configure_worker(conn, pid, mode)))
-        .connect(url.as_str())
-        .await?;
+        .after_connect(move |conn, _| Box::pin(configure_worker(conn, pid, mode)));
+    let (pool, writer) = super::pools(options, url.as_str(), mode).await?;
     Ok(Catalog {
         pool,
+        writer,
         lease: Lease::Postgres {
             _owner: Box::new(owner),
         },

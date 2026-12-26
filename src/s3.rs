@@ -19,6 +19,7 @@ mod headers;
 mod list;
 mod multipart;
 mod object;
+mod parameters;
 mod post;
 mod protocol;
 mod public_access;

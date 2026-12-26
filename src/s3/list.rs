@@ -1,5 +1,5 @@
 use super::{Engine, Reply, S3Request, S3Response, timestamp};
-use crate::model::{common_prefix, key_successor};
+use crate::model::ListEntry;
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -49,7 +49,7 @@ pub(super) async fn v1(
         &i.bucket,
         &prefix,
         &delimiter,
-        i.marker.clone().unwrap_or_default(),
+        i.marker.as_deref().unwrap_or_default(),
         limit,
         &encoding,
     )
@@ -89,7 +89,7 @@ pub(super) async fn v2(
         None => i.start_after.clone().unwrap_or_default(),
     };
     let mut page = scan(
-        engine, &i.bucket, &prefix, &delimiter, after, limit, &encoding,
+        engine, &i.bucket, &prefix, &delimiter, &after, limit, &encoding,
     )
     .await?;
     if i.fetch_owner.unwrap_or_default() {
@@ -132,64 +132,36 @@ async fn scan(
     bucket: &str,
     prefix: &str,
     delimiter: &str,
-    floor: String,
+    marker: &str,
     limit: usize,
     encoding: &ListEncoding,
 ) -> Result<Page> {
-    engine.require_bucket(bucket).await?;
+    let rows = engine
+        .list_objects(bucket, prefix, delimiter, marker, limit)
+        .await?;
     let mut page = Page::default();
-    if limit == 0 {
-        return Ok(page);
+    if rows.truncated
+        && let Some(last) = rows.entries.last()
+    {
+        page.next = Some(match last {
+            ListEntry::Prefix(dir) => dir.clone(),
+            ListEntry::Value(row) => row.key.clone(),
+        });
     }
-    let mut lower = floor.clone();
-    let mut inclusive = false;
-    let mut cursor = None;
-    loop {
-        // Fetch one extra entry to determine truncation without a second
-        // query for ordinary pages. Prefix seeks may still need another batch.
-        let batch = limit + 1 - page.contents.len() - page.prefixes.len();
-        let entries = engine
-            .scan_objects(bucket, prefix, &lower, inclusive, batch)
-            .await?;
-        let done = entries.len() < batch;
-        for entry in entries {
-            if entry.key < lower || (!inclusive && entry.key == lower) {
-                continue;
-            }
-            if page.contents.len() + page.prefixes.len() == limit {
-                page.next = cursor;
-                return Ok(page);
-            }
-            if let Some(common) = common_prefix(&entry.key, prefix, delimiter) {
-                // Ordered keys make each group contiguous. Seek past it even
-                // when the group's prefix is at or below the page marker.
-                if common > floor {
-                    page.prefixes.push(CommonPrefix {
-                        prefix: Some(encoding.encode(common.clone())),
-                    });
-                    cursor = Some(common.clone());
-                }
-                let Some(bound) = key_successor(&common) else {
-                    return Ok(page);
-                };
-                lower = bound;
-                inclusive = true;
-            } else {
-                lower = entry.key.clone();
-                inclusive = false;
-                page.contents.push(Object {
-                    key: Some(encoding.encode(entry.key)),
-                    last_modified: Some(timestamp(entry.modified_at)),
-                    e_tag: Some(ETag::Strong(entry.etag)),
-                    size: Some(entry.size),
-                    storage_class: Some(ObjectStorageClass::from_static("STANDARD")),
-                    ..Default::default()
-                });
-                cursor = Some(lower.clone());
-            }
-        }
-        if done {
-            return Ok(page);
+    for entry in rows.entries {
+        match entry {
+            ListEntry::Prefix(dir) => page.prefixes.push(CommonPrefix {
+                prefix: Some(encoding.encode(dir)),
+            }),
+            ListEntry::Value(row) => page.contents.push(Object {
+                key: Some(encoding.encode(row.key)),
+                last_modified: Some(timestamp(row.modified_at)),
+                e_tag: Some(ETag::Strong(row.etag)),
+                size: Some(row.size),
+                storage_class: Some(ObjectStorageClass::from_static("STANDARD")),
+                ..Default::default()
+            }),
         }
     }
+    Ok(page)
 }

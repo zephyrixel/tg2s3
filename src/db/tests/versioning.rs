@@ -132,11 +132,14 @@ async fn upgrade_and_rollback(config: Config, pg: bool) -> Result<()> {
           BEGIN SELECT RAISE(ABORT,'injected write failure'); END"
     };
     sqlx::query(failure).execute(db.pool()).await?;
-    let targets = ["k", "fail"].map(|k| DeleteTarget {
-        key: k.into(),
-        version: Default::default(),
-        condition: Default::default(),
-    });
+    // Fail in the second INSERT so an earlier chunk must roll back as well.
+    let targets = (0..201)
+        .map(|i| DeleteTarget {
+            key: if i == 200 { "fail" } else { "k" }.into(),
+            version: Default::default(),
+            condition: Default::default(),
+        })
+        .collect::<Vec<_>>();
     assert!(db.delete_targets(bucket, &targets).await.is_err());
     assert_eq!(db.object_head(key, None).await?.generation, head.generation);
     let stats = db.stats().await?;

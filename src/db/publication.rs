@@ -102,7 +102,7 @@ impl Db {
         .bind(id)
         .bind(bucket)
         .bind(key)
-        .execute(&self.catalog.pool)
+        .execute(self.catalog.autocommit())
         .await
         .map_err(|err| super::bucket::bucket_conflict(err, RequestError::NoSuchBucket))?;
         ensure!(result.rows_affected() == 1, RequestError::NoSuchBucket);

@@ -1,5 +1,7 @@
 //! Version selection and publication share the caller's catalog transaction.
 //! A marker owns no manifest. Only removing a row can release its block spans.
+mod batch;
+
 use super::Db;
 use super::bucket::Bucket;
 use super::support::now;
@@ -86,7 +88,7 @@ impl Bucket {
         let order = match (self.versioning, initiated) {
             (Versioning::Unversioned, _) => self.last_order,
             (_, Some(start)) => start,
-            _ => self.next_order(tx).await?,
+            _ => self.reserve_orders(tx, 1).await?,
         };
         let modified_at = now();
         let reuse = write.reuse_null.filter(|_| !numbered);
@@ -277,22 +279,34 @@ impl Db {
         let mut tx = self.catalog.write().await?;
         let bucket = Bucket::load(&mut tx, bucket).await?;
         let mut results = Vec::with_capacity(targets.len());
-        let mut released = false;
-        for target in targets {
-            let result = match bucket.delete(&mut tx, target).await {
-                Ok(deleted) => {
-                    released |= deleted.removed;
-                    Ok(deleted)
-                }
-                Err(err) => match err.downcast_ref::<RequestError>() {
-                    Some(RequestError::PreconditionFailed) => Err(RequestError::PreconditionFailed),
-                    _ => return Err(err),
-                },
-            };
-            results.push(result);
+        if targets.len() > 1
+            && targets.iter().all(|target| {
+                target.version == VersionSelector::Current && target.condition.is_unconditional()
+            })
+        {
+            results.extend(
+                bucket
+                    .delete_batch(&mut tx, targets)
+                    .await?
+                    .into_iter()
+                    .map(Ok),
+            );
+        } else {
+            for target in targets {
+                let result = match bucket.delete(&mut tx, target).await {
+                    Ok(deleted) => Ok(deleted),
+                    Err(err) => match err.downcast_ref::<RequestError>() {
+                        Some(RequestError::PreconditionFailed) => {
+                            Err(RequestError::PreconditionFailed)
+                        }
+                        _ => return Err(err),
+                    },
+                };
+                results.push(result);
+            }
         }
         tx.commit().await?;
-        self.released(released);
+        self.released(results.iter().flatten().any(|d| d.removed));
         Ok(results)
     }
 

@@ -1,7 +1,7 @@
 use super::Engine;
 use crate::model::{
-    BucketRecord, CorsConfiguration, ListingRecord, PublicAccessBlock, VersionPage, VersionQuery,
-    Versioning,
+    BucketRecord, CorsConfiguration, ListPage, ListingRecord, PublicAccessBlock, VersionPage,
+    VersionQuery, Versioning,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
@@ -98,16 +98,16 @@ impl Engine {
         self.db.list_versions(bucket, query).await
     }
 
-    pub(crate) async fn scan_objects(
+    pub(crate) async fn list_objects(
         &self,
         bucket: &str,
         prefix: &str,
-        lower: &str,
-        inclusive: bool,
+        delimiter: &str,
+        marker: &str,
         limit: usize,
-    ) -> Result<Vec<ListingRecord>> {
+    ) -> Result<ListPage<ListingRecord>> {
         self.db
-            .list_objects(bucket, prefix, lower, inclusive, limit)
+            .object_page(bucket, prefix, delimiter, marker, limit)
             .await
     }
 }

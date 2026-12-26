@@ -1,6 +1,5 @@
 use crate::model::GarbageRecord;
 use anyhow::Result;
-use futures_util::TryStreamExt;
 
 use super::Db;
 use super::support::{ID_BATCH, queue_unattached};
@@ -9,13 +8,21 @@ const UPSERT_LIMIT: &str = "INSERT INTO gc_bot_limits(bot_id, retry_at) VALUES($
                  ON CONFLICT(bot_id) DO UPDATE SET retry_at = CASE WHEN gc_bot_limits.retry_at > excluded.retry_at THEN gc_bot_limits.retry_at ELSE excluded.retry_at END
                  RETURNING retry_at";
 
+#[derive(sqlx::FromRow)]
+struct DueJob {
+    next_attempt: i64,
+    #[sqlx(flatten)]
+    job: GarbageRecord,
+}
+
 pub(super) const DUE_JOBS: &str =
-    "SELECT q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend,
+    "SELECT q.next_attempt, q.block_id, b.storage_id, b.chat_id, b.message_id, b.backend,
             b.message_date, q.attempts, q.reason
      FROM gc_queue q JOIN reclaimable_blocks b ON b.id = q.block_id
      LEFT JOIN telegram_storage_binding s ON s.id = b.storage_id
      LEFT JOIN gc_bot_limits l ON l.bot_id = s.bot_id
      WHERE q.state = 'pending' AND q.next_attempt <= $1 AND coalesce(l.retry_at, 0) <= $1
+       AND (q.next_attempt, q.block_id) > ($3, $4)
      ORDER BY q.next_attempt, q.block_id LIMIT $2";
 
 impl Db {
@@ -37,7 +44,7 @@ impl Db {
         let until = sqlx::query_scalar(UPSERT_LIMIT)
             .bind(bot)
             .bind(retry_at)
-            .fetch_one(&self.catalog.pool)
+            .fetch_one(self.catalog.autocommit())
             .await?;
         self.packs.changed.notify_one();
         self.wake_gc();
@@ -71,35 +78,51 @@ impl Db {
         if limit == 0 {
             return Ok((Vec::new(), 0));
         }
-        // Stream past busy rows without materializing a union of all live pins.
-        let mut rows = sqlx::query_as::<_, GarbageRecord>(DUE_JOBS)
-            .bind(timestamp)
-            .bind(i64::MAX)
-            .fetch(&self.catalog.pool);
+        // Keep the same snapshot across pages: a later snapshot could include
+        // newly released blocks whose readers are absent from our pin set.
+        let mut tx = self.catalog.snapshot().await?;
+        let page = |time: i64, id: i64, count: usize| {
+            sqlx::query_as::<_, DueJob>(DUE_JOBS)
+                .bind(timestamp)
+                .bind(count as i64)
+                .bind(time)
+                .bind(id)
+        };
+        let mut batch = limit.min(ID_BATCH);
+        let mut rows = page(i64::MIN, i64::MIN, batch).fetch_all(&mut *tx).await?;
+        // The first SELECT fixes the snapshot. Wait for reads already opening
+        // a snapshot to finish registering their pins before checking it.
+        let pins = if rows.is_empty() {
+            Vec::new()
+        } else {
+            self.reads.active().await
+        };
         let mut skipped = 0;
         let mut candidates = Vec::new();
-        let mut row = rows.try_next().await?;
-        if row.is_none() {
-            return Ok((candidates, skipped));
-        }
-        // The first row fixes the SQLite snapshot. Readers that start later
-        // cannot see these unreferenced blocks. Only wait for readers already
-        // opening a snapshot to register, then let new reads proceed.
-        let pins = self.reads.active().await;
-        while let Some(candidate) = row {
-            if pins
-                .iter()
-                .any(|pin| pin.defers(candidate.block_id, &self.gc_ready))
-            {
-                skipped += 1;
-            } else {
-                candidates.push(candidate);
-                if candidates.len() == limit {
-                    break;
+        'pages: while let Some(last) = rows.last() {
+            let cursor = (last.next_attempt, last.job.block_id);
+            let done = rows.len() < batch;
+            for row in rows {
+                if pins
+                    .iter()
+                    .any(|pin| pin.defers(row.job.block_id, &self.gc_ready))
+                {
+                    skipped += 1;
+                } else {
+                    candidates.push(row.job);
+                    if candidates.len() == limit {
+                        break 'pages;
+                    }
                 }
             }
-            row = rows.try_next().await?;
+            if done {
+                break;
+            }
+            // Even a one-job GC must make progress past a run of busy blocks.
+            batch = (limit - candidates.len()).clamp(64, ID_BATCH);
+            rows = page(cursor.0, cursor.1, batch).fetch_all(&mut *tx).await?;
         }
+        tx.commit().await?;
         Ok((candidates, skipped))
     }
 
@@ -115,7 +138,7 @@ impl Db {
                      WHERE q.state = 'pending' AND b.id IN (SELECT value FROM json_each($1)))",
             )
             .bind(serde_json::to_string(batch)?)
-            .execute(&self.catalog.pool)
+            .execute(self.catalog.autocommit())
             .await?;
         }
         Ok(())
@@ -128,7 +151,7 @@ impl Db {
         )
         .bind(reason)
         .bind(serde_json::to_string(ids)?)
-        .execute(&self.catalog.pool)
+        .execute(self.catalog.autocommit())
         .await?;
         Ok(())
     }

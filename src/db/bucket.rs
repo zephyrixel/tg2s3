@@ -43,11 +43,12 @@ impl Bucket {
     }
 
     /// Ascending (key, sort_order) scans return newer versions first.
-    pub async fn next_order(self, tx: &mut Transaction<'_, Any>) -> Result<i64> {
+    pub async fn reserve_orders(self, tx: &mut Transaction<'_, Any>, count: usize) -> Result<i64> {
         Ok(sqlx::query_scalar(
-            "UPDATE buckets SET last_order=last_order-1 WHERE id=$1 RETURNING last_order",
+            "UPDATE buckets SET last_order=last_order-$2 WHERE id=$1 RETURNING last_order",
         )
         .bind(self.id)
+        .bind(count as i64)
         .fetch_one(&mut **tx)
         .await?)
     }
@@ -83,7 +84,7 @@ impl Db {
         )
         .bind(name)
         .bind(now())
-        .execute(&self.catalog.pool)
+        .execute(self.catalog.autocommit())
         .await?;
         Ok(result.rows_affected() == 1)
     }

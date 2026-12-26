@@ -57,7 +57,7 @@ impl Db {
                 "UPDATE local_packs SET status='ready' WHERE block_id=$1 AND status='open'",
             )
             .bind(id)
-            .execute(&self.catalog.pool)
+            .execute(self.catalog.autocommit())
             .await?;
             self.packs.changed.notify_one();
             if owned == 0 {

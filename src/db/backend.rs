@@ -1,10 +1,11 @@
-//! The pool and its catalog lock have the same lifetime. Backend-specific
+//! The pools and their catalog lock have the same lifetime. Backend-specific
 //! setup stays here, while data operations share numbered SQL parameters.
 mod postgres;
 pub(super) mod sqlite;
 
 use crate::config::Database;
 use anyhow::Result;
+use sqlx::any::AnyPoolOptions;
 use sqlx::{Any, AnyPool, Transaction};
 use std::path::{Path, PathBuf};
 
@@ -28,7 +29,21 @@ enum Lease {
 
 pub(super) struct Catalog {
     pub pool: AnyPool,
+    pub(super) writer: AnyPool,
     lease: Lease,
+}
+
+// Transactions sharing the manifest lock must never queue in the general pool.
+// A pool of one holds the slot through commit, rollback and cancellation.
+// Offline commands are sequential and share a single connection.
+async fn pools(options: AnyPoolOptions, url: &str, mode: Mode) -> sqlx::Result<(AnyPool, AnyPool)> {
+    let writer = options.clone().max_connections(1).connect_lazy(url)?;
+    let general = if mode == Mode::Serve {
+        options.max_connections(7).connect(url).await?
+    } else {
+        writer.clone()
+    };
+    Ok((general, writer))
 }
 
 impl Catalog {
@@ -42,6 +57,16 @@ impl Catalog {
 
     pub fn is_postgres(&self) -> bool {
         matches!(self.lease, Lease::Postgres { .. })
+    }
+
+    // SQLite has one writer even for independent statements. PostgreSQL can
+    // run those in parallel, outside the manifest transaction lock.
+    pub(super) fn autocommit(&self) -> &AnyPool {
+        if self.is_postgres() {
+            &self.pool
+        } else {
+            &self.writer
+        }
     }
 
     pub async fn check(&self) -> Result<()> {
@@ -68,7 +93,7 @@ impl Catalog {
     // Serialize manifest changes and last-reference decisions. Both backends
     // reserve the writer in the BEGIN round trip, never during Telegram I/O.
     pub(super) async fn write(&self) -> sqlx::Result<Transaction<'static, Any>> {
-        self.pool
+        self.writer
             .begin_with(if self.is_postgres() {
                 "BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(1952920372)"
             } else {

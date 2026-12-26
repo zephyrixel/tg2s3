@@ -21,6 +21,9 @@ struct Backend(Engine);
 // operations retain the S3 trait's NotImplemented response.
 macro_rules! operations {
     ($($op:ident($input:ident) -> $output:ident = $handler:path;)+) => {
+        #[cfg(test)]
+        pub(super) const INPUTS: &[&str] = &[$(stringify!($input)),+];
+
         #[async_trait::async_trait]
         impl S3 for Backend {
             $(

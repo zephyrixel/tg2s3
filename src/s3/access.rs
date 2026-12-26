@@ -1,7 +1,7 @@
-use super::{Engine, Query, RequestError, RequestLog, acl, headers};
+use super::{Engine, Query, RequestError, RequestLog, headers, parameters};
 use crate::config::Config;
 use anyhow::{Result, bail, ensure};
-use http::{Method, header};
+use http::header;
 use s3s::access::{S3Access, S3AccessContext};
 use s3s::host::{S3Host, VirtualHost};
 use s3s::{S3Request, S3Result};
@@ -67,7 +67,10 @@ impl S3Access for Policy {
         let access = self
             .authorize(cx, &query)
             .map_err(|error| log.error(error, cx.method()))?;
-        validate(cx, &query).map_err(|error| log.error(error, cx.method()))?;
+        let op = cx.s3_op().name();
+        parameters::validate(op, cx.method(), cx.credentials().is_some(), &query)
+            .and_then(|()| headers::validate(op, cx.headers()))
+            .map_err(|error| log.error(error, cx.method()))?;
         if matches!(access, Access::Public(_) | Access::Anonymous)
             && let Some(bucket) = cx.s3_path().get_bucket_name()
         {
@@ -122,162 +125,4 @@ impl Policy {
         }
         bail!(RequestError::AccessDenied)
     }
-}
-
-// s3s tolerates unmodeled query parameters. Bind each selector to its
-// operation so a typo or a mixed request can never overwrite or delete data.
-fn selector_operations(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "acl" => &[
-            "GetBucketAcl",
-            "PutBucketAcl",
-            "GetObjectAcl",
-            "PutObjectAcl",
-        ],
-        "publicAccessBlock" => &[
-            "GetPublicAccessBlock",
-            "PutPublicAccessBlock",
-            "DeletePublicAccessBlock",
-        ],
-        "ownershipControls" => &[
-            "GetBucketOwnershipControls",
-            "PutBucketOwnershipControls",
-            "DeleteBucketOwnershipControls",
-        ],
-        "tagging" => &[
-            "GetObjectTagging",
-            "PutObjectTagging",
-            "DeleteObjectTagging",
-            "GetBucketTagging",
-            "PutBucketTagging",
-            "DeleteBucketTagging",
-        ],
-        "versioning" => &["GetBucketVersioning", "PutBucketVersioning"],
-        "versions" | "version-id-marker" => &["ListObjectVersions"],
-        "key-marker" => &["ListObjectVersions", "ListMultipartUploads"],
-        "versionId" => &[
-            "GetObject",
-            "HeadObject",
-            "GetObjectAttributes",
-            "DeleteObject",
-            "GetObjectAcl",
-            "PutObjectAcl",
-            "GetObjectTagging",
-            "PutObjectTagging",
-            "DeleteObjectTagging",
-        ],
-        _ => return None,
-    })
-}
-
-fn validate(cx: &S3AccessContext<'_>, query: &Query) -> Result<()> {
-    let op = cx.s3_op().name();
-    let mut selectors = std::collections::HashSet::new();
-    for (name, value) in query {
-        if let Some(operations) = selector_operations(name) {
-            ensure!(selectors.insert(name), RequestError::InvalidArgument);
-            match name.as_str() {
-                "versionId" | "version-id-marker" => {
-                    ensure!(!value.is_empty(), RequestError::InvalidArgument)
-                }
-                "key-marker" => {}
-                _ => ensure!(value.is_empty(), RequestError::InvalidRequest),
-            }
-            let error = if name.ends_with("-marker") {
-                RequestError::InvalidArgument
-            } else {
-                RequestError::InvalidRequest
-            };
-            ensure!(operations.contains(&op), error);
-            continue;
-        }
-        if name.starts_with("response-") {
-            ensure!(cx.credentials().is_some(), RequestError::AccessDenied);
-        }
-        if matches!(*cx.method(), Method::GET | Method::HEAD)
-            || name == "x-id"
-            || matches!(
-                name.as_str(),
-                "X-Amz-Algorithm"
-                    | "X-Amz-Credential"
-                    | "X-Amz-SignedHeaders"
-                    | "X-Amz-Date"
-                    | "X-Amz-Expires"
-                    | "X-Amz-Signature"
-                    | "X-Amz-Security-Token"
-                    | "X-Amz-Content-Sha256"
-            )
-        {
-            continue;
-        }
-        let allowed = match name.as_str() {
-            "cors" => matches!(op, "PutBucketCors" | "DeleteBucketCors"),
-            "uploads" => op == "CreateMultipartUpload",
-            "delete" => op == "DeleteObjects",
-            "uploadId" => matches!(
-                op,
-                "AbortMultipartUpload"
-                    | "CompleteMultipartUpload"
-                    | "UploadPart"
-                    | "UploadPartCopy"
-            ),
-            "partNumber" => matches!(op, "UploadPart" | "UploadPartCopy"),
-            _ => false,
-        };
-        ensure!(allowed, RequestError::NotImplemented);
-    }
-    validate_headers(op, cx.headers())
-}
-
-fn validate_headers(op: &str, headers: &http::HeaderMap) -> Result<()> {
-    headers::check_features(headers)?;
-    if let Some(value) = headers::single(headers, "x-amz-acl")? {
-        ensure!(
-            matches!(
-                op,
-                "CreateBucket"
-                    | "PutObject"
-                    | "CopyObject"
-                    | "CreateMultipartUpload"
-                    | "PutBucketAcl"
-                    | "PutObjectAcl"
-            ),
-            RequestError::InvalidRequest
-        );
-        acl::check_canned(value)?;
-    }
-    if let Some(value) = headers::single(headers, "x-amz-object-ownership")? {
-        ensure!(op == "CreateBucket", RequestError::InvalidRequest);
-        acl::check_ownership(value)?;
-    }
-    if headers.contains_key("x-amz-mfa") {
-        bail!(RequestError::NotImplemented);
-    }
-    if let Some(source) = headers::single(headers, "x-amz-copy-source")?
-        && let Some((_, query)) = source.split_once('?')
-    {
-        ensure!(
-            query.starts_with("versionId=") && !query.contains(['&', '?']),
-            RequestError::InvalidArgument
-        );
-    }
-    if headers.contains_key("x-amz-copy-source") && !matches!(op, "CopyObject" | "UploadPartCopy")
-        || headers::single(headers, "x-amz-tagging")?.is_some()
-            && !matches!(op, "PutObject" | "CreateMultipartUpload" | "CopyObject")
-        || headers::single(headers, "x-amz-tagging-directive")?.is_some() && op != "CopyObject"
-        || headers.contains_key("x-amz-copy-source-range") && op != "UploadPartCopy"
-        || headers.contains_key("x-amz-checksum-algorithm")
-            && !matches!(
-                op,
-                "PutObject" | "UploadPart" | "CreateMultipartUpload" | "CopyObject"
-            )
-        || headers.contains_key("x-amz-checksum-type")
-            && !matches!(
-                op,
-                "PutObject" | "UploadPart" | "CreateMultipartUpload" | "CompleteMultipartUpload"
-            )
-    {
-        bail!(RequestError::InvalidRequest);
-    }
-    Ok(())
 }

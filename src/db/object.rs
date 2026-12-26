@@ -1,8 +1,7 @@
 use super::bucket::Bucket;
 use super::version::{NewVersion, check_condition};
 use crate::model::{
-    ListingRecord, ObjectCondition, ObjectHead, ObjectRecord, UploadMetadata, VersionId,
-    VersionSelector, key_successor,
+    ObjectCondition, ObjectHead, ObjectRecord, UploadMetadata, VersionId, VersionSelector,
 };
 use crate::request_error::RequestError;
 use anyhow::Result;
@@ -72,68 +71,6 @@ impl Db {
             modified_at: row.get("modified_at"),
             blocks,
         }))
-    }
-
-    /// Lists keys under `prefix` starting from the `lower` bound (`>=` when
-    /// `lower_inclusive`, `>` otherwise). Plain range comparisons keep the
-    /// query on the `visible_keys` index. The prefix constraint is the
-    /// half-open range `[prefix, key_successor(prefix))`.
-    pub async fn list_objects(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        lower: &str,
-        lower_inclusive: bool,
-        limit: usize,
-    ) -> Result<Vec<ListingRecord>> {
-        let (lower, lower_inclusive) = if lower < prefix {
-            (prefix, true)
-        } else {
-            (lower, lower_inclusive)
-        };
-        let upper = if prefix.is_empty() {
-            None
-        } else {
-            key_successor(prefix)
-        };
-        let comparison = if lower_inclusive { ">=" } else { ">" };
-        let mut sql = format!(
-            "SELECT object_key, size, etag, modified_at
-             FROM objects
-             WHERE bucket_id=(SELECT id FROM buckets WHERE name=$1)
-               AND noncurrent_since IS NULL AND is_marker=0 AND object_key {comparison} $2"
-        );
-        if upper.is_some() {
-            sql.push_str(" AND object_key < $3 ORDER BY object_key LIMIT $4");
-        } else {
-            sql.push_str(" ORDER BY object_key LIMIT $3");
-        }
-        // One bounded page per SQLite worker message avoids converting
-        // every cell through SQLx Any. Keep ORDER BY and LIMIT on the index.
-        if !self.catalog.is_postgres() {
-            let page = format!(
-                "SELECT json_group_array(json_array(object_key,size,etag,modified_at)) FROM ({sql})"
-            );
-            let mut query = sqlx::query_scalar::<_, String>(&page)
-                .bind(bucket)
-                .bind(lower);
-            if let Some(upper) = upper {
-                query = query.bind(upper);
-            }
-            let json = query
-                .bind(limit as i64)
-                .fetch_one(&self.catalog.pool)
-                .await?;
-            return Ok(serde_json::from_str(&json)?);
-        }
-        let mut query = sqlx::query_as(&sql).bind(bucket).bind(lower);
-        if let Some(upper) = &upper {
-            query = query.bind(upper);
-        }
-        Ok(query
-            .bind(limit as i64)
-            .fetch_all(&self.catalog.pool)
-            .await?)
     }
 
     pub(crate) async fn has_foreign_blocks(&self, object_id: i64, storage_id: i64) -> Result<bool> {

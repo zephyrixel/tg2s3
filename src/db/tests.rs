@@ -409,6 +409,16 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
         db.delete_object("bucket", "two", &ObjectCondition::default())
             .await?
     );
+    // Force a second page with a tied timestamp and a pinned first row.
+    let next = db.add_staged_block(&block(1000, 1)).await?;
+    assert_eq!(db.queue_stale_blocks(now() + 1, 1).await?, 1);
+    sqlx::query("UPDATE gc_queue SET next_attempt=1")
+        .execute(db.pool())
+        .await?;
+    let (jobs, skipped) = db.select_gc(now(), 1).await?;
+    assert_eq!(skipped, 1);
+    assert_eq!(jobs[0].block_id, next);
+    db.gc_success(next).await?;
     // The first wake is the release. The skipped block must wake the worker
     // a second time when the last download closes.
     use futures_util::FutureExt;
@@ -935,14 +945,60 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
     db.verify_integrity().await
 }
 
+async fn check_writer_queue(db: &Db) -> Result<()> {
+    // Fill the serialized queue with more writers than worker connections.
+    // A read must finish before we release the uncommitted writer.
+    let mut tx = db.catalog.write().await?;
+    sqlx::query("INSERT INTO buckets(name,created_at) VALUES('uncommitted',1)")
+        .execute(&mut *tx)
+        .await?;
+    let pending = futures_util::future::join_all((0..12).map(|i| async move {
+        if i % 2 == 0 || db.catalog.is_postgres() {
+            db.catalog.write().await?.commit().await?;
+        } else {
+            db.create_bucket("queued").await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }));
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let visible = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        db.bucket_exists("uncommitted"),
+    )
+    .await??;
+    assert!(!visible);
+    if db.catalog.is_postgres() {
+        // An unrelated single statement has no reason to wait on the manifest lock.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            db.create_bucket("queued"),
+        )
+        .await??;
+    }
+    drop(tx);
+    for result in pending.await {
+        result?;
+    }
+    assert!(!db.bucket_exists("uncommitted").await?);
+    db.delete_bucket("queued").await
+}
+
+#[tokio::test]
+async fn sqlite_queued_writes_leave_readers_available() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Db::open(&dir.path().join("catalog.sqlite3")).await?;
+    check_writer_queue(&db).await
+}
+
 #[tokio::test]
 async fn sqlite_pool_always_uses_full_and_foreign_keys() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("catalog ?#%23.sqlite3");
     let db = Db::open(&path).await?;
     let mut held = Vec::new();
-    for _ in 0..3 {
-        let mut conn = db.catalog.pool.acquire().await?;
+    for pool in [&db.catalog.writer, &db.catalog.pool, &db.catalog.pool] {
+        let mut conn = pool.acquire().await?;
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&mut *conn)
             .await?;
@@ -979,6 +1035,7 @@ async fn postgres_catalog_ownership_and_reopen(
     )?;
     assert_eq!(config.database.to_string(), "PostgreSQL");
     let db = Db::connect(&config).await?;
+    check_writer_queue(&db).await?;
     assert!(Db::connect(&config).await.is_err());
     assert!(CatalogSnapshot::connect(&config.database).await.is_err());
     db.create_bucket("test").await?;
@@ -1008,6 +1065,7 @@ async fn postgres_catalog_ownership_and_reopen(
     }
     let bindings = db.bind_stores(&[("backup", 2, -2), ("", 1, -1)]).await?;
     assert_eq!(bindings, [1, 0]);
+    db.catalog.writer.close().await;
     db.catalog.pool.close().await;
     drop(db);
     let db = Db::connect(&config).await?;
@@ -1016,6 +1074,7 @@ async fn postgres_catalog_ownership_and_reopen(
         bindings,
         db.bind_stores(&[("backup", 2, -2), ("", 1, -1)]).await?
     );
+    db.catalog.writer.close().await;
     db.catalog.pool.close().await;
     drop(db);
     let snapshot = CatalogSnapshot::connect(&config.database).await?;
@@ -1036,4 +1095,5 @@ async fn postgres_catalog_ownership_and_reopen(
     Ok(())
 }
 
+mod batches;
 mod versioning;

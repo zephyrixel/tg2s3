@@ -16,6 +16,7 @@ mod bucket;
 mod expiry;
 mod gc;
 mod inspection;
+mod listing;
 mod multipart;
 mod object;
 mod packs;
@@ -29,7 +30,6 @@ mod tagging;
 #[cfg(test)]
 mod tests;
 mod version;
-mod version_listing;
 
 use crate::config::{Config, Database};
 use anyhow::Result;
@@ -92,7 +92,7 @@ impl Db {
         sqlx::query(
             "UPDATE telegram_upload_attempts SET state = 'unknown' WHERE state = 'sending'",
         )
-        .execute(&catalog.pool)
+        .execute(catalog.autocommit())
         .await?;
         // The catalog lock excludes other writers. Restore active limits once
         // so each temporary upload part can check its bot without SQL.

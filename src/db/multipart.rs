@@ -1,7 +1,7 @@
 use crate::checksum::{Checksum, ChecksumSpec};
 use crate::model::{
-    MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord, UploadListing,
-    UploadRecord, VersionId, key_successor,
+    MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord, UploadRecord,
+    VersionId,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
@@ -147,61 +147,6 @@ impl Db {
             }
         }
         Ok((spec, parts))
-    }
-
-    pub(crate) async fn scan_multipart_uploads(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        lower: &str,
-        inclusive: bool,
-        after_upload: Option<(i64, &str)>,
-        limit: usize,
-    ) -> Result<Vec<UploadListing>> {
-        // Bind a real upper bound so a narrow or empty prefix stops at
-        // its successor. A marker inside one key seeks by its full cursor.
-        let mut sql = String::from(
-            "SELECT object_key, upload_id, created_at FROM multipart_uploads
-             WHERE kind='multipart' AND bucket_id = (SELECT id FROM buckets WHERE name=$1)",
-        );
-        let cursor = if prefix > lower || inclusive {
-            sql.push_str(" AND object_key >= $2");
-            None
-        } else if let Some(cursor) = after_upload {
-            sql.push_str(" AND (object_key, created_at, upload_id) > ($2, $3, $4)");
-            Some(cursor)
-        } else {
-            sql.push_str(" AND object_key > $2");
-            None
-        };
-        let upper = key_successor(prefix);
-        let mut next = if cursor.is_some() { 5 } else { 3 };
-        if upper.is_some() {
-            sql.push_str(&format!(" AND object_key < ${next}"));
-            next += 1;
-        }
-        sql.push_str(&format!(
-            " ORDER BY object_key, created_at, upload_id LIMIT ${next}"
-        ));
-        let mut query = sqlx::query(&sql).bind(bucket).bind(prefix.max(lower));
-        if let Some((time, id)) = cursor {
-            query = query.bind(time).bind(id);
-        }
-        if let Some(upper) = upper {
-            query = query.bind(upper);
-        }
-        let rows = query
-            .bind(i64::try_from(limit)?)
-            .fetch_all(&self.catalog.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| UploadListing {
-                key: row.get("object_key"),
-                upload_id: row.get("upload_id"),
-                created_at: row.get("created_at"),
-            })
-            .collect())
     }
 
     pub async fn commit_upload(

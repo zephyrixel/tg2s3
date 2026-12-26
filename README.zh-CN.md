@@ -171,6 +171,8 @@ sslmode = "verify-full"
 
 已有连接串时，保留 `backend = "postgres"`，其余字段换为 `url = "postgresql://user:password@host/tg2s3"`。两种写法不能混用。
 
+服务运行时，SQLite 使用 1 个写连接和最多 7 个读连接。PostgreSQL 最多使用 9 个连接，其中 1 个持有实例锁，1 个执行需要串行化的目录事务，其余 7 个可并行处理读取和独立写入。
+
 **切换数据库不会迁移已有对象索引。** 切换前请停服并备份。详见[数据库配置和备份](docs/configuration.md#catalog-database)。
 
 ## 其他安装方式

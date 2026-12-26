@@ -64,7 +64,7 @@ impl Db {
         )
         .bind(now - RECEIPT_TTL)
         .bind(limit as i64)
-        .execute(&self.catalog.pool)
+        .execute(self.catalog.autocommit())
         .await?;
         Ok(deleted.rows_affected() as usize)
     }

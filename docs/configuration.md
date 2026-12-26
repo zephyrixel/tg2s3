@@ -158,7 +158,10 @@ path = "data/catalog.sqlite3"
 ```
 
 The optional `path` is relative to the directory containing `config.toml`.
-SQLite writers always use WAL and `synchronous=FULL`. When upgrading from
+SQLite uses WAL and `synchronous=FULL`. One connection handles writes.
+Up to seven connections remain available for reads while writers wait.
+
+When upgrading from
 v0.1.0, move any custom top-level `db_path` to `path` in this section,
 keeping its value unchanged. The default location is unchanged.
 
@@ -193,8 +196,9 @@ url = "postgresql://tg2s3:password@db.example.org/tg2s3?sslmode=verify-full"
 Create a dedicated UTF-8 database. Give the service role ownership of the
 `tg2s3` schema or permission to create it. Use a direct connection or a
 session pool. The gateway uses session advisory locks and up to nine
-connections including the owner. Use a nearby server to minimize transaction
-latency.
+connections including the owner. One worker connection handles transactions
+that share the catalog write lock. The other seven can run reads and independent
+writes concurrently. Use a nearby server to minimize transaction latency.
 
 ### Switching and backups
 

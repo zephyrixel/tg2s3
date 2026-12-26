@@ -89,7 +89,7 @@ impl Db {
         ))
         .bind(through_ms)
         .bind(serde_json::to_string(busy)?)
-        .execute(&self.catalog.pool)
+        .execute(self.catalog.autocommit())
         .await?;
         Ok(())
     }
@@ -111,7 +111,7 @@ impl Db {
              )",
         )
         .bind(serde_json::to_string(busy)?)
-        .execute(&self.catalog.pool)
+        .execute(self.catalog.autocommit())
         .await?;
         Ok(())
     }

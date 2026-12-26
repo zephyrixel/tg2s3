@@ -3,8 +3,8 @@ use crate::block_store::Store;
 use crate::checksum::{Algorithm, ChecksumSpec};
 use crate::limits::check_size;
 use crate::model::{
-    MultipartPage, MultipartSearch, PartListing, PartRecord, UploadMetadata, UploadRecord,
-    common_prefix, key_successor,
+    ListEntry, MultipartPage, MultipartSearch, PartListing, PartRecord, UploadMetadata,
+    UploadRecord,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
@@ -93,86 +93,34 @@ impl Engine {
         bucket: &str,
         request: MultipartSearch<'_>,
     ) -> Result<MultipartPage> {
-        self.require_bucket(bucket).await?;
-        let mut page = MultipartPage {
+        let after = match request.upload_id_marker {
+            Some(id) if request.limit > 0 => Some((
+                upload_id_timestamp(id).ok_or(RequestError::InvalidArgument)?,
+                id,
+            )),
+            _ => None,
+        };
+        let page = self.db.list_uploads(bucket, request, after).await?;
+        let mut result = MultipartPage {
             uploads: Vec::new(),
             common_prefixes: Vec::new(),
             next: None,
         };
-        if request.limit == 0 {
-            return Ok(page);
+        if page.truncated
+            && let Some(last) = page.entries.last()
+        {
+            result.next = Some(match last {
+                ListEntry::Prefix(dir) => (dir.clone(), None),
+                ListEntry::Value(u) => (u.key.clone(), Some(u.upload_id.clone())),
+            });
         }
-        let mut lower = request.marker.to_string();
-        let mut after = match request.upload_id_marker {
-            Some(id) => Some((
-                upload_id_timestamp(id).ok_or(RequestError::InvalidArgument)?,
-                id.to_owned(),
-            )),
-            None => None,
-        };
-        let mut inclusive = false;
-        let mut last = None;
-        const BATCH: usize = 128;
-        'fetch: loop {
-            let rows = self
-                .db
-                .scan_multipart_uploads(
-                    bucket,
-                    request.prefix,
-                    &lower,
-                    inclusive,
-                    after
-                        .as_ref()
-                        .map(|(timestamp, id)| (*timestamp, id.as_str())),
-                    BATCH,
-                )
-                .await?;
-            let count = rows.len();
-            for upload in rows {
-                // The previous row may have jumped beyond an entire prefix
-                // within this batch. Do not re-emit it on the next iteration.
-                if upload.key < lower
-                    || (upload.key == lower
-                        && !inclusive
-                        && after.as_ref().is_none_or(|(ts, id)| {
-                            (upload.created_at, upload.upload_id.as_str()) <= (*ts, id.as_str())
-                        }))
-                {
-                    continue;
-                }
-                if let Some(prefix) = common_prefix(&upload.key, request.prefix, request.delimiter)
-                {
-                    if prefix.as_str() > request.marker {
-                        if page.uploads.len() + page.common_prefixes.len() == request.limit {
-                            page.next = last;
-                            break 'fetch;
-                        }
-                        last = Some((prefix.clone(), None));
-                        page.common_prefixes.push(prefix.clone());
-                    }
-                    let Some(successor) = key_successor(&prefix) else {
-                        break 'fetch;
-                    };
-                    lower = successor;
-                    inclusive = true;
-                    after = None;
-                } else {
-                    if page.uploads.len() + page.common_prefixes.len() == request.limit {
-                        page.next = last;
-                        break 'fetch;
-                    }
-                    lower = upload.key.clone();
-                    after = Some((upload.created_at, upload.upload_id.clone()));
-                    inclusive = false;
-                    last = Some((upload.key.clone(), Some(upload.upload_id.clone())));
-                    page.uploads.push(upload);
-                }
-            }
-            if count < BATCH {
-                break;
+        for entry in page.entries {
+            match entry {
+                ListEntry::Prefix(dir) => result.common_prefixes.push(dir),
+                ListEntry::Value(u) => result.uploads.push(u),
             }
         }
-        Ok(page)
+        Ok(result)
     }
 
     pub(super) async fn part_destination(

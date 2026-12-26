@@ -132,14 +132,7 @@ pub(super) async fn prepare(
     object: bool,
 ) -> Result<Body> {
     let headers = &parts.headers;
-    let control = query.iter().find_map(|(name, _)| match name.as_str() {
-        "tagging" => Some("Tagging"),
-        "versioning" => Some("VersioningConfiguration"),
-        "publicAccessBlock" => Some("PublicAccessBlockConfiguration"),
-        "ownershipControls" => Some("OwnershipControls"),
-        "acl" => Some("AccessControlPolicy"),
-        _ => None,
-    });
+    let control = super::parameters::xml_root(query);
     if !matches!(parts.method, Method::PUT | Method::POST | Method::DELETE)
         || (parts.method == Method::PUT
             && object
