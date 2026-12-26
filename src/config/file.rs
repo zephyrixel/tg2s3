@@ -9,7 +9,7 @@ struct Settings {
     listen: Option<SocketAddr>,
     log: Option<String>,
     data_dir: Option<PathBuf>,
-    db_path: Option<PathBuf>,
+    database: database::Settings,
     telegram: Telegram,
     buckets: BTreeMap<String, Bucket>,
     s3: S3,
@@ -114,10 +114,7 @@ impl Config {
 impl Settings {
     fn resolve(self, base: &Path) -> Result<Config> {
         let data_dir = base.join(self.data_dir.unwrap_or_else(|| "data".into()));
-        let db_path = self
-            .db_path
-            .map(|p| base.join(p))
-            .unwrap_or_else(|| data_dir.join("tg2s3.sqlite3"));
+        let database = self.database.resolve(base, &data_dir)?;
         let max_concurrent_uploads = self.transfer.max_concurrent_uploads.unwrap_or(4);
         let max_concurrent_downloads = self.transfer.max_concurrent_downloads.unwrap_or(16);
         let pool_size = max_concurrent_uploads
@@ -163,7 +160,7 @@ impl Settings {
         }
         let config = Config {
             data_dir,
-            db_path,
+            database,
             listen: self.listen.unwrap_or(([127, 0, 0, 1], 9000).into()),
             log: self.log.unwrap_or_else(|| "info".into()),
             packing: PackingConfig {

@@ -5,8 +5,7 @@ use crate::model::{
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
-use sqlx::types::Json;
-use sqlx::{QueryBuilder, Row};
+use sqlx::Row;
 
 use super::Db;
 use super::parts::verify_parts_tx;
@@ -26,8 +25,8 @@ impl Db {
         let result = sqlx::query(
             "INSERT INTO multipart_uploads
              (upload_id, bucket, object_key, metadata_json, kind, created_at, expires_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?5 = 'multipart' THEN ?6 + ?7 END
-             WHERE EXISTS(SELECT 1 FROM buckets WHERE name = ?2)",
+             SELECT $1, $2, $3, $4, $5, $6, CASE WHEN $5 = 'multipart' THEN $6 + $7 END
+             WHERE EXISTS(SELECT 1 FROM buckets WHERE name = $2)",
         )
         .bind(&upload.upload_id)
         .bind(&upload.bucket)
@@ -36,8 +35,9 @@ impl Db {
         .bind(&upload.kind)
         .bind(upload.created_at)
         .bind(i64::from(ttl_hours) * 3600)
-        .execute(&self.pool)
-        .await?;
+        .execute(&self.catalog.pool)
+        .await
+        .map_err(|err| super::bucket::bucket_conflict(err, RequestError::NoSuchBucket))?;
         if result.rows_affected() != 1 {
             bail!(RequestError::NoSuchBucket);
         }
@@ -53,29 +53,29 @@ impl Db {
         upload: &str,
         replacing: Option<i32>,
     ) -> Result<Option<ChecksumSpec>> {
-        let (found, spec) = sqlx::query_as::<_, (bool, Option<Json<ChecksumSpec>>)>(
-            "SELECT u.upload_id IS NOT NULL,
+        let (found, spec) = sqlx::query_as::<_, (i32, Option<String>)>(
+            "SELECT CAST(u.upload_id IS NOT NULL AS INTEGER),
                     coalesce(json_extract(u.metadata_json, '$.checksum_spec'),
-                    CASE WHEN ?4 IS NOT NULL THEN (
+                    CASE WHEN $4 IS NOT NULL THEN (
                         SELECT json_extract(p.checksum_json, '$.spec') FROM multipart_parts p
-                        WHERE p.upload_id = u.upload_id AND p.part_number <> ?4
+                        WHERE p.upload_id = u.upload_id AND p.part_number <> $4
                           AND p.checksum_json IS NOT NULL ORDER BY p.part_number LIMIT 1
                     ) END)
              FROM buckets b LEFT JOIN multipart_uploads u
-               ON u.bucket = b.name AND u.upload_id = ?1 AND u.object_key = ?3 AND u.kind = 'multipart'
-             WHERE b.name = ?2",
+               ON u.bucket = b.name AND u.upload_id = $1 AND u.object_key = $3 AND u.kind = 'multipart'
+             WHERE b.name = $2",
         )
         .bind(upload)
         .bind(bucket)
         .bind(key)
         .bind(replacing)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.catalog.pool)
         .await?
         .ok_or(RequestError::NoSuchBucket)?;
-        if !found {
+        if found == 0 {
             bail!(RequestError::NoSuchUpload);
         }
-        Ok(spec.map(|Json(spec)| spec))
+        Ok(spec.as_deref().map(serde_json::from_str).transpose()?)
     }
 
     pub(crate) async fn part_page(
@@ -93,23 +93,24 @@ impl Db {
                     json_extract(u.metadata_json, '$.checksum_spec') AS spec,
                     COALESCE(p.modified_at, u.created_at) AS modified_at
              FROM multipart_uploads u LEFT JOIN multipart_parts p
-               ON p.upload_id = u.upload_id AND p.part_number > ?4
-             WHERE u.upload_id = ?1 AND u.bucket = ?2 AND u.object_key = ?3
+               ON p.upload_id = u.upload_id AND p.part_number > $4
+             WHERE u.upload_id = $1 AND u.bucket = $2 AND u.object_key = $3
                AND u.kind = 'multipart'
-             ORDER BY p.part_number LIMIT ?5",
+             ORDER BY p.part_number LIMIT $5",
         )
         .bind(upload)
         .bind(bucket)
         .bind(key)
         .bind(marker)
         .bind(i64::try_from(limit.max(1))?)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.catalog.pool)
         .await?;
         let spec = rows
             .first()
             .ok_or(RequestError::NoSuchUpload)?
-            .try_get::<Option<Json<ChecksumSpec>>, _>("spec")?
-            .map(|s| s.0);
+            .try_get::<Option<&str>, _>("spec")?
+            .map(serde_json::from_str::<ChecksumSpec>)
+            .transpose()?;
         let mut parts = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(number) = row.get::<Option<i32>, _>("part_number") {
@@ -119,8 +120,9 @@ impl Db {
                     etag: row.get("etag"),
                     modified_at: row.get("modified_at"),
                     checksum: row
-                        .try_get::<Option<Json<Checksum>>, _>("checksum_json")?
-                        .map(|c| c.0),
+                        .try_get::<Option<&str>, _>("checksum_json")?
+                        .map(serde_json::from_str::<Checksum>)
+                        .transpose()?,
                 });
             }
         }
@@ -138,30 +140,40 @@ impl Db {
     ) -> Result<Vec<UploadListing>> {
         // Bind a real upper bound so a narrow or empty prefix stops at
         // its successor. A marker inside one key seeks by its full cursor.
-        let mut sql = QueryBuilder::new(
+        let mut sql = String::from(
             "SELECT object_key, upload_id, created_at FROM multipart_uploads
-             WHERE kind='multipart' AND bucket = ",
+             WHERE kind='multipart' AND bucket = $1",
         );
-        sql.push_bind(bucket);
-        if prefix > lower || inclusive {
-            sql.push(" AND object_key >= ").push_bind(prefix.max(lower));
-        } else if let Some((time, id)) = after_upload {
-            sql.push(" AND (object_key, created_at, upload_id) > (")
-                .push_bind(lower)
-                .push(", ")
-                .push_bind(time)
-                .push(", ")
-                .push_bind(id)
-                .push(")");
+        let cursor = if prefix > lower || inclusive {
+            sql.push_str(" AND object_key >= $2");
+            None
+        } else if let Some(cursor) = after_upload {
+            sql.push_str(" AND (object_key, created_at, upload_id) > ($2, $3, $4)");
+            Some(cursor)
         } else {
-            sql.push(" AND object_key > ").push_bind(lower);
+            sql.push_str(" AND object_key > $2");
+            None
+        };
+        let upper = key_successor(prefix);
+        let mut next = if cursor.is_some() { 5 } else { 3 };
+        if upper.is_some() {
+            sql.push_str(&format!(" AND object_key < ${next}"));
+            next += 1;
         }
-        if let Some(upper) = key_successor(prefix) {
-            sql.push(" AND object_key < ").push_bind(upper);
+        sql.push_str(&format!(
+            " ORDER BY object_key, created_at, upload_id LIMIT ${next}"
+        ));
+        let mut query = sqlx::query(&sql).bind(bucket).bind(prefix.max(lower));
+        if let Some((time, id)) = cursor {
+            query = query.bind(time).bind(id);
         }
-        sql.push(" ORDER BY object_key, created_at, upload_id LIMIT ")
-            .push_bind(i64::try_from(limit)?);
-        let rows = sql.build().fetch_all(&self.pool).await?;
+        if let Some(upper) = upper {
+            query = query.bind(upper);
+        }
+        let rows = query
+            .bind(i64::try_from(limit)?)
+            .fetch_all(&self.catalog.pool)
+            .await?;
         Ok(rows
             .into_iter()
             .map(|row| UploadListing {
@@ -196,10 +208,10 @@ impl Db {
         if validate_parts_layout(&parts)? != size {
             bail!("object storage layout is invalid");
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.catalog.write().await?;
         let upload = sqlx::query(
             "SELECT upload_id, bucket, object_key, metadata_json, kind, created_at
-             FROM multipart_uploads WHERE upload_id = ?1",
+             FROM multipart_uploads WHERE upload_id = $1",
         )
         .bind(upload_id)
         .fetch_optional(&mut *tx)
@@ -219,7 +231,7 @@ impl Db {
         )
         .await?;
         // Keep every source span live until the new manifest is installed.
-        sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = ?1")
+        sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = $1")
             .bind(upload_id)
             .execute(&mut *tx)
             .await?;
@@ -235,24 +247,28 @@ impl Db {
         key: &str,
         fingerprint: &[u8],
     ) -> Result<Option<MultipartCompletion>> {
-        let receipt = sqlx::query_as::<_, (String, Option<Json<Checksum>>)>(
+        let receipt = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT etag, checksum_json FROM multipart_receipts
-             WHERE upload_id = ?1 AND bucket = ?2 AND object_key = ?3 AND fingerprint = ?4
-               AND completed_at > unixepoch() - ?5",
+             WHERE upload_id = $1 AND bucket = $2 AND object_key = $3 AND fingerprint = $4
+               AND completed_at > unixepoch() - $5",
         )
         .bind(upload_id)
         .bind(bucket)
         .bind(key)
         .bind(fingerprint)
         .bind(super::expiry::RECEIPT_TTL)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.catalog.pool)
         .await?;
-        Ok(receipt.map(|(etag, checksum)| MultipartCompletion {
-            checksum: checksum.map(|c| c.0),
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            etag,
-        }))
+        receipt
+            .map(|(etag, checksum)| {
+                Ok(MultipartCompletion {
+                    checksum: checksum.as_deref().map(serde_json::from_str).transpose()?,
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    etag,
+                })
+            })
+            .transpose()
     }
 
     /// The exclusive catalog lock means no PUT from a previous process can
@@ -261,7 +277,7 @@ impl Db {
         let ids = sqlx::query_scalar::<_, String>(
             "SELECT upload_id FROM multipart_uploads WHERE kind = 'put'",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.catalog.pool)
         .await?;
         for id in &ids {
             self.abort_upload(id).await?;
@@ -281,10 +297,10 @@ impl Db {
         upload_id: &str,
         expired_by: Option<i64>,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.catalog.write().await?;
         let removed = sqlx::query(
-            "DELETE FROM multipart_uploads WHERE upload_id = ?1
-             AND (?2 IS NULL OR (kind = 'multipart' AND expires_at <= ?2))",
+            "DELETE FROM multipart_uploads WHERE upload_id = $1
+             AND ($2 IS NULL OR (kind = 'multipart' AND expires_at <= $2))",
         )
         .bind(upload_id)
         .bind(expired_by)
@@ -295,7 +311,7 @@ impl Db {
         }
         let ids = sqlx::query_scalar::<_, i64>(
             "UPDATE telegram_blocks SET staging_upload_id = NULL
-             WHERE staging_upload_id = ?1 AND state = 'staged' RETURNING id",
+             WHERE staging_upload_id = $1 AND state = 'staged' RETURNING id",
         )
         .bind(upload_id)
         .fetch_all(&mut *tx)

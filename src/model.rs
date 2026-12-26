@@ -457,8 +457,9 @@ pub struct BucketRecord {
     pub created_at: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, sqlx::FromRow)]
 pub struct ListingRecord {
+    #[sqlx(rename = "object_key")]
     pub key: String,
     pub size: i64,
     pub etag: String,

@@ -5,4 +5,4 @@
 !LICENSE
 !config.example.toml
 !src/**/*.rs
-!migrations/*.sql
+!migrations/**/*.sql

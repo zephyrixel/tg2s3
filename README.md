@@ -8,7 +8,7 @@
 
 Use a private Telegram supergroup or channel as an S3-compatible object store.
 tg2s3 runs as one Rust process. It splits objects into Telegram documents and
-keeps the mapping from S3 keys to messages in a local SQLite catalog.
+keeps the mapping from S3 keys to messages in [SQLite or PostgreSQL](docs/configuration.md#catalog-database). SQLite is the default.
 
 - Use existing S3 clients with SigV4, presigned URLs, multipart uploads and range reads.
 - Assign credentials, public read prefixes and Telegram storage per bucket.
@@ -16,7 +16,7 @@ keeps the mapping from S3 keys to messages in a local SQLite catalog.
 - Optionally [pack small writes](docs/transfers.md#upload-packing) into fewer Telegram messages.
 
 > [!IMPORTANT]
-> **Back up the data directory.** Telegram messages alone cannot reconstruct
+> **Back up the data directory and the catalog database.** Telegram messages alone cannot reconstruct
 > the catalog. Pending packs may contain the only copy of acknowledged data.
 > Objects are stored in plaintext in the chat. Encrypt sensitive files before upload.
 
@@ -51,6 +51,10 @@ bucket named `assets` in `us-east-1`.
 Compose pins a version of [the GHCR image](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)
 and binds the host port to `127.0.0.1:9000`. On Linux, grant the container
 user read access to the configuration. The following uses `setfacl` from the `acl` package.
+
+The pinned `0.1.0` image supports the default SQLite setup. To use
+[`[database]`](docs/configuration.md#catalog-database), replace the first
+command below with `docker compose build tg2s3` to build this checkout.
 
 ```sh
 docker compose pull tg2s3 || docker compose build tg2s3
@@ -99,7 +103,7 @@ cargo build --release --locked
 | [Configuration](docs/configuration.md) | Multiple buckets, scoped keys, Docker, local Bot API and MTProto |
 | [S3 API and clients](docs/s3.md) | Supported operations, limitations, rclone, Cloudreve, CORS and reverse proxies |
 | [Transfers](docs/transfers.md) | Packing, concurrency, timeouts, disk usage and throttling |
-| [Operations](docs/operations.md) | Logs, backups, upgrades, SQLite, garbage collection and recovery |
+| [Operations](docs/operations.md) | Logs, backups, upgrades, catalog maintenance, garbage collection and recovery |
 
 Versioning, ACLs, server-side encryption and Object Lock are unsupported.
 Check [S3 compatibility](docs/s3.md#compatibility) before connecting a client.

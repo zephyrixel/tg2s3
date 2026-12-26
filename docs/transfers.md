@@ -131,9 +131,10 @@ packing = true
 
 **A successful packed write relies on local disk until Telegram confirms
 the message.** The service validates the body, syncs the appended bytes
-and commits their offsets to SQLite using full WAL synchronization. GET,
-Range, HEAD and copy work immediately. Keep `<db_path>.packs` (by default
-`data/tg2s3.sqlite3.packs`) on persistent storage. Protect its plaintext
+and commits their offsets to the catalog. GET,
+Range, HEAD and copy work immediately. Keep the pack directory on persistent storage.
+SQLite appends `.packs` to the catalog path (default `data/tg2s3.sqlite3.packs`).
+PostgreSQL uses `data_dir/postgres-<catalog-id>.packs`. Protect its plaintext
 contents and back it up together with the stopped catalog. Losing it can
 lose acknowledged data. Startup truncates uncommitted tails and refuses
 to serve if a required file is missing or short.

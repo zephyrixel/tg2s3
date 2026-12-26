@@ -179,7 +179,7 @@ async fn streamed_engine_with(
         ),
         dir.path(),
     )?;
-    let db = Db::open_with_packing(&config.db_path, true).await?;
+    let db = Db::connect(&config).await?;
     db.bind_stores(&[("", 7, -100)]).await?;
     db.create_bucket("bucket").await?;
     let client = Arc::new(Streamed::default());
@@ -451,10 +451,19 @@ async fn bot_config(dir: &tempfile::TempDir, setting: &str) -> Result<(Config, M
 
 #[tokio::test]
 async fn multipart_splits_only_its_own_tail_and_releases_it_on_completion() -> Result<()> {
+    multipart_packing(None).await
+}
+
+postgres_test!(postgres_multipart_packing, multipart_packing);
+
+async fn multipart_packing(postgres: Option<url::Url>) -> Result<()> {
     use crate::model::{CompletionRequest, RequestedPart};
 
     let dir = tempdir()?;
-    let (config, _) = bot_config(&dir, "telegram.document_size = 8").await?;
+    let (mut config, _) = bot_config(&dir, "telegram.document_size = 8").await?;
+    if let Some(url) = postgres {
+        config.database = crate::config::Database::Postgres(url);
+    }
     let engine = crate::bootstrap::prepare(config).await?;
     let start = async |key: &str| {
         engine
@@ -579,16 +588,25 @@ async fn flush_reports_catalog_failure_before_sending_and_preserves_local_bytes(
 
 #[tokio::test]
 async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> Result<()> {
+    pack_recovery(None).await
+}
+
+postgres_test!(postgres_pack_recovery, pack_recovery);
+
+async fn pack_recovery(postgres: Option<url::Url>) -> Result<()> {
     use crate::db::Recovery;
     use crate::model::BlockLocation;
     use std::io::Write;
 
     let dir = tempdir()?;
-    let (config, tg) = bot_config(
+    let (mut config, tg) = bot_config(
         &dir,
         "packing.max_pending_bytes = 6\ntransfer.max_wait_secs = 0",
     )
     .await?;
+    if let Some(url) = postgres {
+        config.database = crate::config::Database::Postgres(url);
+    }
     let engine = crate::bootstrap::prepare(config.clone()).await?;
     let a = put(&engine, "a", Bytes::from_static(b"one")).await?;
     let b = put(&engine, "b", Bytes::from_static(b"two")).await?;
@@ -629,9 +647,9 @@ async fn interrupted_send_keeps_the_committed_prefix_until_explicit_retry() -> R
         id,
         accept_duplicate,
     };
-    assert!(retry(false).apply(&config.db_path).await.is_err());
-    retry(true).apply(&config.db_path).await?;
-    let snapshot = crate::db::CatalogSnapshot::open(&config.db_path).await?;
+    assert!(retry(false).run(&config.database).await.is_err());
+    retry(true).run(&config.database).await?;
+    let snapshot = crate::db::CatalogSnapshot::connect(&config.database).await?;
     let attempts = snapshot.attempts(0, 10).await?;
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].filename(), "tg2s3-lost.pack");

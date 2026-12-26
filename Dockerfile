@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.title="tg2s3" \
-      org.opencontainers.image.description="S3-compatible object storage backed by Telegram and SQLite" \
+      org.opencontainers.image.description="S3-compatible object storage backed by Telegram with SQLite or PostgreSQL" \
       org.opencontainers.image.source="https://github.com/zephyrixel/tg2s3" \
       org.opencontainers.image.licenses="MIT"
 

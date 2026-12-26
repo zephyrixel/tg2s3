@@ -1,7 +1,7 @@
 # Operations and recovery
 
-Run only one tg2s3 process per data directory. Stop the server before running
-`inspect`, `doctor`, `compact`, `pack` or `gc` on the same volume. Writers take an exclusive
+Run only one tg2s3 process per catalog and data directory. Stop the server before running
+`inspect`, `doctor`, `compact`, `pack` or `gc` on the same volume. SQLite writers take an exclusive
 catalog lock (`<database>.tg2s3.lock`). Offline readers share the lock.
 Do not move or replace the database or lock file while it is open. Do not
 share one data directory between instances using different catalog paths.
@@ -37,6 +37,11 @@ the method and HTTP status or the RPC code and name when available. Bot API
 response descriptions can contain credentials and are omitted.
 
 ## Database migrations
+
+PostgreSQL uses the migrations under `migrations/postgres/`. Stop the service
+and back up both the database and local data directory before upgrading.
+PostgreSQL inspection requires a database connection. The `compact` command
+and the SQLite migration notes below apply only to file catalogs.
 
 Migration files are kept in the repository-level `migrations/` directory and
 are embedded into the binary by SQLx. Production migrations are forward-only;
@@ -102,7 +107,7 @@ refuses changes to an existing storage identity.
 
 ## Cleanup and recovery
 
-An S3 deletion takes effect at the SQLite commit. Removing the last object
+An S3 deletion takes effect at the catalog commit. Removing the last object
 or multipart span queues the document in that same transaction. A copy of
 even a small range keeps the entire Telegram document alive. Downloads pin
 the blocks they read until they finish or disconnect.
@@ -153,7 +158,7 @@ tg2s3 gc ack-deleted --storage-id 0 --chat-id=-1001234567890 --message-id 123
 tg2s3 gc --limit 100
 ```
 
-- `inspect` checks SQLite integrity, foreign keys, queue and reference
+- `inspect` checks SQLite integrity and foreign keys or PostgreSQL constraint validation, plus queue and reference
   consistency. It reports bucket count, unknown sends, pending and blocked
   jobs, the earliest pending time and local pack usage. `--blocked` lists message
   locators and reasons. Pass the last `block_id` as `--after` for the next page.
@@ -164,7 +169,7 @@ tg2s3 gc --limit 100
 - `gc --dry-run` shows currently due candidates and local routing decisions.
   It omits future maintenance work and cannot verify remote access. Both
   inspection and preview require an up-to-date catalog. They skip migrations,
-  recovery and network access. An uncheckpointed WAL requires
+  recovery and Telegram access. An uncheckpointed WAL requires
   temporary space for a private copy of the catalog and log.
 - `gc retry` requeues only unreferenced blocked messages matching both the
   storage and reason. Fix the permission, configuration or policy first.
@@ -215,7 +220,7 @@ and CompleteMultipartUpload hold a lease against automatic expiry while
 active. The maintenance timer skips ordinary PUTs. Identical completion
 requests can replay a receipt for seven days, even if the key changes.
 
-Before sending each Telegram document, tg2s3 records the attempt in SQLite.
+Before sending each Telegram document, tg2s3 records the attempt in the catalog.
 Once the message ID is confirmed, the catalog adopts the document or queues
 it for cleanup. Startup aborts interrupted ordinary PUTs and queues confirmed
 blocks that an interrupted upload never attached to a part. Saved multipart

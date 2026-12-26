@@ -5,14 +5,13 @@ mod dispatch;
 
 use super::Db;
 use anyhow::{Context, Result};
-use sqlx::types::Json;
 use uuid::Uuid;
 
 impl Db {
     pub(crate) async fn pack_bytes(&self) -> Result<u64> {
         let bytes = sqlx::query_scalar::<_, i64>(
-            "SELECT coalesce(sum(b.size),0) FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id"
-        ).fetch_one(&self.pool).await?;
+            "SELECT CAST(coalesce(sum(b.size),0) AS BIGINT) FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id"
+        ).fetch_one(&self.catalog.pool).await?;
         Ok(u64::try_from(bytes)?)
     }
 
@@ -20,7 +19,7 @@ impl Db {
         sqlx::query_as::<_, (Option<String>, i64)>(
             "SELECT local_token, size FROM readable_blocks WHERE message_id IS NULL",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.catalog.pool)
         .await?
         .into_iter()
         .map(|(token, size)| {
@@ -44,7 +43,7 @@ impl Db {
              JOIN local_packs p ON p.block_id=q.block_id JOIN unowned_blocks b ON b.id=p.block_id
              WHERE q.state='local' AND b.message_id IS NULL",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.catalog.pool)
         .await?;
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -57,12 +56,12 @@ impl Db {
     }
 
     pub(crate) async fn forget_pack(&self, id: i64) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM local_packs WHERE block_id=?")
+        let mut tx = self.catalog.write().await?;
+        sqlx::query("DELETE FROM local_packs WHERE block_id=$1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM telegram_blocks WHERE id=? AND message_id IS NULL")
+        sqlx::query("DELETE FROM telegram_blocks WHERE id=$1 AND message_id IS NULL")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -72,22 +71,25 @@ impl Db {
     }
 
     pub(crate) async fn committed_size(&self, id: i64) -> Result<u64> {
-        let size = sqlx::query_scalar::<_, i64>("SELECT size FROM telegram_blocks WHERE id=?")
+        let size = sqlx::query_scalar::<_, i64>("SELECT size FROM telegram_blocks WHERE id=$1")
             .bind(id)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.catalog.pool)
             .await?;
         Ok(u64::try_from(size)?)
     }
 
     pub(crate) async fn seal_packs(&self, through_ms: i64, busy: &[i64]) -> Result<()> {
-        sqlx::query(
-            "UPDATE local_packs INDEXED BY idx_pack_deadline SET status='ready'
-             WHERE status='open' AND deadline_ms<=?
-             AND block_id NOT IN (SELECT value FROM json_each(?))",
-        )
+        sqlx::query(indexed_sql!(
+            self,
+            "UPDATE local_packs",
+            "idx_pack_deadline",
+            " SET status='ready'
+             WHERE status='open' AND deadline_ms<=$1
+             AND block_id NOT IN (SELECT value FROM json_each($2))"
+        ))
         .bind(through_ms)
-        .bind(Json(busy))
-        .execute(&self.pool)
+        .bind(serde_json::to_string(busy)?)
+        .execute(&self.catalog.pool)
         .await?;
         Ok(())
     }
@@ -99,7 +101,7 @@ impl Db {
             "UPDATE local_packs SET status='ready' WHERE block_id=(
                 SELECT p.block_id FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id
                 WHERE p.status='open' AND p.entries>0
-                  AND p.block_id NOT IN (SELECT value FROM json_each(?))
+                  AND p.block_id NOT IN (SELECT value FROM json_each($1))
                   AND NOT EXISTS (SELECT 1 FROM gc_queue WHERE block_id=p.block_id)
                   AND NOT EXISTS (
                       SELECT 1 FROM local_packs r WHERE r.status='ready' AND r.retry_at<=unixepoch()
@@ -108,8 +110,8 @@ impl Db {
                 ORDER BY p.lane='' DESC, b.size DESC LIMIT 1
              )",
         )
-        .bind(Json(busy))
-        .execute(&self.pool)
+        .bind(serde_json::to_string(busy)?)
+        .execute(&self.catalog.pool)
         .await?;
         Ok(())
     }

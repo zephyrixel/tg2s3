@@ -15,6 +15,16 @@ jobs:
     name: Rust
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: test-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,6 +34,10 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
+      - name: PostgreSQL catalog and gateway tests
+        env:
+          DATABASE_URL: postgres://postgres:test-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+        run: cargo +stable test --locked --lib postgres_ -- --ignored
 
   image:
     name: Docker (${{ matrix.arch }})

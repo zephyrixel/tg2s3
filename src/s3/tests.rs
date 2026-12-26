@@ -73,7 +73,7 @@ async fn public_revalidation_respects_prefixes_and_never_retries_bad_signatures(
         "#,
         dir.path(),
     )?;
-    let db = crate::db::Db::open(&config.db_path).await?;
+    let db = crate::db::Db::connect(&config).await?;
     db.create_bucket("photos").await?;
     db.create_upload(&crate::model::UploadRecord {
         upload_id: "seed".into(),

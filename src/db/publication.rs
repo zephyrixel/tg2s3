@@ -9,7 +9,7 @@ use crate::model::{
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
-use sqlx::{Sqlite, Transaction, types::Json};
+use sqlx::{Any, Transaction};
 use uuid::Uuid;
 
 pub(crate) trait UploadTarget: Send + 'static {
@@ -17,7 +17,7 @@ pub(crate) trait UploadTarget: Send + 'static {
     fn number(&self) -> i32;
     fn publish(
         self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Any>,
         part: PartRecord,
     ) -> impl Future<Output = Result<(Self::Output, bool)>> + Send;
 }
@@ -37,7 +37,7 @@ impl UploadTarget for Part {
 
     async fn publish(
         self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Any>,
         part: PartRecord,
     ) -> Result<(PartRecord, bool)> {
         let released = Db::save_part_tx(tx, &part, None).await?;
@@ -54,7 +54,7 @@ impl UploadTarget for Put {
 
     async fn publish(
         self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Any>,
         part: PartRecord,
     ) -> Result<(ObjectRecord, bool)> {
         ensure!(
@@ -62,7 +62,7 @@ impl UploadTarget for Put {
             "invalid PUT layout"
         );
         let (bucket, key, created_at) = sqlx::query_as(
-            "DELETE FROM multipart_uploads WHERE upload_id=?1 AND kind='put'
+            "DELETE FROM multipart_uploads WHERE upload_id=$1 AND kind='put'
              RETURNING bucket, object_key, created_at",
         )
         .bind(&part.upload_id)
@@ -75,7 +75,7 @@ impl UploadTarget for Put {
         if !part.blocks.is_empty() {
             sqlx::query(
                 "UPDATE telegram_blocks SET staging_upload_id=NULL, state='committed'
-                 WHERE staging_upload_id=?1",
+                 WHERE staging_upload_id=$1",
             )
             .bind(&part.upload_id)
             .execute(&mut **tx)
@@ -109,8 +109,14 @@ impl Db {
     pub(crate) async fn reserve_put(&self, id: &str, bucket: &str, key: &str) -> Result<()> {
         let result = sqlx::query(
             "INSERT INTO multipart_uploads(upload_id,bucket,object_key,metadata_json,kind,created_at)
-             SELECT ?1, name, ?3, '{}', 'put', unixepoch() FROM buckets WHERE name=?2",
-        ).bind(id).bind(bucket).bind(key).execute(&self.pool).await?;
+             SELECT $1, name, $3, '{}', 'put', unixepoch() FROM buckets WHERE name=$2",
+        )
+        .bind(id)
+        .bind(bucket)
+        .bind(key)
+        .execute(&self.catalog.pool)
+        .await
+        .map_err(|err| super::bucket::bucket_conflict(err, RequestError::NoSuchBucket))?;
         ensure!(result.rows_affected() == 1, RequestError::NoSuchBucket);
         Ok(())
     }
@@ -119,7 +125,7 @@ impl Db {
         &self,
         target: T,
         part: PartRecord,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: Transaction<'_, Any>,
     ) -> Result<T::Output> {
         let (result, released) = target.publish(&mut tx, part).await?;
         tx.commit().await?;
@@ -132,13 +138,13 @@ impl Db {
         target: T,
         part: PartRecord,
     ) -> Result<T::Output> {
-        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let tx = self.catalog.write().await?;
         self.finish_upload(target, part, tx).await
     }
 }
 
 pub(super) async fn publish(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Any>,
     upload: UploadRecord,
     size: i64,
     etag: &str,
@@ -167,7 +173,7 @@ pub(super) async fn publish(
     let object_id: i64 = sqlx::query_scalar(
         "INSERT INTO objects
              (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, unhex(?8))
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8)
              RETURNING id",
     )
     .bind(&bucket)
@@ -177,7 +183,7 @@ pub(super) async fn publish(
     .bind(serde_json::to_string(&metadata)?)
     .bind(created_at)
     .bind(modified_at)
-    .bind(&generation)
+    .bind(hex::decode(&generation)?)
     .fetch_one(&mut **tx)
     .await?;
     if completion.is_some() {
@@ -189,7 +195,7 @@ pub(super) async fn publish(
         sqlx::query(
             "INSERT INTO multipart_receipts
                  (upload_id,bucket,object_key,fingerprint,etag,completed_at,checksum_json)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                 VALUES($1,$2,$3,$4,$5,$6,$7)",
         )
         .bind(upload_id)
         .bind(&bucket)
@@ -197,7 +203,7 @@ pub(super) async fn publish(
         .bind(fingerprint)
         .bind(etag)
         .bind(modified_at)
-        .bind(checksum.as_ref().map(Json))
+        .bind(checksum.as_ref().map(serde_json::to_string).transpose()?)
         .execute(&mut **tx)
         .await?;
     }

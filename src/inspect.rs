@@ -31,7 +31,7 @@ impl Inspect {
     pub async fn run(&self, config: &Config) -> Result<()> {
         let limit = checked_limit(self.limit, config)?;
         let after = self.after.unwrap_or(0);
-        let snapshot = CatalogSnapshot::open(&config.db_path).await?;
+        let snapshot = CatalogSnapshot::connect(&config.database).await?;
         if self.attempts {
             for job in snapshot.attempts(after, limit).await? {
                 println!(

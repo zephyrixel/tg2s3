@@ -8,12 +8,13 @@ use sqlx::sqlite::SqliteConnectOptions;
 use tempfile::tempdir;
 
 async fn upload_exists(db: &Db, id: &str) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = ?1)")
-            .bind(id)
-            .fetch_one(&db.pool)
-            .await?,
+    Ok(sqlx::query_scalar::<_, i32>(
+        "SELECT CAST(EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = $1) AS INTEGER)",
     )
+    .bind(id)
+    .fetch_one(&db.catalog.pool)
+    .await?
+        != 0)
 }
 
 fn block(message_id: i64, size: i64) -> BlockRef {
@@ -134,7 +135,7 @@ async fn bounds_stale_scan_and_rejects_live_blocks() -> Result<()> {
     assert_eq!(db.gc_candidates(now(), 10).await?[0].block_id, staged_id);
 
     let committed_id = db.add_staged_block(&block(3, 3)).await?;
-    sqlx::query("UPDATE telegram_blocks SET state = 'committed' WHERE id = ?1")
+    sqlx::query("UPDATE telegram_blocks SET state = 'committed' WHERE id = $1")
         .bind(committed_id)
         .execute(db.pool())
         .await?;
@@ -373,7 +374,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     sqlx::query(
         "INSERT INTO objects
          (id,bucket,object_key,size,etag,metadata_json,created_at,modified_at,generation)
-         VALUES(?1,'bucket','one',0,'new','{}',1,1,'new-generation')",
+         VALUES($1,'bucket','one',0,'new','{}',1,1,'new-generation')",
     )
     .bind(source.id)
     .execute(db.pool())
@@ -644,7 +645,7 @@ async fn completing_and_aborting_upload_are_serialized() -> Result<()> {
         (Some(object), false) => {
             assert_eq!(object.key, "object");
             let spans: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM object_blocks WHERE block_id = ?1")
+                sqlx::query_scalar("SELECT count(*) FROM object_blocks WHERE block_id = $1")
                     .bind(block_id)
                     .fetch_one(db.pool())
                     .await?;
@@ -828,7 +829,7 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
         .connect()
         .await?;
     old.ensure_migrations_table().await?;
-    for migration in super::MIGRATOR
+    for migration in super::backend::sqlite::MIGRATOR
         .iter()
         .take_while(|m| m.version <= 20261223030000)
     {
@@ -892,4 +893,105 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
         .await?;
     assert_eq!(db.gc_candidates(now(), 1).await?[0].block_id, 9);
     db.verify_integrity().await
+}
+
+#[tokio::test]
+async fn sqlite_pool_always_uses_full_and_foreign_keys() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("catalog ?#%23.sqlite3");
+    let db = Db::open(&path).await?;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut conn = db.catalog.pool.acquire().await?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *conn)
+            .await?;
+        let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut *conn)
+            .await?;
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_eq!((mode.as_str(), sync, fk), ("wal", 2, 1));
+        held.push(conn);
+    }
+    assert!(path.exists());
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires DATABASE_URL with PostgreSQL CREATEDB"]
+async fn postgres_catalog_ownership_and_reopen(
+    _: sqlx::postgres::PgPoolOptions,
+    options: sqlx::postgres::PgConnectOptions,
+) -> Result<()> {
+    use super::CatalogSnapshot;
+    use crate::config::Config;
+    use sqlx::ConnectOptions;
+
+    let dir = tempdir()?;
+    let config = Config::parse(
+        &format!(
+            "[database]\nbackend = 'postgres'\nurl = \"{}\"",
+            options.to_url_lossy()
+        ),
+        dir.path(),
+    )?;
+    assert_eq!(config.database.to_string(), "PostgreSQL");
+    let db = Db::connect(&config).await?;
+    assert!(Db::connect(&config).await.is_err());
+    assert!(CatalogSnapshot::connect(&config.database).await.is_err());
+    db.create_bucket("test").await?;
+    assert!(!db.create_bucket("test").await?);
+    for i in 0..12 {
+        let bucket = format!("race-{i}");
+        db.create_bucket(&bucket).await?;
+        let (deleted, reserved) = tokio::join!(
+            db.delete_bucket(&bucket),
+            db.reserve_put(&bucket, &bucket, "object"),
+        );
+        match (deleted, reserved) {
+            (Ok(()), Err(err)) => assert_eq!(
+                err.downcast_ref(),
+                Some(&crate::request_error::RequestError::NoSuchBucket)
+            ),
+            (Err(err), Ok(())) => {
+                assert_eq!(
+                    err.downcast_ref(),
+                    Some(&crate::request_error::RequestError::BucketNotEmpty)
+                );
+                assert!(db.abort_upload(&bucket).await?);
+                db.delete_bucket(&bucket).await?;
+            }
+            other => panic!("unexpected bucket race outcome: {other:?}"),
+        }
+    }
+    let bindings = db.bind_stores(&[("backup", 2, -2), ("", 1, -1)]).await?;
+    assert_eq!(bindings, [1, 0]);
+    db.catalog.pool.close().await;
+    drop(db);
+    let db = Db::connect(&config).await?;
+    assert!(db.bucket_exists("test").await?);
+    assert_eq!(
+        bindings,
+        db.bind_stores(&[("backup", 2, -2), ("", 1, -1)]).await?
+    );
+    db.catalog.pool.close().await;
+    drop(db);
+    let snapshot = CatalogSnapshot::connect(&config.database).await?;
+    assert_eq!(snapshot.stats().await?.buckets, 1);
+    assert!(snapshot.packs(0, 10).await?.is_empty());
+    assert_eq!(snapshot.pack_stats().await?.bytes, 0);
+    assert!(
+        snapshot
+            .blocked(super::BlockedPage {
+                storage_id: None,
+                reason: None,
+                after: 0,
+                limit: 10
+            })
+            .await?
+            .is_empty()
+    );
+    Ok(())
 }

@@ -1,13 +1,12 @@
 use crate::model::GarbageRecord;
 use anyhow::Result;
 use futures_util::TryStreamExt;
-use sqlx::types::Json;
 
 use super::Db;
-use super::support::{ID_BATCH, id_query, queue_unattached};
+use super::support::{ID_BATCH, queue_unattached};
 
-const UPSERT_LIMIT: &str = "INSERT INTO gc_bot_limits(bot_id, retry_at) VALUES(?1, ?2)
-                 ON CONFLICT(bot_id) DO UPDATE SET retry_at = max(retry_at, excluded.retry_at)
+const UPSERT_LIMIT: &str = "INSERT INTO gc_bot_limits(bot_id, retry_at) VALUES($1, $2)
+                 ON CONFLICT(bot_id) DO UPDATE SET retry_at = CASE WHEN gc_bot_limits.retry_at > excluded.retry_at THEN gc_bot_limits.retry_at ELSE excluded.retry_at END
                  RETURNING retry_at";
 
 pub(super) const DUE_JOBS: &str =
@@ -16,8 +15,8 @@ pub(super) const DUE_JOBS: &str =
      FROM gc_queue q JOIN reclaimable_blocks b ON b.id = q.block_id
      LEFT JOIN telegram_storage_binding s ON s.id = b.storage_id
      LEFT JOIN gc_bot_limits l ON l.bot_id = s.bot_id
-     WHERE q.state = 'pending' AND q.next_attempt <= ?1 AND coalesce(l.retry_at, 0) <= ?1
-     ORDER BY q.next_attempt, q.block_id LIMIT ?2";
+     WHERE q.state = 'pending' AND q.next_attempt <= $1 AND coalesce(l.retry_at, 0) <= $1
+     ORDER BY q.next_attempt, q.block_id LIMIT $2";
 
 impl Db {
     pub(crate) fn bot_retry_after(&self, bot: i64) -> Option<u64> {
@@ -38,7 +37,7 @@ impl Db {
         let until = sqlx::query_scalar(UPSERT_LIMIT)
             .bind(bot)
             .bind(retry_at)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.catalog.pool)
             .await?;
         self.packs.changed.notify_one();
         self.wake_gc();
@@ -75,8 +74,8 @@ impl Db {
         // Stream past busy rows without materializing a union of all live pins.
         let mut rows = sqlx::query_as::<_, GarbageRecord>(DUE_JOBS)
             .bind(timestamp)
-            .bind(-1_i64)
-            .fetch(&self.pool);
+            .bind(i64::MAX)
+            .fetch(&self.catalog.pool);
         let mut skipped = 0;
         let mut candidates = Vec::new();
         let mut row = rows.try_next().await?;
@@ -110,15 +109,13 @@ impl Db {
 
     pub(crate) async fn gc_success_batch(&self, ids: &[i64]) -> Result<()> {
         for batch in ids.chunks(ID_BATCH) {
-            id_query(
+            sqlx::query(
                 "DELETE FROM telegram_blocks WHERE id IN (
                      SELECT b.id FROM reclaimable_blocks b JOIN gc_queue q ON q.block_id = b.id
-                     WHERE q.state = 'pending' AND b.id IN",
-                batch,
+                     WHERE q.state = 'pending' AND b.id IN (SELECT value FROM json_each($1)))",
             )
-            .push(")")
-            .build()
-            .execute(&self.pool)
+            .bind(serde_json::to_string(batch)?)
+            .execute(&self.catalog.pool)
             .await?;
         }
         Ok(())
@@ -126,12 +123,12 @@ impl Db {
 
     pub(crate) async fn gc_block(&self, ids: &[i64], reason: &str) -> Result<()> {
         sqlx::query(
-            "UPDATE gc_queue SET state = 'blocked', reason = ?1, last_error = NULL
-             WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each(?2))",
+            "UPDATE gc_queue SET state = 'blocked', reason = $1, last_error = NULL
+             WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each($2))",
         )
         .bind(reason)
-        .bind(Json(ids))
-        .execute(&self.pool)
+        .bind(serde_json::to_string(ids)?)
+        .execute(&self.catalog.pool)
         .await?;
         Ok(())
     }
@@ -142,7 +139,7 @@ impl Db {
         now: i64,
         flood: Option<(i64, i64)>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.catalog.write().await?;
         if let Some((bot, retry_at)) = flood {
             self.extend_limit(bot, retry_at);
             sqlx::query(UPSERT_LIMIT)
@@ -153,9 +150,9 @@ impl Db {
         }
         // Each job keeps its own backoff even in a mixed batch.
         sqlx::query(
-            "UPDATE gc_queue SET attempts = attempts + 1, reason = ?1, last_error = NULL,
-               next_attempt = coalesce(?2, ?3 + min(3600, 30 << min(attempts, 7)))
-             WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each(?4))",
+            "UPDATE gc_queue SET attempts = attempts + 1, reason = $1, last_error = NULL,
+               next_attempt = coalesce($2, $3 + CASE WHEN attempts >= 7 THEN 3600 ELSE 30 << attempts END)
+             WHERE state = 'pending' AND block_id IN (SELECT value FROM json_each($4))",
         )
         .bind(if flood.is_some() {
             "rate_limited"
@@ -164,7 +161,7 @@ impl Db {
         })
         .bind(flood.map(|(_, retry_at)| retry_at))
         .bind(now)
-        .bind(Json(ids))
+        .bind(serde_json::to_string(ids)?)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -175,26 +172,22 @@ impl Db {
         // Ignore already due rows (e.g. a pinned download) to avoid a busy loop.
         Ok(sqlx::query_scalar(
             "SELECT min(due) FROM (
-               SELECT min(next_attempt) AS due FROM gc_queue WHERE state = 'pending' AND next_attempt > ?1
-               UNION ALL SELECT min(retry_at) FROM gc_bot_limits WHERE retry_at > ?1
-             )",
-        ).bind(now).fetch_one(&self.pool).await?)
+               SELECT min(next_attempt) AS due FROM gc_queue WHERE state = 'pending' AND next_attempt > $1
+               UNION ALL SELECT min(retry_at) FROM gc_bot_limits WHERE retry_at > $1
+             ) AS deadlines",
+        ).bind(now).fetch_one(&self.catalog.pool).await?)
     }
 
     /// Only blocks still belonging to this failed transfer may be released.
     /// The transaction publishing a part or PUT clears staging_upload_id.
     pub(crate) async fn release_staged(&self, upload_id: &str, ids: &[i64]) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.catalog.write().await?;
         let mut released = 0;
         for batch in ids.chunks(ID_BATCH) {
-            let owned = id_query(
-                "UPDATE telegram_blocks SET staging_upload_id = NULL WHERE state = 'staged' AND id IN",
-                batch,
-            )
-            .push(" AND staging_upload_id = ")
-            .push_bind(upload_id)
-            .push(" RETURNING id")
-            .build_query_scalar::<i64>()
+            let owned = sqlx::query_scalar::<_, i64>(
+                "UPDATE telegram_blocks SET staging_upload_id = NULL WHERE state = 'staged' AND id IN
+                    (SELECT value FROM json_each($1)) AND staging_upload_id = $2 RETURNING id",
+            ).bind(serde_json::to_string(batch)?).bind(upload_id)
             .fetch_all(&mut *tx)
             .await?;
             queue_unattached(&mut tx, &owned).await?;
@@ -209,14 +202,14 @@ impl Db {
     /// but no sender can still adopt its unattached, confirmed blocks.
     pub(super) async fn recover_interrupted_parts(&self) -> Result<()> {
         loop {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let mut tx = self.catalog.write().await?;
             let ids = sqlx::query_scalar::<_, i64>(
                 "UPDATE telegram_blocks SET staging_upload_id = NULL WHERE id IN (
                      SELECT b.id FROM telegram_blocks b
                      WHERE b.staging_upload_id IS NOT NULL AND b.state = 'staged'
                        AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id)
                        AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = b.id)
-                     LIMIT ?1
+                     LIMIT $1
                  ) RETURNING id",
             )
             .bind(ID_BATCH as i64)
@@ -233,16 +226,16 @@ impl Db {
     /// Discover and release stale IDs in a single transaction. A live upload
     /// or a published reference excludes a block even when it is very old.
     pub(crate) async fn queue_stale_blocks(&self, before: i64, limit: usize) -> Result<usize> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.catalog.write().await?;
         let ids = sqlx::query_scalar::<_, i64>(
             "UPDATE telegram_blocks SET staging_upload_id = NULL WHERE id IN (
              SELECT b.id FROM telegram_blocks b
-             WHERE b.state = 'staged' AND b.created_at < ?1
+             WHERE b.state = 'staged' AND b.created_at < $1
                AND NOT EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = b.staging_upload_id)
                AND NOT EXISTS(SELECT 1 FROM multipart_part_blocks WHERE block_id = b.id)
                AND NOT EXISTS(SELECT 1 FROM object_blocks WHERE block_id = b.id)
                AND NOT EXISTS(SELECT 1 FROM gc_queue WHERE block_id = b.id)
-             ORDER BY b.created_at, b.id LIMIT ?2) RETURNING id",
+             ORDER BY b.created_at, b.id LIMIT $2) RETURNING id",
         )
         .bind(before)
         .bind(i64::try_from(limit)?)

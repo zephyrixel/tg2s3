@@ -17,6 +17,21 @@ use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
+// Run the same gateway scenarios against SQLx's isolated test databases.
+macro_rules! postgres_test {
+    ($name:ident, $scenario:ident) => {
+        #[sqlx::test(migrations = false)]
+        #[ignore = "requires DATABASE_URL with PostgreSQL CREATEDB"]
+        async fn $name(
+            _: sqlx::postgres::PgPoolOptions,
+            options: sqlx::postgres::PgConnectOptions,
+        ) -> Result<()> {
+            use sqlx::ConnectOptions;
+            $scenario(Some(options.to_url_lossy())).await
+        }
+    };
+}
+
 #[derive(Clone)]
 struct MockState {
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -271,10 +286,16 @@ async fn mock_server() -> Result<(SocketAddr, MockState)> {
 
 #[tokio::test]
 async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<()> {
+    cross_store_copy(None).await
+}
+
+postgres_test!(postgres_cross_store_copy, cross_store_copy);
+
+async fn cross_store_copy(postgres: Option<url::Url>) -> Result<()> {
     let (source, _) = mock_server().await?;
     let (target, remote) = mock_server().await?;
     let dir = tempdir()?;
-    let config = Config::parse(
+    let mut config = Config::parse(
         &format!(
             r#"
         transfer.max_concurrent_transfers = 1
@@ -296,6 +317,9 @@ async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<(
         ),
         dir.path(),
     )?;
+    if let Some(url) = postgres {
+        config.database = crate::config::Database::Postgres(url);
+    }
     let engine = crate::bootstrap::prepare(config).await?;
     let scoped = engine.list_buckets(Some("images")).await?;
     assert_eq!(scoped.len(), 1);
@@ -358,12 +382,18 @@ async fn cross_store_copy_streams_to_the_destination_with_one_slot() -> Result<(
 
 #[tokio::test]
 async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
+    object_round_trip(None).await
+}
+
+postgres_test!(postgres_object_round_trip, object_round_trip);
+
+async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
     let (address, state) = mock_server().await?;
     let wrong_range = state.wrong_range.clone();
     let delete_count = state.delete_count.clone();
     let upload_started = state.upload_started.clone();
     let directory = tempdir()?;
-    let config = Config::parse(
+    let mut config = Config::parse(
         &format!(
             r#"
         data_dir = "."
@@ -384,6 +414,9 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         ),
         directory.path(),
     )?;
+    if let Some(url) = postgres {
+        config.database = crate::config::Database::Postgres(url);
+    }
     let engine = crate::bootstrap::prepare(config).await?;
     let gc = tokio::spawn(engine.clone().run_background_gc());
 
@@ -481,7 +514,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let s3_address = s3_listener
         .local_addr()
         .context("read S3 test listener address")?;
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         axum::serve(s3_listener, s3_app).await.unwrap();
     });
     let client = reqwest::Client::new();
@@ -1208,7 +1241,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let retained = engine.db.gc_candidates(now() + 301, 10).await?;
     assert!(retained.is_empty());
     let reason: String =
-        sqlx::query_scalar("SELECT reason FROM gc_queue WHERE block_id = ?1 AND state = 'blocked'")
+        sqlx::query_scalar("SELECT reason FROM gc_queue WHERE block_id = $1 AND state = 'blocked'")
             .bind(foreign.id)
             .fetch_one(engine.db.pool())
             .await?;
@@ -1299,7 +1332,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
             ..foreign
         })
         .await?;
-    sqlx::query("UPDATE telegram_blocks SET created_at=0 WHERE id IN (?1,?2)")
+    sqlx::query("UPDATE telegram_blocks SET created_at=0 WHERE id IN ($1,$2)")
         .bind(older)
         .bind(newer)
         .execute(engine.db.pool())
@@ -1377,6 +1410,9 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert!(third.contains(&format!("<UploadId>{}</UploadId>", ids[1])));
     assert!(!third.contains(&format!("<UploadId>{}</UploadId>", ids[0])));
     assert!(third.contains("<IsTruncated>false</IsTruncated>"));
+    server.abort();
+    let _ = server.await;
+    engine.db.pool().close().await;
     Ok(())
 }
 

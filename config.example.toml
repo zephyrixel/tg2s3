@@ -3,7 +3,27 @@
 listen = "127.0.0.1:9000"
 log = "info"
 data_dir = "data"
-# db_path = "data/tg2s3.sqlite3"
+
+# SQLite is ready by default at <data_dir>/tg2s3.sqlite3.
+# To change the location, uncomment these three lines.
+# [database]
+# backend = "sqlite"
+# path = "data/tg2s3.sqlite3"
+
+# For PostgreSQL, use this block instead. Enter the password as plain text.
+# [database]
+# backend = "postgres"
+# host = "localhost"             # optional, defaults to localhost
+# port = 5432                    # optional
+# name = "tg2s3"
+# user = "tg2s3"
+# password = "replace-me"
+# sslmode = "verify-full"        # optional
+
+# Or paste a PostgreSQL connection URL as the only setting after backend.
+# [database]
+# backend = "postgres"
+# url = "postgresql://user:password@db.example.org/tg2s3?sslmode=verify-full"
 
 [telegram]
 bot_token = ""                     # BotFather

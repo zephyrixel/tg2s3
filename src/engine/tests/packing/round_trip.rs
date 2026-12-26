@@ -133,9 +133,9 @@ async fn idle_multipart_pack_preuploads_and_repairs_a_full_final_segment() -> Re
     assert!(bytes[..5 << 20].iter().all(|b| *b == 1));
     assert!(bytes[5 << 20..].iter().all(|b| *b == 2));
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
-    let path = engine.config.db_path.clone();
+    let path = engine.config.database.clone();
     drop(engine);
-    let snapshot = crate::db::CatalogSnapshot::open(&path).await?;
+    let snapshot = crate::db::CatalogSnapshot::connect(&path).await?;
     assert!(snapshot.packs(0, 1).await?.is_empty());
     let sends = tg.sends.lock().unwrap();
     assert_eq!(sends.as_slice(), [(sends[0].0, 12); 2]);
@@ -217,10 +217,10 @@ async fn refused_segment_is_diagnosable_and_the_local_pack_can_be_retried() -> R
     assert!(tg.sends.lock().unwrap().is_empty());
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
     assert!(read_object(&engine, "retry").await? == data);
-    let path = engine.config.db_path.clone();
+    let path = engine.config.database.clone();
     drop(engine);
     {
-        let snapshot = CatalogSnapshot::open(&path).await?;
+        let snapshot = CatalogSnapshot::connect(&path).await?;
         let packs = snapshot.packs(0, 1).await?;
         assert_eq!(packs[0].status, "failed");
         assert_eq!(
@@ -232,7 +232,7 @@ async fn refused_segment_is_diagnosable_and_the_local_pack_can_be_retried() -> R
         id,
         accept_duplicate: false,
     }
-    .apply(&path)
+    .run(&path)
     .await?;
     let (engine, tg) = streamed_engine(&dir).await?;
     tg.resume.notify_one();

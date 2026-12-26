@@ -5,8 +5,8 @@ use crate::model::{BlockRef, ObjectHead, StoredPart, validate_coverage};
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
-use sqlx::{Executor, Row, Sqlite};
-use sqlx::{sqlite::SqliteRow, types::Json};
+use sqlx::any::AnyRow;
+use sqlx::{Any, Executor, Row};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -83,30 +83,31 @@ pub(crate) struct ObjectRead {
     pub pin: Arc<ReadPin>,
 }
 
-fn stored_part(row: &SqliteRow) -> Result<StoredPart> {
+fn stored_part(row: &AnyRow) -> Result<StoredPart> {
     Ok(StoredPart {
         number: row.get("part_number"),
         offset: row.get("byte_offset"),
         size: row.get("part_size"),
         etag: row.get("part_etag"),
         checksum: row
-            .try_get::<Option<Json<Checksum>>, _>("checksum_json")?
-            .map(|c| c.0),
+            .try_get::<Option<&str>, _>("checksum_json")?
+            .map(serde_json::from_str::<Checksum>)
+            .transpose()?,
     })
 }
 
 async fn head<'c>(
-    connection: impl Executor<'c, Database = Sqlite>,
+    connection: impl Executor<'c, Database = Any>,
     bucket: &str,
     key: &str,
     part_number: Option<i32>,
 ) -> Result<ObjectHead> {
     let row = sqlx::query(
-        "SELECT o.id, lower(hex(o.generation)) AS generation, o.size, o.etag, o.metadata_json, o.modified_at,
+        "SELECT o.id, o.generation, o.size, o.etag, o.metadata_json, o.modified_at,
                 p.part_number, p.byte_offset, p.size AS part_size, p.etag AS part_etag, p.checksum_json
-         FROM buckets b LEFT JOIN objects o ON o.bucket = b.name AND o.object_key = ?2
-         LEFT JOIN object_parts p ON p.object_id = o.id AND p.part_number = ?3
-         WHERE b.name = ?1",
+         FROM buckets b LEFT JOIN objects o ON o.bucket = b.name AND o.object_key = $2
+         LEFT JOIN object_parts p ON p.object_id = o.id AND p.part_number = $3
+         WHERE b.name = $1",
     )
     .bind(bucket)
     .bind(key)
@@ -131,7 +132,7 @@ async fn head<'c>(
         Some(_) => return Err(RequestError::InvalidRange(size).into()),
     };
     Ok(ObjectHead {
-        generation: row.get("generation"),
+        generation: hex::encode(row.try_get::<&[u8], _>("generation")?),
         part,
         id,
         size,
@@ -148,7 +149,7 @@ impl Db {
         key: &str,
         part: Option<i32>,
     ) -> Result<ObjectHead> {
-        head(&self.pool, bucket, key, part).await
+        head(&self.catalog.pool, bucket, key, part).await
     }
 
     pub(crate) async fn matching_part(
@@ -158,15 +159,18 @@ impl Db {
         size: i64,
     ) -> Result<Option<StoredPart>> {
         // Without statistics SQLite may instead scan every part of the object.
-        let row = sqlx::query(
+        let row = sqlx::query(indexed_sql!(
+            self,
             "SELECT part_number, byte_offset, size AS part_size, etag AS part_etag, checksum_json
-             FROM object_parts INDEXED BY idx_object_part_offsets
-             WHERE object_id = ?1 AND byte_offset = ?2 AND size = ?3",
-        )
+             FROM object_parts",
+            "idx_object_part_offsets",
+            "
+             WHERE object_id = $1 AND byte_offset = $2 AND size = $3"
+        ))
         .bind(object)
         .bind(offset)
         .bind(size)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.catalog.pool)
         .await?;
         row.as_ref().map(stored_part).transpose()
     }
@@ -178,13 +182,13 @@ impl Db {
         marker: i32,
         limit: usize,
     ) -> Result<(ObjectHead, Vec<StoredPart>)> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.catalog.snapshot().await?;
         let head = head(&mut *tx, bucket, key, None).await?;
         let mut parts = Vec::new();
         if head.metadata.part_count.is_some() && limit != 0 {
             let mut rows = sqlx::query(
                 "SELECT part_number, byte_offset, size AS part_size, etag AS part_etag, checksum_json
-                 FROM object_parts WHERE object_id = ?1 AND part_number > ?2 ORDER BY part_number LIMIT ?3",
+                 FROM object_parts WHERE object_id = $1 AND part_number > $2 ORDER BY part_number LIMIT $3",
             ).bind(head.id).bind(marker).bind(limit as i64).fetch(&mut *tx);
             while let Some(row) = rows.try_next().await? {
                 parts.push(stored_part(&row)?);
@@ -202,7 +206,7 @@ impl Db {
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<ObjectRead> {
         let _opening = self.reads.gate.read().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.catalog.snapshot().await?;
         let head = head(&mut *tx, bucket, key, part).await?;
         let range = select(&head)?;
         let blocks = if range.is_empty() {
@@ -217,10 +221,10 @@ impl Db {
                         b.backend, b.document_id, b.file_id, b.file_unique_id, b.message_date,
                         ob.document_offset, b.size AS document_size, b.storage_id, b.local_token
                  FROM object_blocks ob JOIN readable_blocks b ON b.id = ob.block_id
-                 WHERE ob.object_id = ?1 AND ob.byte_offset >= (
+                 WHERE ob.object_id = $1 AND ob.byte_offset >= (
                      SELECT MAX(byte_offset) FROM object_blocks
-                     WHERE object_id = ?1 AND byte_offset <= ?2
-                 ) AND ob.byte_offset < ?3 ORDER BY ob.byte_offset",
+                     WHERE object_id = $1 AND byte_offset <= $2
+                 ) AND ob.byte_offset < $3 ORDER BY ob.byte_offset",
             )
             .bind(head.id)
             .bind(range.start)

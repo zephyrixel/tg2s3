@@ -59,12 +59,12 @@ impl Db {
     pub(crate) async fn expire_receipts(&self, now: i64, limit: usize) -> Result<usize> {
         let deleted = sqlx::query(
             "DELETE FROM multipart_receipts WHERE upload_id IN (
-                 SELECT upload_id FROM multipart_receipts WHERE completed_at <= ?1
-                 ORDER BY completed_at LIMIT ?2)",
+                 SELECT upload_id FROM multipart_receipts WHERE completed_at <= $1
+                 ORDER BY completed_at LIMIT $2)",
         )
         .bind(now - RECEIPT_TTL)
         .bind(limit as i64)
-        .execute(&self.pool)
+        .execute(&self.catalog.pool)
         .await?;
         Ok(deleted.rows_affected() as usize)
     }
@@ -74,12 +74,12 @@ impl Db {
         let busy = self.uploads.0.lock().expect("upload leases poisoned").len();
         let ids = sqlx::query_scalar::<_, String>(
             "SELECT upload_id FROM multipart_uploads
-             WHERE kind = 'multipart' AND expires_at <= ?1
-             ORDER BY expires_at, upload_id LIMIT ?2",
+             WHERE kind = 'multipart' AND expires_at <= $1
+             ORDER BY expires_at, upload_id LIMIT $2",
         )
         .bind(now)
         .bind((limit + busy) as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.catalog.pool)
         .await?;
         let mut count = 0;
         for id in ids {

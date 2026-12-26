@@ -7,6 +7,7 @@ use std::{
 };
 use url::Url;
 
+mod database;
 mod file;
 mod telegram;
 
@@ -53,10 +54,26 @@ pub struct PackingConfig {
     pub max_pending_bytes: u64,
 }
 
+/// A catalog has one owner, including when the SQL server is remote.
+#[derive(Clone)]
+pub enum Database {
+    Sqlite(PathBuf),
+    Postgres(Url),
+}
+
+impl std::fmt::Display for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(path) => write!(f, "SQLite ({})", path.display()),
+            Self::Postgres(_) => f.write_str("PostgreSQL"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
-    pub db_path: PathBuf,
+    pub database: Database,
     pub listen: SocketAddr,
     pub log: String,
     pub telegram: TelegramConfig,
@@ -311,7 +328,9 @@ mod tests {
         "#,
             Path::new("/srv"),
         )?;
-        assert_eq!(config.db_path, Path::new("/srv/storage/tg2s3.sqlite3"));
+        assert!(
+            matches!(config.database, Database::Sqlite(ref path) if path == Path::new("/srv/storage/tg2s3.sqlite3"))
+        );
         let chat = config.buckets["cloudreve"].telegram.as_ref().unwrap();
         assert_eq!(
             (&chat.bot_token, chat.chat_id),

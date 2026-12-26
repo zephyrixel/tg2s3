@@ -102,12 +102,15 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Serve => serve(config).await,
         Command::Compact => {
-            let (before, after) = tg2s3::db::Db::compact(&config.db_path).await?;
+            let tg2s3::config::Database::Sqlite(path) = &config.database else {
+                anyhow::bail!("compact is SQLite-only. Use PostgreSQL maintenance tools");
+            };
+            let (before, after) = tg2s3::db::Db::compact(path).await?;
             println!("catalog bytes before={before} after={after}");
             Ok(())
         }
         Command::Init | Command::Doctor => {
-            let path = config.db_path.clone();
+            let database = config.database.clone();
             let engine = bootstrap::prepare(config).await?;
             let inspection = engine.inspect().await?;
             print_inspection(&inspection);
@@ -118,7 +121,7 @@ async fn main() -> Result<()> {
                     "GC queue and block references disagree"
                 );
             } else {
-                println!("initialized database: {}", path.display());
+                println!("initialized database: {database}");
             }
             Ok(())
         }
@@ -136,7 +139,7 @@ async fn main() -> Result<()> {
                         id,
                         accept_duplicate,
                     }
-                    .apply(&config.db_path)
+                    .run(&config.database)
                     .await?;
                     println!("requeued local pack {id}");
                 }
@@ -165,7 +168,7 @@ async fn main() -> Result<()> {
                     message_id,
                 }),
             };
-            let count = recovery.apply(&config.db_path).await?;
+            let count = recovery.run(&config.database).await?;
             println!("local GC records updated: {count}");
             Ok(())
         }
@@ -184,7 +187,7 @@ fn checked_limit(limit: Option<usize>, config: &Config) -> Result<usize> {
 
 fn print_inspection(inspection: &StorageInspection) {
     let stats = &inspection.catalog;
-    println!("SQLite integrity and foreign keys: ok");
+    println!("catalog checks: ok");
     println!("buckets: {}", stats.buckets);
     println!(
         "Telegram upload attempts with unknown outcome: {}",

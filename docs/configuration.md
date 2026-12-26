@@ -62,7 +62,7 @@ secret_key = "replace-with-admin-secret"
 
 Each table under `buckets` creates a bucket on startup if needed. Quote a
 name containing dots, for example `[buckets."my.images"]`. Existing buckets
-remain in SQLite. A bucket created through the S3 API uses the global
+remain in the catalog. A bucket created through the S3 API uses the global
 Telegram storage and starts private. Removing a table leaves its data intact.
 
 ```toml
@@ -104,6 +104,70 @@ chat_id = -1003333333333
   is for isolated testing and cannot be combined with keys or scoped public
   reads.
 
+## Catalog database
+
+Omit `[database]` to use SQLite at `<data_dir>/tg2s3.sqlite3`. To change
+the location or choose PostgreSQL, add **one** of the following blocks.
+Set `backend` explicitly whenever you include the section.
+
+### SQLite
+
+```toml
+[database]
+backend = "sqlite"
+path = "data/catalog.sqlite3"
+```
+
+The optional `path` is relative to the directory containing `config.toml`.
+SQLite writers always use WAL and `synchronous=FULL`. When upgrading from
+v0.1.0, move any custom top-level `db_path` to `path` in this section,
+keeping its value unchanged. The default location is unchanged.
+
+### PostgreSQL 13+
+
+```toml
+[database]
+backend = "postgres"
+host = "db.example.org"
+port = 5432
+name = "tg2s3"
+user = "tg2s3"
+password = 'replace-me'
+sslmode = "verify-full"
+```
+
+Only `name` and `user` are required after `backend`. The host defaults to
+`localhost` and the port to `5432`. Enter the password literally, including
+characters such as `@` or `%`. In a container, use a reachable database
+hostname. The example Compose file does not start PostgreSQL.
+
+If your provider supplies a connection URL, use this shorter form. URL
+credentials must be percent-encoded. Mixing `url` with individual fields
+causes a configuration error.
+
+```toml
+[database]
+backend = "postgres"
+url = "postgresql://tg2s3:password@db.example.org/tg2s3?sslmode=verify-full"
+```
+
+Create a dedicated UTF-8 database. Give the service role ownership of the
+`tg2s3` schema or permission to create it. Use a direct connection or a
+session pool. The gateway uses session advisory locks and up to nine
+connections including the owner. Use a nearby server to minimize transaction
+latency.
+
+### Switching and backups
+
+Changing the setting selects a separate catalog. It does **not** copy data
+or rebuild the index from Telegram. Stop the service before switching.
+Keep one process per catalog and preserve its local data directory.
+PostgreSQL stores the object index and work queues. Pending pack files
+remain in `data_dir/postgres-<catalog-id>.packs`, and MTProto sessions
+still use local SQLite files. Back up the catalog and local files together
+while stopped. Never start two copies of a restored catalog against the
+same Telegram storage.
+
 ## Docker
 
 Set `listen = "0.0.0.0:9000"` at the top of `config.toml`. Compose mounts the
@@ -115,7 +179,7 @@ file read-only at `/app/config.toml`. Ensure the container's unprivileged
 docker compose up -d --build --wait
 ```
 
-The `serve` command applies SQLx migrations, checks SQLite integrity,
+The `serve` command applies SQLx migrations, checks the catalog,
 verifies Telegram permissions and initializes the configured buckets.
 
 Compose publishes the S3 port on loopback by default. Set `TG2S3_BIND` in

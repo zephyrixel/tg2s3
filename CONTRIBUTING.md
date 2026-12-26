@@ -17,6 +17,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+For PostgreSQL, set `DATABASE_URL` to a disposable PostgreSQL instance
+with permission to create test databases. SQLx creates an isolated database
+per test. Run `cargo test --locked --lib postgres_ -- --ignored`.
+
 For container changes, run the same smoke test as CI on Linux with Docker
 Compose and curl. It creates a temporary volume and a mock Bot API.
 

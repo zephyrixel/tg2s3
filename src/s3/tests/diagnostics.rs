@@ -11,7 +11,7 @@ async fn logs_final_status_once_and_keeps_authentication_data_out_of_logs() -> R
         "cors.allowed_origins=['https://allowed.example']\n[buckets.photos]",
         dir.path(),
     )?;
-    let db = Db::open(&config.db_path).await?;
+    let db = Db::connect(&config).await?;
     db.create_bucket("photos").await?;
     let engine = Engine::new(config, db, Default::default());
     let app = router(engine.clone());
@@ -93,7 +93,7 @@ async fn unavailable_cors_policy_denies_preflight_and_preserves_the_operation_re
 {
     let dir = tempdir()?;
     let config = Config::parse("s3.allow_anonymous=true\n[buckets.data]", dir.path())?;
-    let db = Db::open(&config.db_path).await?;
+    let db = Db::connect(&config).await?;
     db.create_bucket("data").await?;
     sqlx::query("INSERT INTO bucket_cors VALUES ('data','invalid',1,1)")
         .execute(db.pool())
@@ -124,7 +124,7 @@ async fn unavailable_cors_policy_denies_preflight_and_preserves_the_operation_re
 async fn control_body_limits_are_client_errors_even_before_authentication() -> Result<()> {
     let dir = tempdir()?;
     let config = Config::parse("s3.allow_anonymous=true\n[buckets.data]", dir.path())?;
-    let db = Db::open(&config.db_path).await?;
+    let db = Db::connect(&config).await?;
     db.create_bucket("data").await?;
     let engine = Engine::new(config, db, Default::default());
     let app = router(engine);

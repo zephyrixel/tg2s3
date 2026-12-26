@@ -19,7 +19,7 @@ pub async fn inspect(snapshot: &CatalogSnapshot) -> Result<StorageInspection> {
 /// Preview the same due candidates and local routing decisions as live GC.
 /// Verifying credentials or protocol availability would require remote I/O.
 pub async fn preview_gc(config: &Config, limit: usize) -> Result<Vec<(GarbageRecord, String)>> {
-    let snapshot = CatalogSnapshot::open(&config.db_path).await?;
+    let snapshot = CatalogSnapshot::connect(&config.database).await?;
     let mut stores = HashMap::new();
     for (id, name, chat_id) in snapshot.bindings().await? {
         let settings = if name.is_empty() {
@@ -53,7 +53,7 @@ pub async fn prepare(config: Config) -> Result<Engine> {
     config.require_telegram()?;
     tracing::info!(
         data_dir = %config.data_dir.display(),
-        database = %config.db_path.display(),
+        database = %config.database,
         buckets = ?config.buckets.keys(),
         max_concurrent_uploads = config.max_concurrent_uploads,
         max_concurrent_downloads = config.max_concurrent_downloads,
@@ -61,7 +61,7 @@ pub async fn prepare(config: Config) -> Result<Engine> {
         max_concurrent_transfers = config.max_concurrent_transfers,
         "configuration validated"
     );
-    let db = Db::open_with_packing(&config.db_path, config.packing_enabled()).await?;
+    let db = Db::connect(&config).await?;
     db.verify_integrity().await?;
     let stores = connect_stores(&config, &db).await?;
     for bucket in config.buckets.keys() {
