@@ -139,7 +139,7 @@ cargo build --release --locked
 | [数据传输](docs/transfers.md) | 打包、并发、超时、磁盘占用和限流 |
 | [运维与恢复](docs/operations.md) | 日志、备份、升级、数据库维护、垃圾回收和数据恢复 |
 
-目前不支持 S3 版本控制、访问控制列表（ACL）、服务端加密和对象锁定（Object Lock）。接入客户端前请查看 [S3 兼容性说明](docs/s3.md#compatibility)。
+目前不支持 S3 版本控制、访问控制列表（ACL）、服务端加密和对象锁定（Object Lock）。接入客户端前请查看 [S3 兼容性说明](docs/s3.md#compatibility)。后续计划见[版本控制与 S3 兼容性设计草案](docs/s3-roadmap.zh-CN.md)。
 
 ## 参与贡献
 
