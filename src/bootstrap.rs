@@ -9,11 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub async fn inspect(config: &Config, snapshot: &CatalogSnapshot) -> Result<StorageInspection> {
+pub async fn inspect(snapshot: &CatalogSnapshot) -> Result<StorageInspection> {
     Ok(StorageInspection {
         catalog: snapshot.stats().await?,
         packs: snapshot.pack_stats().await?,
-        spool_bytes: crate::transfer::spool_bytes(&config.data_dir).await?,
     })
 }
 
@@ -63,21 +62,12 @@ pub async fn prepare(config: Config) -> Result<Engine> {
         "configuration validated"
     );
     let db = Db::open_with_packing(&config.db_path, config.packing_enabled()).await?;
-    let (stale_spools, retained_spool_bytes) =
-        crate::transfer::cleanup_stale_spools(&config.data_dir).await?;
-    if stale_spools > 0 || retained_spool_bytes > 0 {
-        tracing::info!(
-            stale_spools,
-            retained_spool_bytes,
-            "checked upload spool volume"
-        );
-    }
     db.verify_integrity().await?;
     let stores = connect_stores(&config, &db).await?;
     for bucket in config.buckets.keys() {
         db.create_bucket(bucket).await?;
     }
-    Ok(Engine::new(config, db, stores, retained_spool_bytes))
+    Ok(Engine::new(config, db, stores))
 }
 
 async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
@@ -111,9 +101,7 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
         );
         stores.offline.insert(usage.id, name);
     }
-    let ids = db
-        .bind_stores(&identities, config.adopt_legacy_storage)
-        .await?;
+    let ids = db.bind_stores(&identities).await?;
     for ((name, settings, check, client, issues), id) in clients.into_iter().zip(ids) {
         tracing::info!(
             storage = name,

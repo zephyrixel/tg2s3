@@ -1,246 +1,239 @@
-use super::list::ListEncoding;
-use super::xml::{
-    CommonPrefix, CompleteMultipartRequest, CompleteMultipartResult, DeleteErrorXml, DeleteRequest,
-    DeleteResult, DeletedXml, ListMultipartUploadsResult, ListPartsResult, PartXml, UploadXml,
-    xml_response,
+use super::list::{ListEncoding, page_limit};
+use super::{
+    Engine, Reply, RequestError, S3Request, S3Response, body, headers, metadata, timestamp,
 };
-use super::{body, headers};
-use super::{format_time, query_value, quoted};
-use crate::engine::Engine;
-use crate::model::{CompletionRequest, RequestedPart};
-use crate::model::{MultipartSearch, ObjectCondition, normalize_etag};
-use crate::request_error::RequestError;
-use anyhow::{Result, anyhow, bail};
-use axum::body::Body;
-use axum::http::HeaderMap;
-use axum::response::Response;
-use quick_xml::de::from_str;
+use crate::checksum::Algorithm;
+use crate::model::{CompletionRequest, MultipartSearch, ObjectCondition, RequestedPart};
+use anyhow::{Result, bail, ensure};
+use s3s::dto::*;
 
-pub(super) async fn complete_multipart(
+pub(super) async fn create(
     engine: &Engine,
-    bucket: &str,
-    key: &str,
-    upload_id: &str,
-    body: Body,
-    headers: &HeaderMap,
-    condition: &ObjectCondition,
-) -> Result<Response> {
-    let bytes = body::control_bytes(body, 2 * 1024 * 1024).await?;
-    let request: CompleteMultipartRequest =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| RequestError::MalformedXML)?)
-            .map_err(|_| RequestError::MalformedXML)?;
-    let requested = request
-        .parts
-        .into_iter()
-        .map(|part| RequestedPart {
-            number: part.part_number,
-            etag: normalize_etag(&part.etag),
-            checksum: part.checksum.map(|c| c.into_pair()),
-        })
-        .collect::<Vec<_>>();
+    req: S3Request<CreateMultipartUploadInput>,
+) -> Reply<CreateMultipartUploadOutput> {
+    let spec = headers::multipart_spec(&req.headers)?;
+    let i = req.input;
+    let mut metadata = metadata!(i);
+    metadata.checksum_spec = spec;
+    let upload_id = engine.create_multipart(&i.bucket, &i.key, metadata).await?;
+    Ok(S3Response::new(CreateMultipartUploadOutput {
+        bucket: Some(i.bucket),
+        key: Some(i.key),
+        upload_id: Some(upload_id),
+        checksum_algorithm: spec.map(|s| ChecksumAlgorithm::from_static(s.algorithm.name())),
+        checksum_type: spec.map(|s| ChecksumType::from_static(s.kind.name())),
+        ..Default::default()
+    }))
+}
+
+pub(super) async fn upload(
+    engine: &Engine,
+    req: S3Request<UploadPartInput>,
+) -> Reply<UploadPartOutput> {
+    let i = req.input;
+    let input = body::upload_input(&req.headers, i.body, i.content_length, req.trailing_headers)?;
+    let part = engine
+        .upload_part(&i.bucket, &i.key, &i.upload_id, i.part_number, input)
+        .await?;
+    let mut output = UploadPartOutput {
+        e_tag: Some(ETag::Strong(part.etag)),
+        ..Default::default()
+    };
+    headers::set_checksum!(output, part.checksum);
+    Ok(S3Response::new(output))
+}
+
+pub(super) async fn abort(
+    engine: &Engine,
+    req: S3Request<AbortMultipartUploadInput>,
+) -> Reply<AbortMultipartUploadOutput> {
+    let i = req.input;
+    ensure!(
+        engine
+            .abort_multipart(&i.bucket, &i.key, &i.upload_id)
+            .await?,
+        RequestError::NoSuchUpload
+    );
+    Ok(S3Response::new(AbortMultipartUploadOutput::default()))
+}
+
+fn requested_part(p: CompletedPart) -> Result<RequestedPart> {
+    if p.checksum_md5.is_some()
+        || p.checksum_sha512.is_some()
+        || p.checksum_xxhash128.is_some()
+        || p.checksum_xxhash3.is_some()
+        || p.checksum_xxhash64.is_some()
+    {
+        bail!(RequestError::NotImplemented);
+    }
+    let mut checksums = [
+        (Algorithm::Crc32, p.checksum_crc32),
+        (Algorithm::Crc32c, p.checksum_crc32c),
+        (Algorithm::Crc64nvme, p.checksum_crc64nvme),
+        (Algorithm::Sha1, p.checksum_sha1),
+        (Algorithm::Sha256, p.checksum_sha256),
+    ]
+    .into_iter()
+    .filter_map(|(algorithm, value)| value.map(|v| (algorithm, v)));
+    let checksum = checksums.next();
+    ensure!(checksums.next().is_none(), RequestError::InvalidRequest);
+    Ok(RequestedPart {
+        number: p.part_number.ok_or(RequestError::InvalidPart)?,
+        etag: p
+            .e_tag
+            .and_then(ETag::into_strong)
+            .ok_or(RequestError::InvalidPart)?,
+        checksum,
+    })
+}
+
+pub(super) async fn complete(
+    engine: &Engine,
+    req: S3Request<CompleteMultipartUploadInput>,
+) -> Reply<CompleteMultipartUploadOutput> {
+    let i = req.input;
+    let parts = i
+        .multipart_upload
+        .and_then(|u| u.parts)
+        .ok_or(RequestError::MalformedXML)?;
     let request = CompletionRequest {
-        parts: requested,
-        checksum: body::checksum_value(headers)?,
-        kind: headers::checksum_kind(headers)?,
-        size: headers::single(headers, "x-amz-mp-object-size")?
-            .map(|s| s.parse().map_err(|_| RequestError::InvalidArgument))
-            .transpose()?,
+        parts: parts
+            .into_iter()
+            .map(requested_part)
+            .collect::<Result<_>>()?,
+        checksum: body::checksum_value(&req.headers)?,
+        kind: headers::checksum_kind(&req.headers)?,
+        size: i.mpu_object_size,
     };
     let object = engine
-        .complete_multipart(bucket, key, upload_id, &request, condition)
+        .complete_multipart(
+            &i.bucket,
+            &i.key,
+            &i.upload_id,
+            &request,
+            &ObjectCondition {
+                if_match: i.if_match,
+                if_none_match: i.if_none_match,
+            },
+        )
         .await?;
-    let location = format!("/{}/{}", object.bucket, object.key);
-    xml_response(CompleteMultipartResult {
-        checksum_type: object.checksum.as_ref().map(|c| c.spec.kind.name()),
-        checksum: object.checksum.map(Into::into),
-        bucket: object.bucket,
-        key: object.key,
-        etag: quoted(&object.etag),
-        location,
-    })
+    let mut output = CompleteMultipartUploadOutput {
+        checksum_type: object
+            .checksum
+            .as_ref()
+            .map(|c| ChecksumType::from_static(c.spec.kind.name())),
+        location: Some(format!("/{}/{}", object.bucket, object.key)),
+        bucket: Some(object.bucket),
+        key: Some(object.key),
+        e_tag: Some(ETag::Strong(object.etag)),
+        ..Default::default()
+    };
+    headers::set_checksum!(output, object.checksum);
+    Ok(S3Response::new(output))
 }
 
 pub(super) async fn list_parts(
     engine: &Engine,
-    bucket: &str,
-    key: &str,
-    upload_id: &str,
-    query: &[(String, String)],
-) -> Result<Response> {
-    let marker = query_value(query, "part-number-marker")
-        .map(|value| {
-            value
-                .parse::<i32>()
-                .ok()
-                .filter(|marker| *marker >= 0)
-                .ok_or_else(|| {
-                    anyhow!(RequestError::InvalidArgument).context("invalid part-number-marker")
-                })
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let max_parts = page_limit(query, "max-parts")?;
+    req: S3Request<ListPartsInput>,
+) -> Reply<ListPartsOutput> {
+    let i = req.input;
+    let marker = i.part_number_marker.unwrap_or_default();
+    ensure!(marker >= 0, RequestError::InvalidArgument);
+    let limit = page_limit(i.max_parts)?;
     let (spec, mut parts) = engine
-        .list_parts(bucket, key, upload_id, marker, max_parts)
+        .list_parts(&i.bucket, &i.key, &i.upload_id, marker, limit)
         .await?;
-    let is_truncated = parts.len() > max_parts;
-    parts.truncate(max_parts);
-    xml_response(ListPartsResult {
-        checksum_algorithm: spec.map(|s| s.algorithm.name()),
-        checksum_type: spec.map(|s| s.kind.name()),
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        upload_id: upload_id.to_string(),
-        marker,
-        next_marker: is_truncated
-            .then(|| parts.last().map(|part| part.number))
-            .flatten(),
-        max_parts,
-        is_truncated,
-        parts: parts
-            .into_iter()
-            .map(|part| PartXml {
-                checksum: part.checksum.map(Into::into),
-                part_number: part.number,
-                etag: quoted(&part.etag),
-                size: part.size,
-                last_modified: format_time(part.modified_at),
-            })
-            .collect(),
-    })
+    let truncated = parts.len() > limit;
+    parts.truncate(limit);
+    Ok(S3Response::new(ListPartsOutput {
+        checksum_algorithm: spec.map(|s| ChecksumAlgorithm::from_static(s.algorithm.name())),
+        checksum_type: spec.map(|s| ChecksumType::from_static(s.kind.name())),
+        bucket: Some(i.bucket),
+        key: Some(i.key),
+        upload_id: Some(i.upload_id),
+        part_number_marker: Some(marker),
+        next_part_number_marker: parts.last().filter(|_| truncated).map(|p| p.number),
+        max_parts: Some(limit as i32),
+        is_truncated: Some(truncated),
+        parts: Some(
+            parts
+                .into_iter()
+                .map(|p| {
+                    let mut part = Part {
+                        part_number: Some(p.number),
+                        e_tag: Some(ETag::Strong(p.etag)),
+                        size: Some(p.size),
+                        last_modified: Some(timestamp(p.modified_at)),
+                        ..Default::default()
+                    };
+                    headers::set_checksum!(part, p.checksum);
+                    part
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }))
 }
 
-pub(super) async fn list_multipart_uploads(
+pub(super) async fn list_uploads(
     engine: &Engine,
-    bucket: &str,
-    query: &[(String, String)],
-) -> Result<Response> {
-    let prefix = query_value(query, "prefix").unwrap_or_default();
-    let delimiter = query_value(query, "delimiter").unwrap_or_default();
-    let key_marker = query_value(query, "key-marker").unwrap_or_default();
-    let upload_id_marker = query_value(query, "upload-id-marker")
-        .filter(|id| !key_marker.is_empty() && !id.is_empty());
-    let max_uploads = page_limit(query, "max-uploads")?;
-    let encoding = ListEncoding::parse(query)?;
+    req: S3Request<ListMultipartUploadsInput>,
+) -> Reply<ListMultipartUploadsOutput> {
+    let i = req.input;
+    let prefix = i.prefix.unwrap_or_default();
+    let delimiter = i.delimiter.unwrap_or_default();
+    let marker = i.key_marker.unwrap_or_default();
+    let upload_id = i
+        .upload_id_marker
+        .filter(|id| !marker.is_empty() && !id.is_empty());
+    let limit = page_limit(i.max_uploads)?;
+    let encoding = ListEncoding::new(i.encoding_type.as_ref())?;
     let page = engine
         .list_uploads(
-            bucket,
+            &i.bucket,
             MultipartSearch {
                 prefix: &prefix,
                 delimiter: &delimiter,
-                marker: &key_marker,
-                upload_id_marker: upload_id_marker.as_deref(),
-                limit: max_uploads,
+                marker: &marker,
+                upload_id_marker: upload_id.as_deref(),
+                limit,
             },
         )
         .await?;
-    let is_truncated = page.next.is_some();
     let (next_key_marker, next_upload_id_marker) = match page.next {
         Some((key, id)) => (Some(encoding.encode(key)), id),
         None => (None, None),
     };
-    xml_response(ListMultipartUploadsResult {
-        bucket: bucket.to_string(),
-        prefix: encoding.encode(prefix),
+    Ok(S3Response::new(ListMultipartUploadsOutput {
+        bucket: Some(i.bucket),
+        prefix: Some(encoding.encode(prefix)),
         delimiter: (!delimiter.is_empty()).then(|| encoding.encode(delimiter)),
-        encoding_type: encoding.name(),
-        key_marker: encoding.encode(key_marker),
-        upload_id_marker: upload_id_marker.unwrap_or_default(),
+        encoding_type: i.encoding_type,
+        key_marker: Some(encoding.encode(marker)),
+        upload_id_marker: upload_id,
+        is_truncated: Some(next_key_marker.is_some()),
         next_key_marker,
         next_upload_id_marker,
-        max_uploads,
-        is_truncated,
-        common_prefixes: page
-            .common_prefixes
-            .into_iter()
-            .map(|prefix| CommonPrefix {
-                prefix: encoding.encode(prefix),
-            })
-            .collect(),
-        uploads: page
-            .uploads
-            .into_iter()
-            .map(|upload| UploadXml {
-                key: encoding.encode(upload.key),
-                upload_id: upload.upload_id,
-                initiated: format_time(upload.created_at),
-            })
-            .collect(),
-    })
-}
-
-fn page_limit(query: &[(String, String)], name: &str) -> Result<usize> {
-    query_value(query, name)
-        .map(|value| {
-            value
-                .parse::<usize>()
-                .map(|limit| limit.min(1000))
-                .map_err(|_| {
-                    anyhow!(RequestError::InvalidArgument).context(format!("invalid {name}"))
+        max_uploads: Some(limit as i32),
+        common_prefixes: Some(
+            page.common_prefixes
+                .into_iter()
+                .map(|prefix| CommonPrefix {
+                    prefix: Some(encoding.encode(prefix)),
                 })
-        })
-        .transpose()
-        .map(|limit| limit.unwrap_or(1000))
-}
-
-pub(super) async fn multi_delete(
-    engine: &Engine,
-    bucket: &str,
-    body: Body,
-    request_id: &str,
-) -> Result<Response> {
-    engine.require_bucket(bucket).await?;
-    let bytes = body::control_bytes(body, 4 * 1024 * 1024).await?;
-    let request: DeleteRequest =
-        from_str(std::str::from_utf8(&bytes).map_err(|_| RequestError::MalformedXML)?)
-            .map_err(|_| RequestError::MalformedXML)?;
-    let DeleteRequest { objects, quiet } = request;
-    if objects.is_empty() || objects.len() > 1000 {
-        bail!(RequestError::InvalidRequest);
-    }
-    // Reject the whole batch before deleting its first unversioned key.
-    if objects.iter().any(|object| object.version_id.is_some()) {
-        bail!(RequestError::NotImplemented);
-    }
-    let mut deleted = Vec::new();
-    let mut errors = Vec::new();
-    let mut internal = None;
-    for object in objects {
-        let key = object.key;
-        let condition = ObjectCondition {
-            if_match: object.etag,
-            ..Default::default()
-        };
-        match engine.delete_object(bucket, &key, &condition).await {
-            Ok(_) => deleted.push(DeletedXml { key }),
-            Err(error) => {
-                let kind = super::response::classify(&error);
-                if kind == RequestError::InternalError && internal.is_none() {
-                    internal = Some(error);
-                }
-                errors.push(DeleteErrorXml {
-                    key,
-                    code: kind.code().into(),
-                    message: kind.public_message().into(),
-                });
-            }
-        }
-    }
-    // The HTTP status is 200 even for partial failures. Report one summary
-    // per batch, without printing object keys or up to 1000 identical errors.
-    let failed = errors.len();
-    if let Some(error) = internal {
-        tracing::error!(%request_id, failed, error = crate::diagnostic(&error), "S3 batch deletion failed for some objects");
-    } else if let Some(first) = errors.first() {
-        tracing::info!(
-            %request_id,
-            failed,
-            code = first.code,
-            "S3 batch deletion failed for some objects"
-        );
-    }
-    xml_response(DeleteResult {
-        deleted: (!quiet).then_some(deleted),
-        errors,
-    })
+                .collect(),
+        ),
+        uploads: Some(
+            page.uploads
+                .into_iter()
+                .map(|u| MultipartUpload {
+                    key: Some(encoding.encode(u.key)),
+                    upload_id: Some(u.upload_id),
+                    initiated: Some(timestamp(u.created_at)),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }))
 }

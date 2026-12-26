@@ -1,8 +1,6 @@
 use super::{Engine, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART};
 use crate::checksum::{Checksum, ChecksumSpec, Kind};
-use crate::model::{
-    CompletionRequest, MultipartCompletion, ObjectCondition, PartRecord, normalize_etag,
-};
+use crate::model::{CompletionRequest, MultipartCompletion, ObjectCondition, PartRecord};
 use crate::request_error::RequestError;
 use anyhow::{Result, anyhow, bail};
 use md5::{Digest, Md5};
@@ -36,14 +34,14 @@ impl Engine {
         {
             bail!(RequestError::InvalidPartOrder);
         }
-        // Keep existing receipt fingerprints for pre-checksum completions.
-        let fingerprint = if request.size.is_none() && !request.has_checksums() {
-            let simple: Vec<_> = requested.iter().map(|p| (p.number, &p.etag)).collect();
-            serde_json::to_vec(&(simple, &condition.if_match, &condition.if_none_match))?
-        } else {
-            serde_json::to_vec(&(request, &condition.if_match, &condition.if_none_match))?
-        };
-        let fingerprint = Sha256::digest(fingerprint);
+        let header = |tag: &s3s::dto::ETagCondition| tag.to_http_header();
+        let if_match = condition.if_match.as_ref().map(header).transpose()?;
+        let if_none_match = condition.if_none_match.as_ref().map(header).transpose()?;
+        let fingerprint = Sha256::digest(serde_json::to_vec(&(
+            request,
+            if_match.as_ref().map(|v| v.as_bytes()),
+            if_none_match.as_ref().map(|v| v.as_bytes()),
+        ))?);
         let result = self
             .complete_live_upload(bucket, key, upload_id, request, condition, &fingerprint)
             .await;
@@ -86,8 +84,7 @@ impl Engine {
             let part = stored
                 .find(|part| part.part_number == item.number)
                 .ok_or_else(|| anyhow!(RequestError::InvalidPart))?;
-            let etag = normalize_etag(&part.etag);
-            if etag != normalize_etag(&item.etag) {
+            if part.etag != item.etag {
                 bail!(RequestError::InvalidPart);
             }
             if let Some((algorithm, value)) = &item.checksum
@@ -102,7 +99,7 @@ impl Engine {
                 bail!(RequestError::EntityTooSmall);
             }
             let mut digest = [0; 16];
-            hex::decode_to_slice(etag, &mut digest)
+            hex::decode_to_slice(&part.etag, &mut digest)
                 .map_err(|_| anyhow!(RequestError::InvalidPart))?;
             composite.update(digest);
             total_size = total_size
@@ -148,14 +145,6 @@ fn completion_checksum(
     let explicit = spec.is_some() || request.has_checksums();
     let spec = match spec {
         Some(spec) => spec,
-        // A resumed legacy upload may lack digests. Mixed recorded algorithms
-        // must still fail validation in combine, never silently lose integrity.
-        None if parts.iter().any(|p| p.checksum.is_none()) => {
-            if request.checksum.is_some() || request.kind.is_some() {
-                bail!(RequestError::InvalidRequest);
-            }
-            return Ok(None);
-        }
         None => {
             let first = parts[0]
                 .checksum

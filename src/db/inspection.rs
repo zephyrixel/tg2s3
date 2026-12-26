@@ -178,13 +178,11 @@ async fn check_integrity(pool: &SqlitePool) -> Result<()> {
 }
 
 async fn catalog_stats(pool: &SqlitePool) -> Result<CatalogStats> {
-    // The basic summary also works on a pre-upgrade catalog. Count the
-    // symmetric difference between queued and actually unowned blocks.
     Ok(sqlx::query_as(
         "SELECT (SELECT count(*) FROM buckets) AS buckets,
                 (SELECT count(*) FROM telegram_upload_attempts WHERE state = 'unknown') AS unknown_upload_attempts,
                 (SELECT count(*) FROM gc_queue WHERE state = 'pending') AS gc_pending,
-                (SELECT count(*) FROM gc_queue WHERE state IN ('blocked', 'orphan')) AS gc_blocked,
+                (SELECT count(*) FROM gc_queue WHERE state = 'blocked') AS gc_blocked,
                 (SELECT count(*) FROM telegram_blocks b
                  WHERE EXISTS(SELECT 1 FROM gc_queue WHERE block_id = b.id)
                     <> (b.staging_upload_id IS NULL
@@ -198,7 +196,7 @@ async fn catalog_stats(pool: &SqlitePool) -> Result<CatalogStats> {
     ).fetch_one(pool).await?)
 }
 
-#[derive(Default, sqlx::FromRow)]
+#[derive(sqlx::FromRow)]
 pub struct PackStats {
     pub pending: i64,
     pub bytes: i64,
@@ -224,25 +222,11 @@ pub struct PackInfo {
 }
 
 impl CatalogSnapshot {
-    async fn supports_packs(&self) -> Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_packs')",
-        )
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
     pub async fn pack_stats(&self) -> Result<PackStats> {
-        if !self.supports_packs().await? {
-            return Ok(PackStats::default());
-        }
         pack_stats(&self.pool).await
     }
 
     pub async fn packs(&self, after: i64, limit: usize) -> Result<Vec<PackInfo>> {
-        if !self.supports_packs().await? {
-            return Ok(Vec::new());
-        }
         Ok(sqlx::query_as(
             "SELECT b.id, p.bucket, b.storage_id, b.backend, b.size, p.entries,
                 p.status,

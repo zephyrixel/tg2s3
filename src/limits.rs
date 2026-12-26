@@ -152,54 +152,34 @@ pub fn check_size(length: Option<i64>, max_size: i64) -> Result<()> {
 
 pub(crate) struct SpoolBudget {
     max_bytes: u64,
-    usage: Mutex<SpoolUsage>,
-}
-
-struct SpoolUsage {
-    active: u64,
-    retained: u64,
+    usage: Mutex<u64>,
 }
 
 impl SpoolBudget {
-    pub(crate) fn new(max_bytes: u64, retained: u64) -> Self {
+    pub(crate) fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
-            usage: Mutex::new(SpoolUsage {
-                active: 0,
-                retained,
-            }),
+            usage: Mutex::new(0),
         }
     }
 
-    fn usage(&self) -> std::sync::MutexGuard<'_, SpoolUsage> {
-        self.usage.lock().expect("spool budget poisoned")
-    }
-
+    #[cfg(test)]
     pub(crate) fn reserved(&self) -> u64 {
-        let usage = self.usage();
-        usage.active + usage.retained
-    }
-
-    pub(crate) fn has_retained_files(&self) -> bool {
-        self.usage().retained != 0
-    }
-
-    pub(crate) fn set_retained(&self, bytes: u64) {
-        self.usage().retained = bytes;
+        *self.usage.lock().expect("spool budget poisoned")
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Result<()> {
-        let mut usage = self.usage();
-        if bytes > self.max_bytes.saturating_sub(usage.active + usage.retained) {
+        let mut usage = self.usage.lock().expect("spool budget poisoned");
+        if bytes > self.max_bytes - *usage {
             return Err(anyhow!(RequestError::SlowDown(None))
                 .context("shared upload spool budget exhausted"));
         }
-        usage.active += bytes;
+        *usage += bytes;
         Ok(())
     }
 
     pub(crate) fn release(&self, bytes: u64) {
-        self.usage().active -= bytes;
+        *self.usage.lock().expect("spool budget poisoned") -= bytes;
     }
 }
 
@@ -214,17 +194,14 @@ pub struct TransferLimits {
 }
 
 impl TransferLimits {
-    pub fn new(config: &Config, retained_spool_bytes: u64) -> Self {
+    pub fn new(config: &Config) -> Self {
         Self {
             admission: AdmissionController::new(config),
             downloads: DownloadSlots::new(config.max_concurrent_downloads),
             bandwidth: BandwidthLimiter::new(config),
             max_object_size: config.max_object_size,
             upload_idle: Duration::from_secs(config.upload_idle_timeout_secs),
-            spool: Arc::new(SpoolBudget::new(
-                config.upload_spool_limit,
-                retained_spool_bytes,
-            )),
+            spool: Arc::new(SpoolBudget::new(config.upload_spool_limit)),
         }
     }
 }

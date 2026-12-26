@@ -51,11 +51,7 @@ impl Db {
     }
 
     /// Validate all verified identities before committing any new bindings.
-    pub(crate) async fn bind_stores(
-        &self,
-        stores: &[(&str, i64, i64)],
-        adopt_legacy: bool,
-    ) -> Result<Vec<i64>> {
+    pub(crate) async fn bind_stores(&self, stores: &[(&str, i64, i64)]) -> Result<Vec<i64>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut ids = Vec::with_capacity(stores.len());
         for &(name, bot_id, chat_id) in stores {
@@ -74,19 +70,15 @@ impl Db {
                 continue;
             }
             if name.is_empty() {
-                let previous: Vec<i64> = sqlx::query_scalar(
-                    "SELECT chat_id FROM telegram_blocks WHERE storage_id = 0
-                     UNION SELECT chat_id FROM telegram_upload_attempts WHERE storage_id = 0",
+                let unbound: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM telegram_blocks WHERE storage_id = 0)
+                         OR EXISTS(SELECT 1 FROM telegram_upload_attempts WHERE storage_id = 0)",
                 )
-                .fetch_all(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
                 ensure!(
-                    previous.iter().all(|id| *id == chat_id),
-                    "legacy catalog contains blocks or upload attempts from another Telegram chat"
-                );
-                ensure!(
-                    previous.is_empty() || adopt_legacy,
-                    "legacy catalog has no bot binding, verify the original bot and chat, then use --adopt-legacy-storage once"
+                    !unbound,
+                    "catalog contains Telegram data without a storage binding"
                 );
             }
             let id = sqlx::query_scalar(

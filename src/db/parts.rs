@@ -1,7 +1,7 @@
 use super::Db;
 use super::support::{block_from_row, ensure_blocks_not_queued, now};
 use crate::checksum::Checksum;
-use crate::model::{PartRecord, normalize_etag};
+use crate::model::PartRecord;
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
 use futures_util::TryStreamExt;
@@ -223,7 +223,7 @@ pub(super) async fn verify_parts_tx(
                 continue;
             };
             if row.get::<i64, _>("size") != part.size
-                || normalize_etag(row.get("etag")) != normalize_etag(&part.etag)
+                || row.get::<&str, _>("etag") != part.etag
                 || row
                     .try_get::<Option<Json<Checksum>>, _>("checksum_json")?
                     .map(|c| c.0)

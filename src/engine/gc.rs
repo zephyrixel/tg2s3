@@ -107,17 +107,6 @@ impl Engine {
         let _gc_guard = self.gc_lock.lock().await;
         let mut report = GcReport::default();
         if maintenance {
-            if self.limits.spool.has_retained_files() {
-                match crate::transfer::cleanup_stale_spools(&self.config.data_dir).await {
-                    Ok((_, retained)) => self.limits.spool.set_retained(retained),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = crate::diagnostic(&error),
-                            "could not recheck legacy upload spools"
-                        )
-                    }
-                }
-            }
             let timestamp = now();
             report.expired_receipts = self.db.expire_receipts(timestamp, limit).await?;
             report.expired_uploads = self.db.expire_uploads(timestamp, limit).await?;

@@ -1,0 +1,150 @@
+use super::access::{Policy, PublicHost};
+use super::{
+    Engine, Query, Response, S3Request, S3Response, access, attributes, body, bucket, cors,
+    empty_response, list, multipart, object, read, readyz, response,
+};
+use anyhow::Result;
+use axum::body::Body;
+use axum::extract::State;
+use http::{Method, Request, StatusCode, header};
+use response::RequestLog;
+use s3s::config::{S3Config, StaticConfigProvider};
+use s3s::dto::*;
+use s3s::service::{S3Service, S3ServiceBuilder};
+use s3s::{S3, S3Result};
+use std::sync::Arc;
+
+struct Backend(Engine);
+
+// Every operation goes through the same engine error boundary. Unlisted
+// operations retain the S3 trait's NotImplemented response.
+macro_rules! operations {
+    ($($op:ident($input:ident) -> $output:ident = $handler:path;)+) => {
+        #[async_trait::async_trait]
+        impl S3 for Backend {
+            $(
+                async fn $op(&self, req: S3Request<$input>) -> S3Result<S3Response<$output>> {
+                    let log = RequestLog::get(&req.extensions);
+                    let method = req.method.clone();
+                    $handler(&self.0, req).await.map_err(|err| log.error(err, &method))
+                }
+            )+
+        }
+    };
+}
+
+operations! {
+    list_buckets(ListBucketsInput) -> ListBucketsOutput = bucket::list;
+    create_bucket(CreateBucketInput) -> CreateBucketOutput = bucket::create;
+    head_bucket(HeadBucketInput) -> HeadBucketOutput = bucket::head;
+    delete_bucket(DeleteBucketInput) -> DeleteBucketOutput = bucket::delete;
+    get_bucket_location(GetBucketLocationInput) -> GetBucketLocationOutput = bucket::location;
+    get_bucket_cors(GetBucketCorsInput) -> GetBucketCorsOutput = cors::get;
+    put_bucket_cors(PutBucketCorsInput) -> PutBucketCorsOutput = cors::put;
+    delete_bucket_cors(DeleteBucketCorsInput) -> DeleteBucketCorsOutput = cors::delete;
+    list_objects(ListObjectsInput) -> ListObjectsOutput = list::v1;
+    list_objects_v2(ListObjectsV2Input) -> ListObjectsV2Output = list::v2;
+    get_object(GetObjectInput) -> GetObjectOutput = read::get;
+    head_object(HeadObjectInput) -> HeadObjectOutput = read::head;
+    get_object_attributes(GetObjectAttributesInput) -> GetObjectAttributesOutput = attributes::get;
+    put_object(PutObjectInput) -> PutObjectOutput = object::put;
+    delete_object(DeleteObjectInput) -> DeleteObjectOutput = object::delete;
+    delete_objects(DeleteObjectsInput) -> DeleteObjectsOutput = object::multi_delete;
+    copy_object(CopyObjectInput) -> CopyObjectOutput = object::copy;
+    create_multipart_upload(CreateMultipartUploadInput) -> CreateMultipartUploadOutput = multipart::create;
+    upload_part(UploadPartInput) -> UploadPartOutput = multipart::upload;
+    upload_part_copy(UploadPartCopyInput) -> UploadPartCopyOutput = object::copy_part;
+    complete_multipart_upload(CompleteMultipartUploadInput) -> CompleteMultipartUploadOutput = multipart::complete;
+    abort_multipart_upload(AbortMultipartUploadInput) -> AbortMultipartUploadOutput = multipart::abort;
+    list_parts(ListPartsInput) -> ListPartsOutput = multipart::list_parts;
+    list_multipart_uploads(ListMultipartUploadsInput) -> ListMultipartUploadsOutput = multipart::list_uploads;
+}
+
+pub fn router(engine: Engine) -> axum::Router {
+    let mut builder = S3ServiceBuilder::new(Backend(engine.clone()));
+    builder.set_auth(engine.config.auth.clone());
+    builder.set_access(Policy(engine.config.clone()));
+    if let Some(host) = &engine.config.public_host {
+        builder.set_host(PublicHost(host.clone()));
+    }
+    let mut config = S3Config::default();
+    config.expected_region = Some(engine.config.auth.region.clone());
+    config.sig_v4_allowed_services = vec!["s3".into()];
+    config.allow_post_signature = false;
+    config.operation_id_routing = false;
+    config.xml_max_body_size = body::MAX_CONTROL_BODY;
+    // The engine enforces configured object limits, including unknown lengths.
+    config.put_object_max_size = None;
+    builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(config))));
+    axum::Router::new()
+        .fallback(handle)
+        .with_state((engine, builder.build()))
+}
+
+async fn handle(
+    State((engine, service)): State<(Engine, S3Service)>,
+    request: Request<Body>,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let host = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| parts.uri.authority().map(|v| v.as_str()));
+    let hosted = host
+        .zip(engine.config.public_host.as_deref())
+        .and_then(|(host, suffix)| access::virtual_bucket(host, suffix));
+    if hosted.is_none()
+        && matches!(parts.method, Method::GET | Method::HEAD)
+        && parts.uri.query().is_none()
+        && !parts.headers.contains_key(header::AUTHORIZATION)
+    {
+        match parts.uri.path() {
+            "/healthz" => return empty_response(StatusCode::OK),
+            "/readyz" => return readyz(&engine).await,
+            _ => {}
+        }
+    }
+    let log = Arc::new(RequestLog::new());
+    // The outer layer needs only the bucket for CORS/logging and whether
+    // a PUT is a control request. Operation routing belongs to s3s.
+    let path = percent_encoding::percent_decode_str(parts.uri.path())
+        .decode_utf8()
+        .ok();
+    let target = path
+        .as_deref()
+        .and_then(|path| s3s::path::parse_virtual_hosted_style(hosted, path).ok());
+    let bucket = target.as_ref().and_then(|path| path.get_bucket_name());
+    // Let s3s reject invalid paths before reading any object bytes.
+    let object = target
+        .as_ref()
+        .is_none_or(|path| path.as_object().is_some());
+    let result = if parts.method == Method::OPTIONS {
+        Ok(empty_response(StatusCode::NO_CONTENT))
+    } else {
+        let mut input = parts.clone();
+        input.extensions.insert(log.clone());
+        serve(&service, input, body, object).await
+    };
+    log.finish(&engine, &parts, bucket, result).await
+}
+
+async fn serve(
+    service: &S3Service,
+    mut parts: http::request::Parts,
+    body: Body,
+    object: bool,
+) -> Result<Response> {
+    let query: Query =
+        url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect();
+    let body = body::prepare(&parts, &query, body, object).await?;
+    parts.extensions.insert(query);
+    let request = Request::from_parts(parts, s3s::Body::http_body_unsync(body));
+    let mut response = service.call(request).await?;
+    if let Some(status) = response.extensions_mut().remove::<StatusCode>() {
+        *response.status_mut() = status;
+    }
+    Ok(response.map(Body::new))
+}

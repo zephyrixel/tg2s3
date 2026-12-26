@@ -4,14 +4,14 @@ use anyhow::Result;
 
 impl Engine {
     pub(crate) fn region(&self) -> &str {
-        &self.config.auth.region
+        self.config.auth.region.as_str()
     }
 
     pub(crate) fn bucket_location(&self) -> &str {
-        if self.config.auth.region == "us-east-1" {
+        if self.region() == "us-east-1" {
             ""
         } else {
-            &self.config.auth.region
+            self.region()
         }
     }
 

@@ -23,8 +23,8 @@ reaches Telegram.
   `transfer.upload_spool_limit = 0`.
 - **Bot API** determines each document's exact length with an anonymous
   file under `data_dir/upload-spool`. Closing the reader releases the file
-  and its reservation, including on cancellation. Startup removes legacy
-  `.part` files.
+  and its reservation, including on cancellation. Named files left by older
+  releases are outside this budget and are no longer removed on startup.
 
 `transfer.upload_spool_limit` applies only to unknown-length Bot API uploads
 (8 GiB shared by default). Allow space for at least one chunk per concurrent
@@ -109,7 +109,7 @@ chat_id = -1001234567890
 access_key = "replace-with-admin-key"
 secret_key = "replace-with-admin-secret"
 
-[buckets.A]
+[buckets.assets]
 [buckets.cloudreve]
 ```
 
@@ -549,7 +549,7 @@ response descriptions can contain credentials and are omitted.
 
 `transfer.max_object_size` sets the maximum size of a complete object (50 GiB by
 default, configurable up to 5 TiB). Larger single PUTs and multipart objects
-return `413 EntityTooLarge`. Each object is split automatically into documents
+return `400 EntityTooLarge`. Each object is split automatically into documents
 of up to `telegram.document_size` bytes. Local Bot API and MTProto configurations
 accept chunk sizes above 2 GB. Choose a size your backend accepts for a single
 document. For MTProto, check Telegram's
@@ -567,7 +567,7 @@ seconds. Uploads and cleanup share this deadline across restarts.
 
 `transfer.upload_idle_timeout_secs` (300 by default) limits how long PUT and
 UploadPart wait for the next bytes from the S3 client. An idle request
-returns `408 RequestTimeout` and releases its transfer slot. Rate limiting,
+returns `400 RequestTimeout` and releases its transfer slot. Rate limiting,
 spooling, and backend writes do not count toward this wait.
 
 `telegram.request_timeout_secs` (300 by default) bounds inactivity during
@@ -602,6 +602,11 @@ direct/DNS-only S3 endpoint.
 
 ## Compatibility
 
+tg2s3 implements [`s3s::S3`](https://docs.rs/s3s/0.17.0/s3s/trait.S3.html).
+`s3s` handles routing, SigV4, XML, `aws-chunked` framing and S3 error responses.
+tg2s3 applies bucket permissions, transfer limits and object conditions against
+the SQLite catalog and Telegram storage.
+
 The implemented surface includes bucket/object CRUD, ListObjects and
 ListObjectsV2, metadata, conditional requests, Range GET, CopyObject,
 DeleteObjects, multipart upload, SigV4, presigned URLs, CORS, and path-style
@@ -615,13 +620,15 @@ slashes in object keys are preserved.
 Object and multipart listings support `encoding-type=url`. Signed GET and HEAD
 accept the [six response header overrides](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
 The inert `v` query parameter participates in signing. Include it before
-generating a presigned URL. DeleteObjects checks each
-supplied ETag independently and reports mismatches in the response XML.
+generating a presigned URL. Send write metadata and checksums as HTTP
+headers. Presigned writes reject attempts to pass these in the query string.
+DeleteObjects checks each supplied ETag independently and reports mismatches
+in the response XML.
 
 PUT and UploadPart verify `Content-MD5`, signed SHA-256 payloads and one
-additional checksum (CRC32, CRC32C, CRC64NVME, SHA-1 or SHA-256). Both signed
-SigV4 chunks and unsigned `aws-chunked` uploads with a checksum trailer are
-supported. Framing is removed as the body arrives. A bad digest, signature
+additional checksum (CRC32, CRC32C, CRC64NVME, SHA-1 or SHA-256). Use SigV4
+header authentication for `aws-chunked`, including unsigned payloads with
+a checksum trailer. Anonymous uploads require an unframed payload. A bad digest, signature
 or decoded length prevents publication. A PUT can also request a
 server-computed checksum with `x-amz-checksum-algorithm`. Ordinary uploads
 default to CRC64NVME.
@@ -652,9 +659,13 @@ deletes are rejected before any mutation, including an entire DeleteObjects
 batch if any entry has a `VersionId`. Requests for unsupported encryption,
 access grants, tagging, retention or non-`STANDARD` storage are rejected.
 
+For rclone, use a preconfigured bucket with `--s3-provider Other` and
+`--s3-no-check-bucket` to skip CreateBucket requests with an ACL. Leave
+`--s3-acl` unset. Older clients that always send a canned ACL are unsupported.
+
 ## Telegram requirements
 
-- Rust toolchain or Docker
+- Rust 1.96 or newer, or Docker
 - A BotFather bot
 - A private Telegram supergroup or channel where the bot is an administrator
 - Automatic message deletion disabled in that chat
@@ -679,20 +690,20 @@ adapter through a byte-stream block interface, independent of HTTP/S3.
 
 Multipart lists use S3 markers. Active uploads sort by object key and then by
 initiation time; same-key/same-time IDs break ties. Replay both returned
-markers when an upload ends a page. A new upload ID retains its cursor
-position if that upload completes or is aborted after a page is read. If a
-marker belongs to a now-removed legacy upload, restart the listing to avoid
-skipping its remaining same-key uploads. Lists are not a snapshot across
-requests. AWS compatibility is limited to the operations this service
+markers when an upload ends a page. The upload ID retains its cursor position
+if the upload completes or is aborted after a page is read. Lists are not a
+snapshot across requests. AWS compatibility is limited to the operations this service
 implements; directory buckets and S3 versioning are not implemented.
 
 ## Database migrations
 
 Migration files are kept in the repository-level `migrations/` directory and
 are embedded into the binary by SQLx. Production migrations are forward-only;
-back up the SQLite volume before upgrading. Existing databases created by
-older tg2s3 versions are adopted by the baseline migration without deleting
-objects or Telegram references. The MTProto authorization session is a
+back up the SQLite volume before upgrading. Finish multipart uploads before
+upgrading. Old markers, parts without checksums and old completion receipts
+are unsupported. Use the previous release to verify and bind any unbound
+catalog and save bucket CORS overrides that use snake_case fields. Reapply
+those overrides with PutBucketCors after upgrading. The MTProto authorization session is a
 separate SQLite file and is not part of SQLx migrations.
 
 The range-read migration replaces duplicate listing and ordinal indexes with
@@ -745,9 +756,8 @@ fix forward to avoid restoring stale message references.
 
 The original global store uses storage ID zero. Each dedicated store binds
 its verified numeric bot and chat IDs. A token rotation for the same bot is
-allowed. If a legacy catalog has stored data and no binding, independently
-confirm the original bot and chat, then run `tg2s3 --adopt-legacy-storage doctor`
-once. Mixed-chat legacy data and changes to existing identities are rejected.
+allowed. The service rejects stored Telegram data without a binding and
+refuses changes to an existing storage identity.
 
 ## Cleanup and recovery
 
@@ -804,7 +814,7 @@ tg2s3 gc --limit 100
 
 - `inspect` checks SQLite integrity, foreign keys, queue and reference
   consistency. It reports bucket count, unknown sends, pending and blocked
-  jobs, the earliest pending time and spool bytes. `--blocked` lists message
+  jobs, the earliest pending time and local pack usage. `--blocked` lists message
   locators and reasons. Pass the last `block_id` as `--after` for the next page.
 - `inspect --attempts` lists sends whose outcome is unknown, including the
   chat, backend, attempt ID, size and Telegram filename. For the next page,
@@ -812,8 +822,8 @@ tg2s3 gc --limit 100
   `attempt_id` to correlate a row with logs or a pack.
 - `gc --dry-run` shows currently due candidates and local routing decisions.
   It omits future maintenance work and cannot verify remote access. Both
-  inspection and preview require an existing database. They skip migrations,
-  recovery, spool cleanup and network access. An uncheckpointed WAL requires
+  inspection and preview require an up-to-date catalog. They skip migrations,
+  recovery and network access. An uncheckpointed WAL requires
   temporary space for a private copy of the catalog and log.
 - `gc retry` requeues only unreferenced blocked messages matching both the
   storage and reason. Fix the permission, configuration or policy first.

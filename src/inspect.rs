@@ -79,7 +79,7 @@ impl Inspect {
                 );
             }
         } else {
-            print_inspection(&bootstrap::inspect(config, &snapshot).await?);
+            print_inspection(&bootstrap::inspect(&snapshot).await?);
         }
         Ok(())
     }

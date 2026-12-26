@@ -95,25 +95,12 @@ impl Engine {
             return Ok(page);
         }
         let mut lower = request.marker.to_string();
-        let mut after = if let Some(id) = request.upload_id_marker {
-            let timestamp = if let Some(timestamp) = upload_id_timestamp(id) {
-                Some(timestamp)
-            } else {
-                // Older IDs do not encode a timestamp; resolve a live legacy
-                // marker from the catalog. A removed legacy ID is key-only.
-                self.db
-                    .get_upload(id)
-                    .await?
-                    .filter(|upload| {
-                        upload.kind == "multipart"
-                            && upload.bucket == bucket
-                            && upload.key == request.marker
-                    })
-                    .map(|upload| upload.created_at)
-            };
-            timestamp.map(|timestamp| (timestamp, id.to_owned()))
-        } else {
-            None
+        let mut after = match request.upload_id_marker {
+            Some(id) => Some((
+                upload_id_timestamp(id).ok_or(RequestError::InvalidArgument)?,
+                id.to_owned(),
+            )),
+            None => None,
         };
         let mut inclusive = false;
         let mut last = None;

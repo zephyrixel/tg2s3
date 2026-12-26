@@ -1,220 +1,264 @@
-use super::access::Access;
-use super::headers::{checksum_headers, single};
-use super::target::response_header;
-use super::{insert_dynamic_header, insert_header, quoted};
-use crate::engine::Engine;
-use crate::model::{ObjectHead, etag_matches};
-use crate::request_error::RequestError;
-use anyhow::{Context, Result, bail, ensure};
+use super::{
+    Engine, Reply, RequestError, S3Request, S3Response, access::Access, headers, timestamp,
+};
+use crate::model::{ObjectHead, matches_etag};
+use anyhow::{Context, Result, ensure};
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use http::{HeaderValue, StatusCode, header};
+use s3s::dto::{
+    ChecksumType, ETag, ETagCondition, GetObjectInput, GetObjectOutput, HeadObjectInput,
+    HeadObjectOutput, Range as ByteRange, Timestamp, TimestampFormat,
+};
 use std::ops::Range;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-pub(super) struct ReadRequest<'a> {
-    headers: &'a HeaderMap,
-    range: Option<&'a str>,
-    part: Option<i32>,
-    head_only: bool,
-    checksum: bool,
-    access: Access,
-    overrides: HeaderMap,
+pub(super) async fn head(
+    engine: &Engine,
+    req: S3Request<HeadObjectInput>,
+) -> Reply<HeadObjectOutput> {
+    // Both operations select the same snapshot. s3s applies response
+    // overrides on GET; its HEAD serializer expects them in the DTO.
+    let req = req.map_input(|i| GetObjectInput {
+        bucket: i.bucket,
+        key: i.key,
+        part_number: i.part_number,
+        range: i.range,
+        checksum_mode: i.checksum_mode,
+        if_match: i.if_match,
+        if_none_match: i.if_none_match,
+        if_modified_since: i.if_modified_since,
+        if_unmodified_since: i.if_unmodified_since,
+        response_cache_control: i.response_cache_control,
+        response_content_type: i.response_content_type,
+        response_content_disposition: i.response_content_disposition,
+        response_content_encoding: i.response_content_encoding,
+        response_content_language: i.response_content_language,
+        response_expires: i.response_expires,
+        ..Default::default()
+    });
+    Ok(get(engine, req).await?.map_output(|o| HeadObjectOutput {
+        e_tag: o.e_tag,
+        last_modified: o.last_modified,
+        cache_control: o.cache_control,
+        expires: o.expires,
+        accept_ranges: o.accept_ranges,
+        content_length: o.content_length,
+        content_range: o.content_range,
+        content_type: o.content_type,
+        content_disposition: o.content_disposition,
+        content_encoding: o.content_encoding,
+        content_language: o.content_language,
+        metadata: o.metadata,
+        parts_count: o.parts_count,
+        checksum_type: o.checksum_type,
+        checksum_crc32: o.checksum_crc32,
+        checksum_crc32c: o.checksum_crc32c,
+        checksum_crc64nvme: o.checksum_crc64nvme,
+        checksum_sha1: o.checksum_sha1,
+        checksum_sha256: o.checksum_sha256,
+        ..Default::default()
+    }))
 }
 
-impl<'a> ReadRequest<'a> {
-    pub(super) fn new(
-        headers: &'a HeaderMap,
-        query: &[(String, String)],
-        access: Access,
-        head_only: bool,
-        part: Option<i32>,
-    ) -> Result<Self> {
-        let range = single(headers, "range")?;
-        ensure!(
-            range.is_none() || part.is_none(),
-            RequestError::InvalidRequest
-        );
-        let checksum = match single(headers, "x-amz-checksum-mode")? {
-            Some("ENABLED") => true,
-            None => false,
-            _ => bail!(RequestError::InvalidArgument),
-        };
-        let mut overrides = HeaderMap::new();
-        for (name, value) in query {
-            if let Some(name) = response_header(name) {
-                ensure!(
-                    matches!(access, Access::Signed | Access::Presigned),
-                    RequestError::AccessDenied
-                );
-                let value =
-                    HeaderValue::from_str(value).map_err(|_| RequestError::InvalidArgument)?;
-                ensure!(
-                    overrides.insert(name, value).is_none(),
-                    RequestError::InvalidArgument
-                );
-            }
-        }
-        Ok(Self {
-            headers,
-            range,
-            part,
-            head_only,
-            checksum,
-            access,
-            overrides,
+pub(super) fn modified(
+    object: &ObjectHead,
+    if_match: Option<&ETagCondition>,
+    if_none_match: Option<&ETagCondition>,
+    if_modified_since: Option<&Timestamp>,
+    if_unmodified_since: Option<&Timestamp>,
+) -> Result<bool> {
+    let modified = timestamp(object.modified_at);
+    // Entity tags take precedence over dates. If-Match compares strongly,
+    // If-None-Match accepts weak tags too.
+    let etag = Some(object.etag.as_str());
+    let allowed = match if_match {
+        Some(tag) => matches_etag(tag, etag, false),
+        None => if_unmodified_since.is_none_or(|date| modified <= *date),
+    };
+    ensure!(allowed, RequestError::PreconditionFailed);
+    Ok(match if_none_match {
+        Some(tag) => !matches_etag(tag, etag, true),
+        None => if_modified_since.is_none_or(|date| modified > *date),
+    })
+}
+
+fn select(
+    req: &S3Request<GetObjectInput>,
+    object: &ObjectHead,
+) -> Result<(StatusCode, Range<i64>)> {
+    let i = &req.input;
+    if !modified(
+        object,
+        i.if_match.as_ref(),
+        i.if_none_match.as_ref(),
+        i.if_modified_since.as_ref(),
+        i.if_unmodified_since.as_ref(),
+    )? {
+        return Ok((StatusCode::NOT_MODIFIED, 0..0));
+    }
+    if let Some(part) = &object.part {
+        return Ok((
+            StatusCode::PARTIAL_CONTENT,
+            part.offset..part.offset + part.size,
+        ));
+    }
+    // Multiple writes can share a Last-Modified second. Only a strong
+    // entity tag identifies the exact bytes for a resumed transfer.
+    let range = i.range.filter(|_| {
+        let mut values = req.headers.get_all(header::IF_RANGE).iter();
+        values.next().is_none_or(|value| {
+            values.next().is_none()
+                && ETag::parse_http_header(value.as_bytes())
+                    .is_ok_and(|v| v.as_strong() == Some(&object.etag))
         })
-    }
+    });
+    let status = if range.is_some() || i.part_number.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, parse_range(range, object.size)?))
+}
 
-    fn select(&self, object: &ObjectHead) -> Result<(StatusCode, Range<i64>)> {
-        if !modified(object, self.headers)? {
-            return Ok((StatusCode::NOT_MODIFIED, 0..0));
-        }
-        if let Some(part) = &object.part {
-            return Ok((
-                StatusCode::PARTIAL_CONTENT,
-                part.offset..part.offset + part.size,
-            ));
-        }
-        // Multiple writes can share a Last-Modified second. Only a strong
-        // entity tag can identify the exact bytes for a resumed transfer.
-        let range = self.range.filter(|_| {
-            let mut validators = self.headers.get_all(header::IF_RANGE).iter();
-            match validators.next() {
-                None => true,
-                Some(value) => {
-                    validators.next().is_none() && value == quoted(&object.etag).as_str()
-                }
-            }
-        });
-        let status = if range.is_some() || self.part.is_some() {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            StatusCode::OK
-        };
-        Ok((status, parse_range(range, object.size)?))
-    }
-
-    fn response_headers(
-        mut self,
-        object: &ObjectHead,
-        status: StatusCode,
-        range: &Range<i64>,
-    ) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        insert_header(&mut headers, header::ETAG, &quoted(&object.etag));
-        insert_header(
-            &mut headers,
-            header::LAST_MODIFIED,
-            &httpdate::fmt_http_date(modified_at(object)),
-        );
-        headers.insert(
-            header::VARY,
-            HeaderValue::from_static("Authorization, X-Amz-Checksum-Mode"),
-        );
-        let metadata = &object.metadata;
-        if let Some(value) = &metadata.expires {
-            insert_header(&mut headers, header::EXPIRES, value);
-        }
-        match (self.access, &metadata.cache_control) {
-            (Access::Presigned, _) => {
-                insert_header(&mut headers, header::CACHE_CONTROL, "private, no-store")
-            }
-            (_, Some(value)) => insert_header(&mut headers, header::CACHE_CONTROL, value),
-            (Access::Public(_), None) if metadata.expires.is_some() => {
-                insert_header(&mut headers, header::CACHE_CONTROL, "public")
-            }
-            (Access::Public(age), None) => insert_header(
-                &mut headers,
-                header::CACHE_CONTROL,
-                &format!("public, max-age={age}"),
-            ),
-            _ => insert_header(&mut headers, header::CACHE_CONTROL, "private, no-store"),
-        }
-        if status == StatusCode::NOT_MODIFIED {
-            for name in [header::CACHE_CONTROL, header::EXPIRES] {
-                if let Some(value) = self.overrides.remove(&name) {
-                    headers.insert(name, value);
-                }
-            }
-            return Ok(headers);
-        }
-
+fn reply(
+    req: S3Request<GetObjectInput>,
+    head: &ObjectHead,
+    status: StatusCode,
+    range: &Range<i64>,
+) -> Reply<GetObjectOutput> {
+    let access = *req.extensions.get::<Access>().expect("authorized");
+    let i = req.input;
+    let m = &head.metadata;
+    let cache = match (access, &m.cache_control) {
+        (Access::Presigned, _) => "private, no-store".into(),
+        (_, Some(value)) => value.clone(),
+        (Access::Public(_), None) if m.expires.is_some() => "public".into(),
+        (Access::Public(age), None) => format!("public, max-age={age}"),
+        _ => "private, no-store".into(),
+    };
+    let mut output = GetObjectOutput {
+        e_tag: Some(ETag::Strong(head.etag.clone())),
+        last_modified: Some(timestamp(head.modified_at)),
+        cache_control: Some(cache),
+        expires: m.expires.clone(),
+        ..Default::default()
+    };
+    if status != StatusCode::NOT_MODIFIED {
         let partial = status == StatusCode::PARTIAL_CONTENT;
-        representation_headers(&mut headers, object, range, partial);
-        if self.part.is_some()
-            && let Some(count) = metadata.part_count
-        {
-            headers.insert("x-amz-mp-parts-count", count.into());
+        output.accept_ranges = Some("bytes".into());
+        output.content_length = Some(range.end - range.start);
+        output.content_range = (partial && !range.is_empty())
+            .then(|| format!("bytes {}-{}/{}", range.start, range.end - 1, head.size));
+        output.content_language = m.content_language.clone();
+        output.content_disposition = m.content_disposition.clone();
+        output.content_encoding = m.content_encoding.clone();
+        output.content_type = Some(
+            m.content_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".into()),
+        );
+        output.metadata = Some(m.user.clone());
+        if i.part_number.is_some() {
+            output.parts_count = m.part_count.map(|n| n as i32);
         }
-        if self.checksum && (!partial || self.part.is_some()) {
-            let checksum = match &object.part {
-                Some(part) => part.checksum.as_ref(),
-                None => metadata.checksum.as_ref(),
+        if i.checksum_mode.is_some() && (!partial || i.part_number.is_some()) {
+            let checksum = match &head.part {
+                Some(part) => &part.checksum,
+                None => &m.checksum,
             };
-            if let Some(checksum) = checksum {
-                checksum_headers(&mut headers, checksum)?;
+            if let Some(c) = checksum {
+                output.checksum_type = Some(ChecksumType::from_static(c.spec.kind.name()));
+                headers::set_checksum!(output, Some(c.clone()));
             }
         }
-        if status == StatusCode::OK {
-            headers.extend(self.overrides);
-        }
-        Ok(headers)
     }
+    if req.method == http::Method::HEAD {
+        output.cache_control = i.response_cache_control.or(output.cache_control);
+        if let Some(date) = i.response_expires {
+            let mut bytes = Vec::new();
+            date.format(TimestampFormat::HttpDate, &mut bytes)?;
+            output.expires = Some(String::from_utf8(bytes)?);
+        }
+        if status != StatusCode::NOT_MODIFIED {
+            output.content_type = i.response_content_type.or(output.content_type);
+            output.content_language = i.response_content_language.or(output.content_language);
+            output.content_encoding = i.response_content_encoding.or(output.content_encoding);
+            output.content_disposition = i
+                .response_content_disposition
+                .or(output.content_disposition);
+        }
+    }
+    let mut response = S3Response::new(output);
+    response.headers.insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, X-Amz-Checksum-Mode"),
+    );
+    // s3s 0.17 ignores S3Response.status for modeled GET/HEAD operations.
+    response.extensions.insert(status);
+    Ok(response)
+}
 
-    pub(super) async fn respond(
-        self,
-        engine: &Engine,
-        bucket: &str,
-        key: &str,
-        request_id: &str,
-    ) -> Result<Response> {
-        let started = Instant::now();
-        let conditional = [
-            header::IF_MATCH,
-            header::IF_NONE_MATCH,
-            header::IF_MODIFIED_SINCE,
-            header::IF_UNMODIFIED_SINCE,
-        ]
-        .iter()
-        .any(|name| self.headers.contains_key(name));
-        // Revalidation needs no transfer slot. A GET that proceeds rechecks
-        // the conditions in the transaction pinning the actual download.
-        if self.head_only || conditional {
-            let head = engine.head_object(bucket, key, self.part).await?;
-            let (status, range) = self.select(&head)?;
-            if self.head_only || status == StatusCode::NOT_MODIFIED {
-                let headers = self.response_headers(&head, status, &range)?;
-                return Ok((status, headers, Body::empty()).into_response());
-            }
+pub(super) async fn get(engine: &Engine, req: S3Request<GetObjectInput>) -> Reply<GetObjectOutput> {
+    let started = Instant::now();
+    let log = super::RequestLog::get(&req.extensions);
+    let i = &req.input;
+    ensure!(
+        i.part_number
+            .is_none_or(|n| (1..=crate::engine::MAX_MULTIPART_PARTS as i32).contains(&n)),
+        RequestError::InvalidArgument
+    );
+    ensure!(
+        i.range.is_none() || i.part_number.is_none(),
+        RequestError::InvalidRequest
+    );
+    ensure!(
+        i.checksum_mode
+            .as_ref()
+            .is_none_or(|m| m.as_str() == "ENABLED"),
+        RequestError::InvalidArgument
+    );
+    let head_only = req.method == http::Method::HEAD;
+    let conditional = i.if_match.is_some()
+        || i.if_none_match.is_some()
+        || i.if_modified_since.is_some()
+        || i.if_unmodified_since.is_some();
+    // Revalidation needs no transfer slot. Recheck in the transaction
+    // pinning the actual download if a conditional GET proceeds.
+    if head_only || conditional {
+        let head = engine.head_object(&i.bucket, &i.key, i.part_number).await?;
+        let (status, range) = select(&req, &head)?;
+        if head_only || status == StatusCode::NOT_MODIFIED {
+            return reply(req, &head, status, &range);
         }
-        let mut status = StatusCode::OK;
-        let read = engine
-            .open_read(bucket, key, self.part, |head| {
-                let (selected, range) = self.select(head)?;
-                status = selected;
-                Ok(range)
-            })
-            .await?;
-        let range = &read.snapshot.range;
-        let headers = self.response_headers(&read.snapshot.head, status, range)?;
-        if range.is_empty() {
-            return Ok((status, headers, Body::empty()).into_response());
-        }
-        // Keep the first chunk, so a missing backend document can still produce
-        // a normal S3 error before any successful headers reach the client.
-        let expected = range.end - range.start;
-        let mut source = Box::pin(engine.range_stream(read));
-        let first = source.try_next().await?.context("empty backend stream")?;
-        let mut progress = DownloadProgress {
-            started,
-            request_id: request_id.to_owned(),
-            expected,
-            produced: 0,
-            failed: false,
-        };
-        let stream = stream::once(async { Ok(first) })
+    }
+    let mut status = StatusCode::OK;
+    let read = engine
+        .open_read(&i.bucket, &i.key, i.part_number, |head| {
+            let (selected, range) = select(&req, head)?;
+            status = selected;
+            Ok(range)
+        })
+        .await?;
+    let range = &read.snapshot.range;
+    let mut response = reply(req, &read.snapshot.head, status, range)?;
+    if range.is_empty() {
+        return Ok(response);
+    }
+    // Keep the first chunk, so a missing backend document can still produce
+    // a normal S3 error before any successful headers reach the client.
+    let expected = range.end - range.start;
+    let mut source = Box::pin(engine.range_stream(read));
+    let first = source.try_next().await?.context("empty backend stream")?;
+    let mut progress = DownloadProgress {
+        started,
+        request_id: log.id.clone(),
+        expected,
+        produced: 0,
+        failed: false,
+    };
+    let stream =
+        stream::once(async { Ok(first) })
             .chain(source)
             .inspect(move |result| match result {
                 Ok(bytes) => progress.produced += bytes.len() as i64,
@@ -230,8 +274,8 @@ impl<'a> ReadRequest<'a> {
                     );
                 }
             });
-        Ok((status, headers, Body::from_stream(stream)).into_response())
-    }
+    response.output.body = Some(s3s::Body::http_body_unsync(Body::from_stream(stream)).into());
+    Ok(response)
 }
 
 struct DownloadProgress {
@@ -255,110 +299,13 @@ impl Drop for DownloadProgress {
     }
 }
 
-fn modified_at(object: &ObjectHead) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(object.modified_at.max(0) as u64)
-}
-
-pub(super) fn modified(object: &ObjectHead, headers: &HeaderMap) -> Result<bool> {
-    let matches = |name, weak| {
-        headers.get_all(name).iter().any(|value| {
-            value
-                .to_str()
-                .is_ok_and(|v| etag_matches(v, Some(&object.etag), weak))
-        })
-    };
-    let date = |name| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| httpdate::parse_http_date(value).ok())
-    };
-    let failed = if headers.contains_key(header::IF_MATCH) {
-        !matches(header::IF_MATCH, false)
-    } else {
-        date(header::IF_UNMODIFIED_SINCE).is_some_and(|since| modified_at(object) > since)
-    };
-    ensure!(!failed, RequestError::PreconditionFailed);
-    if headers.contains_key(header::IF_NONE_MATCH) {
-        return Ok(!matches(header::IF_NONE_MATCH, true));
-    }
-    Ok(date(header::IF_MODIFIED_SINCE).is_none_or(|since| modified_at(object) > since))
-}
-
-fn representation_headers(
-    headers: &mut HeaderMap,
-    object: &ObjectHead,
-    range: &Range<i64>,
-    partial: bool,
-) {
-    let length = range.end - range.start;
-    insert_header(headers, header::CONTENT_LENGTH, &length.to_string());
-    insert_header(headers, header::ACCEPT_RANGES, "bytes");
-    insert_header(
-        headers,
-        header::CONTENT_TYPE,
-        object
-            .metadata
-            .content_type
-            .as_deref()
-            .unwrap_or("application/octet-stream"),
-    );
-    if let Some(value) = &object.metadata.content_language {
-        insert_header(headers, header::CONTENT_LANGUAGE, value);
-    }
-    if let Some(value) = &object.metadata.content_disposition {
-        insert_header(headers, header::CONTENT_DISPOSITION, value);
-    }
-    if let Some(value) = &object.metadata.content_encoding {
-        insert_header(headers, header::CONTENT_ENCODING, value);
-    }
-    for (key, value) in &object.metadata.user {
-        let name = format!("x-amz-meta-{key}");
-        insert_dynamic_header(headers, &name, value);
-    }
-    if partial && !range.is_empty() {
-        insert_header(
-            headers,
-            header::CONTENT_RANGE,
-            &format!("bytes {}-{}/{}", range.start, range.end - 1, object.size),
-        );
-    }
-}
-
-pub(super) fn parse_range(value: Option<&str>, size: i64) -> Result<Range<i64>> {
-    let invalid = RequestError::InvalidRange(size);
-    if size == 0 {
-        if value.is_some() {
-            bail!(invalid);
-        }
-        return Ok(0..0);
-    }
-    let Some(value) = value else {
+fn parse_range(range: Option<ByteRange>, size: i64) -> Result<Range<i64>> {
+    let Some(range) = range else {
         return Ok(0..size);
     };
-    let value = value.strip_prefix("bytes=").ok_or(invalid)?;
-    if value.contains(',') {
-        bail!(invalid);
-    }
-    let (start, end) = value.split_once('-').ok_or(invalid)?;
-    if start.is_empty() {
-        let suffix = end.parse::<i64>().map_err(|_| invalid)?;
-        if suffix <= 0 {
-            bail!(invalid);
-        }
-        return Ok((size - suffix).max(0)..size);
-    }
-    let start = start.parse::<i64>().map_err(|_| invalid)?;
-    if start < 0 || start >= size {
-        bail!(invalid);
-    }
-    let end = if end.is_empty() {
-        size - 1
-    } else {
-        end.parse::<i64>().map_err(|_| invalid)?.min(size - 1)
-    };
-    if end < start {
-        bail!(invalid);
-    }
-    Ok(start..end + 1)
+    let selected = range
+        .check(size as u64)
+        .map_err(|_| RequestError::InvalidRange(size))?;
+    ensure!(!selected.is_empty(), RequestError::InvalidRange(size));
+    Ok(selected.start as i64..selected.end as i64)
 }

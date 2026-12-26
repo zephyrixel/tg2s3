@@ -1,5 +1,5 @@
 //! One boundary for public S3 failures, final response headers and request logs.
-use super::{Target, cors::apply_cors, insert_header, xml::ErrorXml};
+use super::{cors::apply_cors, insert_header};
 use crate::engine::Engine;
 use crate::limits::LimitError;
 use crate::request_error::RequestError;
@@ -7,6 +7,8 @@ use anyhow::Result;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, header, request::Parts};
 use axum::response::Response;
+use s3s::S3Error;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tracing::Level;
 
@@ -39,92 +41,125 @@ pub(super) fn classify(error: &anyhow::Error) -> RequestError {
     RequestError::InternalError
 }
 
-pub(super) fn error_response(kind: RequestError, parts: &Parts, request_id: &str) -> Response {
-    let error = ErrorXml {
-        code: kind.code().into(),
-        message: kind.public_message().into(),
-        resource: parts.uri.path().to_owned(),
-        request_id: request_id.into(),
-    };
-    let xml = quick_xml::se::to_string(&error)
-        .unwrap_or_else(|_| "<Error><Code>InternalError</Code></Error>".to_string());
-    let mut response = Response::new(Body::from(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>{xml}"
-    )));
-    *response.status_mut() = kind.status();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/xml"),
-    );
+fn wire_error(kind: RequestError, method: &Method, request_id: &str) -> S3Error {
+    let mut error = S3Error::new(kind.code());
+    error.set_request_id(request_id);
+    let mut headers = http::HeaderMap::new();
     if let Some(seconds) = kind.retry_after() {
         headers.insert(header::RETRY_AFTER, seconds.into());
     }
     if let RequestError::InvalidRange(size) = kind
-        && matches!(parts.method, Method::GET | Method::HEAD)
+        && matches!(*method, Method::GET | Method::HEAD)
     {
-        insert_header(headers, header::CONTENT_RANGE, &format!("bytes */{size}"));
+        insert_header(
+            &mut headers,
+            header::CONTENT_RANGE,
+            &format!("bytes */{size}"),
+        );
     }
-    response
+    if !headers.is_empty() {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xml"),
+        );
+        error.set_headers(headers);
+    }
+    error
 }
 
-pub(super) async fn finish(
-    state: &Engine,
-    parts: &Parts,
-    target: Option<&Target>,
-    request_id: &str,
+pub(super) fn error_response(kind: RequestError, parts: &Parts, request_id: &str) -> Response {
+    wire_error(kind, &parts.method, request_id)
+        .to_http_response()
+        .expect("static S3 error")
+        .map(Body::new)
+}
+
+// The generated operation serializers consume S3Error. Retain the original
+// cause locally so the final status and diagnostics are logged exactly once.
+pub(super) struct RequestLog {
+    pub id: String,
     started: Instant,
-    result: Result<Response>,
-) -> Response {
-    let (mut response, mut failure) = match result {
-        Ok(response) => (response, None),
-        Err(error) => {
-            let kind = classify(&error);
-            (error_response(kind, parts, request_id), Some((kind, error)))
-        }
-    };
-    if let Err(error) = apply_cors(state, parts, target, &mut response).await {
-        if parts.method == Method::OPTIONS && failure.is_none() {
-            let kind = classify(&error);
-            *response.status_mut() = kind.status();
-            failure = Some((kind, error));
-        } else {
-            // The object operation may already have committed. Withhold CORS
-            // grants without changing its outcome or encouraging a replay.
-            tracing::error!(%request_id, error = crate::diagnostic(&error), "failed to apply bucket CORS policy");
+    failure: OnceLock<(RequestError, anyhow::Error)>,
+}
+
+impl RequestLog {
+    pub fn new() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            started: Instant::now(),
+            failure: OnceLock::new(),
         }
     }
-    insert_header(response.headers_mut(), "x-amz-request-id", request_id);
-    let status = response.status();
-    let kind = failure.as_ref().map(|(kind, _)| *kind);
-    let cause = failure.as_ref().and_then(|(kind, error)| match kind {
-        RequestError::InternalError | RequestError::SlowDown(_) => Some(error),
-        _ => None,
-    });
-    // The status can change during CORS processing. Streaming bodies report
-    // their own completion or interruption after these headers are returned.
-    macro_rules! report {
-        ($level:expr) => {
-            tracing::event!($level,
-                %request_id, method = %parts.method, bucket = target.and_then(|target| target.bucket.as_deref()),
-                status = status.as_u16(),
-                code = kind.map(RequestError::code),
-                retry_after = kind.and_then(RequestError::retry_after),
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                error = cause.map(crate::diagnostic),
-                "S3 response ready"
-            )
+
+    pub fn get(extensions: &http::Extensions) -> Arc<Self> {
+        extensions.get::<Arc<Self>>().expect("request log").clone()
+    }
+
+    fn record(&self, error: anyhow::Error) -> RequestError {
+        let kind = classify(&error);
+        let _ = self.failure.set((kind, error));
+        kind
+    }
+
+    pub fn error(&self, error: anyhow::Error, method: &Method) -> S3Error {
+        wire_error(self.record(error), method, &self.id)
+    }
+
+    pub async fn finish(
+        &self,
+        state: &Engine,
+        parts: &Parts,
+        bucket: Option<&str>,
+        result: Result<Response>,
+    ) -> Response {
+        let request_id = &self.id;
+        let mut response = match result {
+            Ok(response) => response,
+            Err(error) => error_response(self.record(error), parts, request_id),
         };
+        if let Err(error) = apply_cors(state, parts, bucket, &mut response).await {
+            if parts.method == Method::OPTIONS && self.failure.get().is_none() {
+                *response.status_mut() = self.record(error).status();
+            } else {
+                // The object operation may already have committed. Withhold CORS
+                // grants without changing its outcome or encouraging a replay.
+                tracing::error!(%request_id, error = crate::diagnostic(&error), "failed to apply bucket CORS policy");
+            }
+        }
+        insert_header(response.headers_mut(), "x-amz-request-id", request_id);
+        response
+            .headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+        if parts.method == Method::HEAD {
+            *response.body_mut() = Body::empty();
+        }
+        let status = response.status();
+        let kind = self.failure.get().map(|(kind, _)| *kind);
+        let cause = self.failure.get().and_then(|(kind, error)| match kind {
+            RequestError::InternalError | RequestError::SlowDown(_) => Some(error),
+            _ => None,
+        });
+        // The status can change during CORS processing. Streaming bodies report
+        // their own completion or interruption after these headers are returned.
+        macro_rules! report {
+            ($level:expr) => {
+                tracing::event!($level,
+                    %request_id, method = %parts.method, bucket,
+                    status = status.as_u16(),
+                    code = kind.map(RequestError::code).as_ref().map(|code|code.as_str()),
+                    retry_after = kind.and_then(RequestError::retry_after),
+                    elapsed_ms = self.started.elapsed().as_millis() as u64,
+                    error = cause.map(crate::diagnostic),
+                    "S3 response ready"
+                )
+            };
+        }
+        match status.as_u16() {
+            503 | 403 => report!(Level::WARN),
+            500..=599 => report!(Level::ERROR),
+            _ => report!(Level::INFO),
+        }
+        response
     }
-    match kind {
-        Some(RequestError::InternalError) => report!(Level::ERROR),
-        Some(
-            RequestError::SlowDown(_)
-            | RequestError::AccessDenied
-            | RequestError::SignatureDoesNotMatch
-            | RequestError::RequestTimeTooSkewed,
-        ) => report!(Level::WARN),
-        _ => report!(Level::INFO),
-    }
-    response
 }

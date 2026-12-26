@@ -4,8 +4,17 @@ use crate::model::{
     BlockRef, ObjectCondition, ObjectMetadata, PartRecord, TelegramBackend, UploadRecord,
 };
 use anyhow::Result;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::SqliteConnectOptions;
 use tempfile::tempdir;
+
+async fn upload_exists(db: &Db, id: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM multipart_uploads WHERE upload_id = ?1)")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?,
+    )
+}
 
 fn block(message_id: i64, size: i64) -> BlockRef {
     BlockRef {
@@ -148,7 +157,7 @@ async fn bot_cooldown_survives_restart_and_targeted_recovery() -> Result<()> {
     let path = dir.path().join("gc.sqlite3");
     let db = Db::open(&path).await?;
     let stores = db
-        .bind_stores(&[("", 7, -100), ("photos", 7, -200)], false)
+        .bind_stores(&[("", 7, -100), ("photos", 7, -200)])
         .await?;
     let first = db.add_staged_block(&block(10, 1)).await?;
     let second = db
@@ -288,7 +297,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     )
     .await?;
     let stale_condition = ObjectCondition {
-        if_match: Some("\"stale-etag\"".to_string()),
+        if_match: Some("\"stale-etag\"".parse()?),
         if_none_match: None,
     };
     assert!(
@@ -406,74 +415,6 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
 }
 
 #[tokio::test]
-async fn baseline_adopts_existing_database_without_losing_metadata() -> Result<()> {
-    let dir = tempdir()?;
-    let path = dir.path().join("legacy.sqlite3");
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    let legacy = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await?;
-    sqlx::raw_sql(include_str!("../../migrations/20260801000000_baseline.sql"))
-        .execute(&legacy)
-        .await?;
-    sqlx::raw_sql(
-        "INSERT INTO buckets VALUES('legacy', 1);
-         INSERT INTO objects VALUES(1, 'legacy', 'file.txt', 3, 'etag', '{}', 1, 1);
-         INSERT INTO telegram_blocks(id,chat_id,message_id,file_id,size,message_date,state,created_at)
-         VALUES (1,-100,10,'live',3,1,'committed',1),
-                (2,-100,11,'interrupted',3,1,'staged',1),
-                (3,-100,12,'untracked',3,1,'committed',1),
-                (4,-100,13,'old',3,1,'committed',1);
-         INSERT INTO object_blocks VALUES(1,0,1,0,3);
-         INSERT INTO gc_queue VALUES(4,7,1,'operator review','orphan');"
-    ).execute(&legacy).await?;
-    sqlx::query(include_str!(
-        "../../migrations/20260801010000_bucket_cors.sql"
-    ))
-    .execute(&legacy)
-    .await?;
-    sqlx::query("INSERT INTO bucket_cors VALUES('legacy', ?1, 1, 1)")
-        .bind(r#"{"allowed_origins":["https://client.test"],"allowed_methods":["GET"],"max_age_seconds":42}"#)
-        .execute(&legacy).await?;
-    legacy.close().await;
-
-    let db = Db::open(&path).await?;
-    assert!(db.bucket_exists("legacy").await?);
-    let object = db.get_object("legacy", "file.txt").await?.expect("object");
-    assert_eq!(object.size, 3);
-    assert_eq!(object.etag, "etag");
-    assert_eq!(object.generation.len(), 32);
-    assert_eq!(object.blocks[0].remote()?.file_id, "live");
-    let stats = db.stats().await?;
-    assert_eq!(
-        (
-            stats.gc_pending,
-            stats.gc_blocked,
-            stats.reference_anomalies
-        ),
-        (1, 2, 0)
-    );
-    assert_eq!(db.gc_candidates(now(), 10).await?[0].message.message_id, 11);
-    let blocked = sqlx::query_as::<_, (i64, String, i64, Option<String>)>(
-        "SELECT block_id, reason, attempts, last_error FROM gc_queue WHERE state='blocked' ORDER BY block_id"
-    ).fetch_all(db.pool()).await?;
-    assert_eq!(
-        blocked,
-        [
-            (3, "legacy_untracked".into(), 0, None),
-            (4, "legacy".into(), 7, Some("operator review".into()))
-        ]
-    );
-    let cors = db.get_bucket_cors("legacy").await?.expect("legacy rule");
-    assert_eq!(cors.rules[0].allowed_origins, ["https://client.test"]);
-    assert_eq!(cors.rules[0].max_age_seconds, Some(42));
-    Ok(())
-}
-
-#[tokio::test]
 async fn bucket_delete_rejects_active_uploads() -> Result<()> {
     let dir = tempdir()?;
     let db = Db::open(&dir.path().join("test.sqlite3")).await?;
@@ -510,7 +451,7 @@ async fn upload_creation_requires_an_existing_bucket() -> Result<()> {
         created_at: now(),
     };
     assert!(db.create_upload(&upload).await.is_err());
-    assert!(db.get_upload(&upload.upload_id).await?.is_none());
+    assert!(!upload_exists(&db, &upload.upload_id).await?);
     Ok(())
 }
 
@@ -598,7 +539,7 @@ async fn commit_rejects_a_stale_part_snapshot() -> Result<()> {
     let current = db.get_parts(&upload.upload_id, true).await?;
     assert_eq!(current[0].etag, "second");
     assert_eq!(current[0].blocks[0].id, second_id);
-    assert!(db.get_upload(&upload.upload_id).await?.is_some());
+    assert!(upload_exists(&db, &upload.upload_id).await?);
     assert_eq!(db.gc_candidates(now(), 10).await?.len(), 1);
     assert_eq!(db.gc_candidates(now(), 10).await?[0].block_id, first_id);
     Ok(())
@@ -795,7 +736,7 @@ async fn block_attempts_survive_interruption_and_do_not_expire_live_staging() ->
     assert!(snapshot.attempts(attempts[0].cursor, 10).await?.is_empty());
     drop(snapshot);
     let db = Db::open(&path).await?;
-    assert!(db.get_upload(&put.upload_id).await?.is_none());
+    assert!(!upload_exists(&db, &put.upload_id).await?);
     let queued = db.gc_candidates(now(), 10).await?;
     assert_eq!(queued.len(), 2);
     assert!(queued.iter().any(|b| b.block_id == attached.id));
@@ -833,28 +774,25 @@ async fn expiry_respects_live_operations_deadlines_and_puts() -> Result<()> {
     drop(first);
     assert_eq!(db.expire_uploads(100 + 86400, 10).await?, 0);
     assert_eq!(db.expire_uploads(100 + 25 * 3600, 1).await?, 1);
-    assert!(db.get_upload("other").await?.is_none());
-    assert!(db.get_upload("active").await?.is_some());
+    assert!(!upload_exists(&db, "other").await?);
+    assert!(upload_exists(&db, "active").await?);
     drop(second);
     assert_eq!(db.expire_uploads(100 + 8 * 86400, 10).await?, 1);
-    assert!(db.get_upload("put").await?.is_some());
+    assert!(upload_exists(&db, "put").await?);
     Ok(())
 }
 
 #[tokio::test]
-async fn legacy_storage_adoption_never_rebinds_a_catalog() -> Result<()> {
+async fn storage_bindings_reject_identity_changes() -> Result<()> {
     let directory = tempdir()?;
     let path = directory.path().join("storage.sqlite3");
     let db = Db::open(&path).await?;
-    db.add_staged_block(&block(1, 4)).await?;
-    assert!(db.bind_stores(&[("", 1, -100)], false).await.is_err());
-    assert!(db.bind_stores(&[("", 1, -200)], true).await.is_err());
-    db.bind_stores(&[("", 1, -100)], true).await?;
+    db.bind_stores(&[("", 1, -100)]).await?;
     drop(db);
 
     let db = Db::open(&path).await?;
     let stores = [("", 1, -100), ("photos", 2, -200)];
-    let ids = db.bind_stores(&stores, false).await?;
+    let ids = db.bind_stores(&stores).await?;
     assert_eq!(ids[0], 0);
     let mut other = block(1, 4);
     other.chat_id = -200;
@@ -870,10 +808,10 @@ async fn legacy_storage_adoption_never_rebinds_a_catalog() -> Result<()> {
     let usage = db.required_stores().await?;
     assert!(usage["photos"].reads.is_empty());
     assert_eq!(usage["photos"].cleanup, [TelegramBackend::Grammers]);
-    assert_eq!(db.bind_stores(&[stores[1]], false).await?, [ids[1]]);
-    assert!(db.bind_stores(&[("photos", 1, -200)], true).await.is_err());
-    assert!(db.bind_stores(&[("", 2, -100)], true).await.is_err());
-    assert!(db.bind_stores(&[("", 1, -200)], true).await.is_err());
+    assert_eq!(db.bind_stores(&[stores[1]]).await?, [ids[1]]);
+    assert!(db.bind_stores(&[("photos", 1, -200)]).await.is_err());
+    assert!(db.bind_stores(&[("", 2, -100)]).await.is_err());
+    assert!(db.bind_stores(&[("", 1, -200)]).await.is_err());
     Ok(())
 }
 

@@ -23,8 +23,6 @@ use tokio::task::JoinSet;
 
 use super::cleanup::StagedBlocks;
 
-pub(crate) use spool::{cleanup_stale_spools, spool_bytes};
-
 #[derive(Clone)]
 pub(crate) struct UploadContext {
     db: Db,

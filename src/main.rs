@@ -20,9 +20,6 @@ struct Cli {
     /// Path to the TOML configuration.
     #[arg(short, long, global = true, default_value = "config.toml")]
     config: PathBuf,
-    /// Bind a legacy catalog after verifying its original bot and chat.
-    #[arg(long, global = true)]
-    adopt_legacy_storage: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -31,7 +28,6 @@ struct Cli {
 enum Command {
     Init,
     Serve,
-    #[command(alias = "check")]
     Doctor,
     /// Inspect a stopped catalog without migration, recovery or Telegram access.
     Inspect(inspect::Inspect),
@@ -91,10 +87,11 @@ enum GcAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut config = Config::load(&cli.config)?;
-    config.adopt_legacy_storage = cli.adopt_legacy_storage;
+    let config = Config::load(&cli.config)?;
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_new(&config.log)?)
+        // s3s can log entire error responses and signed request details.
+        // Use our redacted request log for the protocol boundary.
+        .with_env_filter(EnvFilter::try_new(&config.log)?.add_directive("s3s=off".parse()?))
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
@@ -195,7 +192,6 @@ fn print_inspection(inspection: &StorageInspection) {
     if let Some(due) = stats.gc_next_attempt {
         println!("earliest pending GC attempt (Unix seconds): {due}");
     }
-    println!("upload spool bytes: {}", inspection.spool_bytes);
     let p = &inspection.packs;
     println!(
         "pending local packs: {} ({} bytes, oldest {}s)",

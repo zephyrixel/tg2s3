@@ -49,7 +49,6 @@ impl UploadInput {
 
 pub struct StorageInspection {
     pub catalog: CatalogStats,
-    pub spool_bytes: u64,
     pub packs: crate::db::PackStats,
 }
 
@@ -65,8 +64,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub(crate) fn new(config: Config, db: Db, stores: Stores, retained_spool_bytes: u64) -> Self {
-        let limits = Arc::new(TransferLimits::new(&config, retained_spool_bytes));
+    pub(crate) fn new(config: Config, db: Db, stores: Stores) -> Self {
+        let limits = Arc::new(TransferLimits::new(&config));
         let upload_slots = Arc::new(Semaphore::new(config.max_concurrent_uploads));
         let send_slots = Arc::new(Semaphore::new(config.max_concurrent_uploads));
         Self {
@@ -84,7 +83,6 @@ impl Engine {
         Ok(StorageInspection {
             catalog: self.db.stats().await?,
             packs: self.db.pack_stats().await?,
-            spool_bytes: self.limits.spool.reserved(),
         })
     }
 

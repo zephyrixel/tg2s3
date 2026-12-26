@@ -491,7 +491,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
         .await?
         .text()
         .await?;
-    assert!(buckets.contains("<Buckets><Bucket><Name>bucket</Name>"));
+    assert!(buckets.contains("<Buckets><Bucket>") && buckets.contains("<Name>bucket</Name>"));
     let excessive = format!("http://{s3_address}/bucket/spool-too-large");
     let chunked = || {
         reqwest::Body::wrap_stream(stream::iter([Ok::<_, std::io::Error>(Bytes::from(
@@ -549,10 +549,32 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     let response = client.put(&endpoint).body("abcdef").send().await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 
+    let attributes = client
+        .get(format!("{endpoint}?attributes"))
+        .header(
+            "x-amz-object-attributes",
+            "ETag, Checksum, ObjectSize, StorageClass",
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    for field in [
+        "<ETag>",
+        "<ChecksumCRC64NVME>",
+        "<ObjectSize>6</ObjectSize>",
+        "<StorageClass>STANDARD</StorageClass>",
+    ] {
+        assert!(attributes.contains(field), "{attributes}");
+    }
+
     // None of these operations may fall through to replacing or deleting
     // the current object, even when the versioned key is last in a batch.
     for request in [
         client.put(format!("{endpoint}?tagging")).body("<Tagging/>"),
+        client.put(format!("{endpoint}?unknown-write")).body("unsafe"),
+        client.delete(&endpoint).header("x-amz-if-match-size","3"),
         client.put(&endpoint).header("x-amz-acl", "public-read"),
         client.put(&endpoint).header("x-amz-server-side-encryption", "AES256"),
         client.delete(format!("{endpoint}?versionId=old")),
@@ -647,7 +669,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
                     UploadInput::new(Box::pin(source), Some(5)),
                     ObjectMetadata::default(),
                     ObjectCondition {
-                        if_none_match: Some("*".to_string()),
+                        if_none_match: Some(s3s::dto::ETagCondition::Any),
                         ..ObjectCondition::default()
                     },
                 )
@@ -1205,7 +1227,7 @@ async fn puts_and_reads_ranges_through_telegram() -> Result<()> {
     assert_eq!(put("expected").await?.status(), StatusCode::OK);
     let mismatch = put("not-same").await?;
     assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
-    assert!(mismatch.text().await?.contains("XAmzContentSHA256Mismatch"));
+    assert!(mismatch.text().await?.contains("BadDigest"));
     for (name, value) in [
         ("content-md5", "AAAAAAAAAAAAAAAAAAAAAA=="),
         ("x-amz-checksum-crc32", "AAAAAA=="),
@@ -1363,3 +1385,4 @@ fn write_bytes(bytes: Bytes) -> WriteStream {
 }
 
 mod packing;
+mod signed;

@@ -2,10 +2,11 @@
 name = "tg2s3"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.96"
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
@@ -17,19 +18,16 @@ grammers-mtproto = "0.12.0"
 grammers-session = { version = "0.12.0", default-features = false }
 hashlink = "0.10"
 hex = "0.4"
-hmac = "0.12"
 http = "1"
-httpdate = "1"
 md-5 = "0.10"
 percent-encoding = "2"
-quick-xml = { version = "0.37", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
+s3s = "0.17"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio-rustls", "macros", "migrate", "json"] }
-subtle = "2"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["full"] }
@@ -42,3 +40,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+s3s-sigv4 = "0.17"
+tower = { version = "0.5", features = ["util"] }

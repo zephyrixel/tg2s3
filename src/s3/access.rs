@@ -1,9 +1,33 @@
-use super::target::Target;
-use crate::auth::ChunkVerifier;
+use super::{Query, RequestError, RequestLog, headers};
 use crate::config::Config;
-use crate::request_error::RequestError;
-use anyhow::{Result, ensure};
-use axum::http::{Method, header, request::Parts};
+use anyhow::{Result, bail, ensure};
+use http::{Method, header};
+use s3s::access::{S3Access, S3AccessContext};
+use s3s::host::{S3Host, VirtualHost};
+use s3s::{S3Request, S3Result};
+use std::sync::Arc;
+
+pub(super) struct PublicHost(pub String);
+
+// Preserve the signed Host spelling and respect explicitly configured ports.
+pub(super) fn virtual_bucket<'a>(host: &'a str, suffix: &str) -> Option<&'a str> {
+    let host = match host.rsplit_once(':') {
+        Some((name, port)) if !suffix.contains(':') && port.parse::<u16>().is_ok() => name,
+        _ => host,
+    };
+    let (prefix, domain) = host.split_at_checked(host.len().checked_sub(suffix.len())?)?;
+    let bucket = prefix.strip_suffix('.')?;
+    (!bucket.is_empty() && domain.eq_ignore_ascii_case(suffix)).then_some(bucket)
+}
+
+impl S3Host for PublicHost {
+    fn parse_host_header<'a>(&'a self, host: &'a str) -> S3Result<VirtualHost<'a>> {
+        Ok(match virtual_bucket(host, &self.0) {
+            Some(bucket) => VirtualHost::new(&self.0).with_bucket(bucket),
+            None => VirtualHost::new(host),
+        })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
@@ -13,81 +37,123 @@ pub(super) enum Access {
     Anonymous,
 }
 
-pub(super) struct Authorized<'a> {
-    pub target: &'a Target,
-    pub access: Access,
-    pub scope: Option<&'a str>,
-    pub verifier: Option<ChunkVerifier>,
-}
+pub(super) struct Policy(pub Arc<Config>);
 
-pub(super) fn authorize<'a>(
-    config: &'a Config,
-    request: &Parts,
-    target: &'a Target,
-    query: &[(String, String)],
-    payload_hash: Option<&str>,
-) -> Result<Authorized<'a>> {
-    let Parts {
-        method,
-        uri,
-        headers,
-        ..
-    } = request;
-    let unsigned = if method == Method::OPTIONS || config.allow_anonymous {
-        Some(Access::Anonymous)
-    } else {
-        public_read(config, target, request, query)
-    };
-    if let Some(access) = unsigned {
-        return Ok(Authorized {
-            target,
-            access,
-            scope: None,
-            verifier: None,
-        });
-    }
-
-    let signed = config
+pub(super) fn scope<'a, T>(config: &'a Config, req: &S3Request<T>) -> Option<&'a str> {
+    config
         .auth
-        .authenticate(method, uri, headers, query, payload_hash)
-        .map_err(|error| {
-            error
-                .downcast_ref::<RequestError>()
-                .copied()
-                .unwrap_or(RequestError::AccessDenied)
-        })?;
-    if let (Some(scope), Some(bucket)) = (signed.bucket, &target.bucket) {
-        ensure!(scope == bucket, RequestError::AccessDenied);
-    }
-    Ok(Authorized {
-        target,
-        access: if signed.presigned {
-            Access::Presigned
-        } else {
-            Access::Signed
-        },
-        scope: signed.bucket,
-        verifier: signed.verifier,
-    })
+        .bucket_for_access_key(&req.credentials.as_ref()?.access_key)
 }
 
-fn public_read(
-    config: &Config,
-    target: &Target,
-    request: &Parts,
-    query: &[(String, String)],
-) -> Option<Access> {
-    let bucket = config.buckets.get(target.bucket.as_ref()?)?;
-    let key = target.key.as_deref()?;
-    // Only unsigned object reads qualify. Never retry a failed signature
-    // anonymously or expose the bucket's administrative subresources.
-    (matches!(request.method, Method::GET | Method::HEAD)
-        && bucket.allows_public_read(key)
-        && !request.headers.contains_key(header::AUTHORIZATION)
-        && !request.headers.contains_key("x-amz-date")
-        && !request.headers.contains_key("x-amz-security-token")
-        && query
-            .iter()
-            .all(|(name, _)| matches!(name.as_str(), "v" | "x-id" | "partNumber")))
-    .then_some(Access::Public(bucket.public_max_age))
+#[async_trait::async_trait]
+impl S3Access for Policy {
+    async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        let query = cx.extensions_mut().remove::<Query>().expect("parsed query");
+        let log = RequestLog::get(cx.extensions_mut());
+        let access = self
+            .authorize(cx, &query)
+            .map_err(|error| log.error(error, cx.method()))?;
+        validate(cx, &query).map_err(|error| log.error(error, cx.method()))?;
+        cx.extensions_mut().insert(access);
+        Ok(())
+    }
+}
+
+impl Policy {
+    fn authorize(&self, cx: &S3AccessContext<'_>, query: &Query) -> Result<Access> {
+        let path = cx.s3_path();
+        if let Some(credentials) = cx.credentials() {
+            if let (Some(scope), Some(bucket)) = (
+                self.0.auth.bucket_for_access_key(&credentials.access_key),
+                path.get_bucket_name(),
+            ) {
+                ensure!(scope == bucket, RequestError::AccessDenied);
+            }
+            return Ok(if query.iter().any(|(name, _)| name == "X-Amz-Signature") {
+                Access::Presigned
+            } else {
+                Access::Signed
+            });
+        }
+        if self.0.allow_anonymous {
+            return Ok(Access::Anonymous);
+        }
+        if matches!(cx.s3_op().name(), "GetObject" | "HeadObject")
+            && let Some((bucket, key)) = path.as_object()
+            && let Some(policy) = self.0.buckets.get(bucket)
+            && policy.allows_public_read(key)
+            && !cx.headers().contains_key(header::AUTHORIZATION)
+            && !cx.headers().contains_key("x-amz-date")
+            && !cx.headers().contains_key("x-amz-security-token")
+            && query
+                .iter()
+                .all(|(name, _)| matches!(name.as_str(), "v" | "x-id" | "partNumber"))
+        {
+            return Ok(Access::Public(policy.public_max_age));
+        }
+        bail!(RequestError::AccessDenied)
+    }
+}
+
+// s3s tolerates unmodeled query parameters. Never let an unsupported
+// subresource fall through to a plain object overwrite or delete.
+fn validate(cx: &S3AccessContext<'_>, query: &Query) -> Result<()> {
+    let op = cx.s3_op().name();
+    for (name, _) in query {
+        if name == "versionId" {
+            bail!(RequestError::NotImplemented);
+        }
+        if name.starts_with("response-") {
+            ensure!(cx.credentials().is_some(), RequestError::AccessDenied);
+        }
+        if matches!(*cx.method(), Method::GET | Method::HEAD)
+            || name == "x-id"
+            || matches!(
+                name.as_str(),
+                "X-Amz-Algorithm"
+                    | "X-Amz-Credential"
+                    | "X-Amz-SignedHeaders"
+                    | "X-Amz-Date"
+                    | "X-Amz-Expires"
+                    | "X-Amz-Signature"
+                    | "X-Amz-Security-Token"
+                    | "X-Amz-Content-Sha256"
+            )
+        {
+            continue;
+        }
+        let allowed = match name.as_str() {
+            "cors" => matches!(op, "PutBucketCors" | "DeleteBucketCors"),
+            "uploads" => op == "CreateMultipartUpload",
+            "delete" => op == "DeleteObjects",
+            "uploadId" => matches!(
+                op,
+                "AbortMultipartUpload"
+                    | "CompleteMultipartUpload"
+                    | "UploadPart"
+                    | "UploadPartCopy"
+            ),
+            "partNumber" => matches!(op, "UploadPart" | "UploadPartCopy"),
+            _ => false,
+        };
+        ensure!(allowed, RequestError::NotImplemented);
+    }
+    let headers = cx.headers();
+    headers::check_features(headers)?;
+    if headers.contains_key("x-amz-copy-source") && !matches!(op, "CopyObject" | "UploadPartCopy")
+        || headers.contains_key("x-amz-copy-source-range") && op != "UploadPartCopy"
+        || headers.contains_key("x-amz-checksum-algorithm")
+            && !matches!(
+                op,
+                "PutObject" | "UploadPart" | "CreateMultipartUpload" | "CopyObject"
+            )
+        || headers.contains_key("x-amz-checksum-type")
+            && !matches!(
+                op,
+                "PutObject" | "UploadPart" | "CreateMultipartUpload" | "CompleteMultipartUpload"
+            )
+    {
+        bail!(RequestError::InvalidRequest);
+    }
+    Ok(())
 }

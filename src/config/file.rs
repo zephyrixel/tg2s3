@@ -126,13 +126,14 @@ impl Settings {
         let telegram =
             self.telegram
                 .resolve(&Telegram::default(), base, &data_dir, "", pool_size)?;
-        let mut auth = crate::auth::SigV4::new(
+        let mut auth = crate::auth::KeyStore::new(
             self.s3
                 .region
                 .as_deref()
                 .unwrap_or("us-east-1")
                 .trim()
-                .to_owned(),
+                .parse()
+                .context("s3.region")?,
         );
         auth.add_key(self.s3.access_key, self.s3.secret_key, None)
             .context("s3")?;
@@ -165,7 +166,6 @@ impl Settings {
             db_path,
             listen: self.listen.unwrap_or(([127, 0, 0, 1], 9000).into()),
             log: self.log.unwrap_or_else(|| "info".into()),
-            adopt_legacy_storage: false,
             packing: PackingConfig {
                 enabled: self.packing.enabled,
                 idle_secs: self.packing.idle_secs.unwrap_or(10),

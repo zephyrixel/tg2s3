@@ -44,17 +44,6 @@ impl Db {
         Ok(())
     }
 
-    pub async fn get_upload(&self, upload_id: &str) -> Result<Option<UploadRecord>> {
-        let row = sqlx::query(
-            "SELECT upload_id, bucket, object_key, metadata_json, kind, created_at
-             FROM multipart_uploads WHERE upload_id = ?1",
-        )
-        .bind(upload_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(upload_from_row).transpose()
-    }
-
     /// Check the bucket, upload identity and checksum policy in one lookup.
     /// Only a new part can inherit the algorithm of an existing sibling.
     pub(crate) async fn upload_spec(

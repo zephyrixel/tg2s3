@@ -66,8 +66,8 @@ impl std::str::FromStr for TelegramBackend {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjectCondition {
-    pub if_match: Option<String>,
-    pub if_none_match: Option<String>,
+    pub if_match: Option<s3s::dto::ETagCondition>,
+    pub if_none_match: Option<s3s::dto::ETagCondition>,
 }
 
 impl ObjectCondition {
@@ -76,22 +76,28 @@ impl ObjectCondition {
     }
 
     pub fn allows(&self, etag: Option<&str>) -> bool {
-        if let Some(value) = &self.if_match
-            && !etag_matches(value, etag, false)
-        {
-            return false;
-        }
-        if let Some(value) = &self.if_none_match
-            && etag_matches(value, etag, true)
-        {
-            return false;
-        }
-        true
+        self.if_match
+            .as_ref()
+            .is_none_or(|tag| matches_etag(tag, etag, false))
+            && self
+                .if_none_match
+                .as_ref()
+                .is_none_or(|tag| !matches_etag(tag, etag, true))
     }
 }
 
-pub fn normalize_etag(value: &str) -> String {
-    value.trim().trim_matches('"').to_string()
+pub(crate) fn matches_etag(
+    condition: &s3s::dto::ETagCondition,
+    etag: Option<&str>,
+    weak: bool,
+) -> bool {
+    use s3s::dto::ETagCondition;
+    let Some(etag) = etag else { return false };
+    match condition {
+        ETagCondition::Any => true,
+        ETagCondition::ETag(tag) if weak => tag.value() == etag,
+        ETagCondition::ETag(tag) => tag.as_strong() == Some(etag),
+    }
 }
 
 /// Returns the smallest valid UTF-8 string that is greater than every string
@@ -114,32 +120,17 @@ pub fn key_successor(value: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn etag_matches(value: &str, etag: Option<&str>, weak: bool) -> bool {
-    let Some(etag) = etag else {
-        return false;
-    };
-    value.trim() == "*"
-        || value.split(',').map(str::trim).any(|candidate| {
-            let tag = if weak {
-                candidate.strip_prefix("W/").unwrap_or(candidate)
-            } else {
-                candidate
-            };
-            tag == etag || tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) == Some(etag)
-        })
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ObjectMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_language: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<Checksum>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum_spec: Option<ChecksumSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub part_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_disposition: Option<String>,
@@ -149,35 +140,29 @@ pub struct ObjectMetadata {
     pub cache_control: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub user: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub user: std::collections::HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename = "CORSConfiguration")]
 pub struct CorsConfiguration {
-    #[serde(rename = "CORSRule", default)]
+    #[serde(rename = "CORSRule")]
     pub rules: Vec<CorsRule>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CorsRule {
-    #[serde(rename = "ID", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "ID", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(rename = "AllowedOrigin", alias = "allowed_origins", default)]
+    #[serde(rename = "AllowedOrigin")]
     pub allowed_origins: Vec<String>,
-    #[serde(rename = "AllowedMethod", alias = "allowed_methods", default)]
+    #[serde(rename = "AllowedMethod")]
     pub allowed_methods: Vec<String>,
-    #[serde(rename = "AllowedHeader", alias = "allowed_headers", default)]
+    #[serde(rename = "AllowedHeader", default)]
     pub allowed_headers: Vec<String>,
-    #[serde(rename = "ExposeHeader", alias = "expose_headers", default)]
+    #[serde(rename = "ExposeHeader", default)]
     pub expose_headers: Vec<String>,
-    #[serde(
-        rename = "MaxAgeSeconds",
-        alias = "max_age_seconds",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "MaxAgeSeconds", skip_serializing_if = "Option::is_none")]
     pub max_age_seconds: Option<u64>,
 }
 
@@ -503,24 +488,6 @@ pub struct GarbageRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn evaluates_etag_conditions() {
-        let condition = ObjectCondition {
-            if_match: Some("\"one\", \"two\"".to_string()),
-            if_none_match: None,
-        };
-        assert!(condition.allows(Some("one")));
-        assert!(!condition.allows(Some("three")));
-        assert!(!condition.allows(None));
-
-        let condition = ObjectCondition {
-            if_match: None,
-            if_none_match: Some("*".to_string()),
-        };
-        assert!(condition.allows(None));
-        assert!(!condition.allows(Some("one")));
-    }
 
     #[test]
     fn key_successor_bounds_every_prefixed_key() {

@@ -180,7 +180,7 @@ async fn streamed_engine_with(
         dir.path(),
     )?;
     let db = Db::open_with_packing(&config.db_path, true).await?;
-    db.bind_stores(&[("", 7, -100)], false).await?;
+    db.bind_stores(&[("", 7, -100)]).await?;
     db.create_bucket("bucket").await?;
     let client = Arc::new(Streamed::default());
     let mut stores = Stores::default();
@@ -199,7 +199,7 @@ async fn streamed_engine_with(
         client.clone(),
         HashMap::new(),
     );
-    Ok((Engine::new(config, db, stores, 0), client))
+    Ok((Engine::new(config, db, stores), client))
 }
 
 #[tokio::test]

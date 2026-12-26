@@ -6,7 +6,6 @@ use crc_fast::CrcAlgorithm;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -191,12 +190,10 @@ impl Hasher {
     }
 }
 
-pub(crate) type Trailer = Arc<OnceLock<Vec<u8>>>;
-
 pub(crate) enum Expected {
     Compute,
     Header(Vec<u8>),
-    Trailer(Trailer),
+    Trailer(Box<dyn FnOnce() -> Result<Vec<u8>> + Send + Sync>),
 }
 
 #[derive(Default)]
@@ -256,14 +253,12 @@ impl Checksums {
             if algorithm == Algorithm::Sha256
                 && self.signed.is_some_and(|value| value[..] != digest)
             {
-                bail!(RequestError::XAmzContentSHA256Mismatch);
+                bail!(RequestError::BadDigest);
             }
             match expected {
                 Expected::Compute => {}
                 Expected::Header(value) => ensure!(value == digest, RequestError::BadDigest),
-                Expected::Trailer(value) => {
-                    ensure!(value.get() == Some(&digest), RequestError::BadDigest)
-                }
+                Expected::Trailer(read) => ensure!(read()? == digest, RequestError::BadDigest),
             }
             result.get_or_insert_with(|| Checksum {
                 spec: ChecksumSpec {

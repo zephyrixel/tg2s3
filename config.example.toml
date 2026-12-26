@@ -41,7 +41,7 @@ public_max_age = 300
 # allow_anonymous = true          # Unrestricted access for isolated testing only
 
 # Each table creates a bucket at startup. Empty tables inherit the shared storage.
-[buckets.A]
+[buckets.assets]
 
 # [buckets.photos]
 # access_key = "photos-client"

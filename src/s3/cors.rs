@@ -1,13 +1,11 @@
-use super::target::Target;
-use super::xml::xml_response;
-use super::{Engine, body, empty_response, insert_header};
+use super::{Engine, Reply, S3Request, S3Response, insert_header};
 use crate::model::{CorsConfiguration, CorsRule};
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
-use axum::body::Body;
-use axum::http::{HeaderName, Method, StatusCode, header, request::Parts};
+use s3s::dto::*;
+
+use axum::http::{HeaderName, Method, header, request::Parts};
 use axum::response::Response;
-use quick_xml::de::from_reader;
 
 fn matches_pattern(pattern: &str, value: &str) -> bool {
     let Some((prefix, suffix)) = pattern.split_once('*') else {
@@ -42,7 +40,7 @@ fn select_rule<'a>(
 pub(super) async fn apply_cors(
     state: &Engine,
     request: &Parts,
-    target: Option<&Target>,
+    bucket: Option<&str>,
     response: &mut Response,
 ) -> Result<()> {
     let preflight = request.method == Method::OPTIONS;
@@ -54,7 +52,7 @@ pub(super) async fn apply_cors(
     response
         .headers_mut()
         .append(header::VARY, axum::http::HeaderValue::from_static(vary));
-    let Some(target) = target else { return Ok(()) };
+
     let headers = &request.headers;
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return Ok(());
@@ -78,7 +76,7 @@ pub(super) async fn apply_cors(
             }
         }
     }
-    let config = match &target.bucket {
+    let config = match bucket {
         Some(bucket) => state.cors_override(bucket).await?,
         None => None,
     };
@@ -121,16 +119,58 @@ pub(super) async fn apply_cors(
     Ok(())
 }
 
-pub(super) async fn get_bucket_cors(state: &Engine, bucket: &str) -> Result<Response> {
+pub(super) async fn get(
+    state: &Engine,
+    req: S3Request<GetBucketCorsInput>,
+) -> Reply<GetBucketCorsOutput> {
+    let bucket = &req.input.bucket;
     state.require_bucket(bucket).await?;
-    let configuration = state.cors_override(bucket).await?;
-    xml_response(configuration.as_ref().unwrap_or(&state.config.cors))
+    let configuration = state
+        .cors_override(bucket)
+        .await?
+        .unwrap_or_else(|| state.config.cors.clone());
+    let rules = configuration
+        .rules
+        .into_iter()
+        .map(|rule| CORSRule {
+            id: rule.id,
+            allowed_origins: rule.allowed_origins,
+            allowed_methods: rule.allowed_methods,
+            allowed_headers: Some(rule.allowed_headers),
+            expose_headers: Some(rule.expose_headers),
+            max_age_seconds: rule.max_age_seconds.map(|v| v.min(i32::MAX as u64) as i32),
+        })
+        .collect();
+    Ok(S3Response::new(GetBucketCorsOutput {
+        cors_rules: Some(rules),
+    }))
 }
 
-pub(super) async fn put_bucket_cors(state: &Engine, bucket: &str, body: Body) -> Result<Response> {
-    let bytes = body::control_bytes(body, body::MAX_CORS_BODY).await?;
-    let mut configuration: CorsConfiguration =
-        from_reader(bytes.as_ref()).map_err(|_| RequestError::MalformedXML)?;
+pub(super) async fn put(
+    state: &Engine,
+    req: S3Request<PutBucketCorsInput>,
+) -> Reply<PutBucketCorsOutput> {
+    let rules = req
+        .input
+        .cors_configuration
+        .cors_rules
+        .into_iter()
+        .map(|rule| {
+            Ok(CorsRule {
+                id: rule.id,
+                allowed_origins: rule.allowed_origins,
+                allowed_methods: rule.allowed_methods,
+                allowed_headers: rule.allowed_headers.unwrap_or_default(),
+                expose_headers: rule.expose_headers.unwrap_or_default(),
+                max_age_seconds: rule
+                    .max_age_seconds
+                    .map(u64::try_from)
+                    .transpose()
+                    .map_err(|_| RequestError::InvalidRequest)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let mut configuration = CorsConfiguration { rules };
     ensure!(
         (1..=100).contains(&configuration.rules.len()),
         RequestError::InvalidRequest
@@ -154,11 +194,16 @@ pub(super) async fn put_bucket_cors(state: &Engine, bucket: &str, body: Body) ->
             );
         }
     }
-    state.set_cors(bucket, Some(&configuration)).await?;
-    Ok(empty_response(StatusCode::OK))
+    state
+        .set_cors(&req.input.bucket, Some(&configuration))
+        .await?;
+    Ok(S3Response::new(PutBucketCorsOutput {}))
 }
 
-pub(super) async fn delete_bucket_cors(state: &Engine, bucket: &str) -> Result<Response> {
-    state.set_cors(bucket, None).await?;
-    Ok(empty_response(StatusCode::NO_CONTENT))
+pub(super) async fn delete(
+    state: &Engine,
+    req: S3Request<DeleteBucketCorsInput>,
+) -> Reply<DeleteBucketCorsOutput> {
+    state.set_cors(&req.input.bucket, None).await?;
+    Ok(S3Response::new(DeleteBucketCorsOutput {}))
 }

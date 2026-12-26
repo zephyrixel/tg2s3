@@ -60,13 +60,12 @@ pub struct Config {
     pub listen: SocketAddr,
     pub log: String,
     pub telegram: TelegramConfig,
-    pub adopt_legacy_storage: bool,
     pub packing: PackingConfig,
     pub max_concurrent_uploads: usize,
     pub max_concurrent_downloads: usize,
     pub upload_idle_timeout_secs: u64,
     pub allow_anonymous: bool,
-    pub auth: crate::auth::SigV4,
+    pub auth: crate::auth::KeyStore,
     pub public_host: Option<String>,
     pub buckets: BTreeMap<String, BucketConfig>,
     pub cors: CorsConfiguration,
@@ -139,9 +138,6 @@ impl Config {
             || !(1..=MAX_TIMEOUT_SECS).contains(&pack.max_age_secs)
         {
             bail!("packing.idle_secs and max_age_secs must be between 1 and {MAX_TIMEOUT_SECS}");
-        }
-        if self.auth.region.is_empty() {
-            bail!("s3.region must not be empty");
         }
         if self.max_concurrent_uploads == 0
             || self.max_concurrent_downloads == 0
@@ -270,14 +266,7 @@ fn normalize_bot_api_endpoint(value: &str) -> Result<String> {
 }
 
 pub fn validate_bucket_name(bucket: &str) -> Result<()> {
-    if bucket.is_empty()
-        || bucket.len() > 63
-        || !bucket
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
-        || !bucket.as_bytes()[0].is_ascii_alphanumeric()
-        || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
-    {
+    if !s3s::path::check_bucket_name(bucket) {
         bail!("invalid bucket name: {bucket}");
     }
     Ok(())
@@ -312,7 +301,7 @@ mod tests {
             [telegram]
             bot_token = "test"
             chat_id = -100
-            [buckets.A]
+            [buckets.assets]
             public_read = true
             [buckets.cloudreve]
             public_prefixes = ["share/"]
@@ -328,11 +317,11 @@ mod tests {
             (&chat.bot_token, chat.chat_id),
             (&config.telegram.bot_token, -200)
         );
-        assert!(config.buckets["A"].telegram.is_none());
+        assert!(config.buckets["assets"].telegram.is_none());
         assert_eq!(config.cors.rules[0].allowed_methods, ["GET", "HEAD"]);
         assert_eq!(config.cors.rules[0].allowed_origins, ["*"]);
         config.require_access()?;
-        assert!(config.buckets["A"].allows_public_read("any"));
+        assert!(config.buckets["assets"].allows_public_read("any"));
         assert!(config.buckets["cloudreve"].allows_public_read("share/a"));
         assert!(!config.buckets["cloudreve"].allows_public_read("share-private/a"));
         config.require_telegram()?;
@@ -364,11 +353,11 @@ mod tests {
             [telegram.mtproto]
             connections = 4
             media_connections = 24
-            [buckets.A.telegram.mtproto]
+            [buckets.alpha.telegram.mtproto]
             auxiliary_sessions = 0
-            [buckets.B.telegram.mtproto]
+            [buckets.beta.telegram.mtproto]
             connections = 0
-            [buckets.C.telegram.mtproto]
+            [buckets.gamma.telegram.mtproto]
             connections = 8
             auxiliary_sessions = 24
             session_file = "private/channel.session.db"
@@ -376,11 +365,11 @@ mod tests {
         )?;
         let bucket = |name: &str| config.buckets[name].telegram.as_ref().unwrap();
         assert_eq!(connections(&config.telegram), (24, 4));
-        assert_eq!(connections(bucket("A")), (24, 0));
-        assert_eq!(connections(bucket("B")), (0, 0));
-        assert_eq!(connections(bucket("C")), (8, 24));
+        assert_eq!(connections(bucket("alpha")), (24, 0));
+        assert_eq!(connections(bucket("beta")), (0, 0));
+        assert_eq!(connections(bucket("gamma")), (8, 24));
         assert_eq!(
-            bucket("C").auxiliary_dir(),
+            bucket("gamma").auxiliary_dir(),
             Path::new("./private/channel.session.db.aux")
         );
         assert_eq!(
@@ -390,7 +379,7 @@ mod tests {
         for invalid in [
             "telegram.mtproto.auxiliary_sessions = -1",
             "telegram.mtproto.media_connections = 1025",
-            "buckets.A.telegram.mtproto.session_file = 'a.db'\nbuckets.B.telegram.mtproto.session_file = 'a.db.aux/1.sqlite3'",
+            "buckets.alpha.telegram.mtproto.session_file = 'a.db'\nbuckets.beta.telegram.mtproto.session_file = 'a.db.aux/1.sqlite3'",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
@@ -404,10 +393,10 @@ mod tests {
         assert_eq!(mtproto.telegram.cleanup_backend, CleanupBackend::Original);
         assert_eq!(mtproto.multipart_ttl_hours, 24);
         let config = parse(
-            "telegram.cleanup_backend = 'mtproto'\ntelegram.mtproto.media_connections = 6\n[buckets.A.telegram]\nchat_id = -2\n[buckets.B.telegram]\nmtproto.media_connections = 0\ncleanup_backend = 'original'",
+            "telegram.cleanup_backend = 'mtproto'\ntelegram.mtproto.media_connections = 6\n[buckets.alpha.telegram]\nchat_id = -2\n[buckets.beta.telegram]\nmtproto.media_connections = 0\ncleanup_backend = 'original'",
         )?;
         assert_eq!(
-            config.buckets["A"]
+            config.buckets["alpha"]
                 .telegram
                 .as_ref()
                 .unwrap()
@@ -415,7 +404,7 @@ mod tests {
             CleanupBackend::Mtproto
         );
         assert_eq!(
-            config.buckets["B"]
+            config.buckets["beta"]
                 .telegram
                 .as_ref()
                 .unwrap()
@@ -430,7 +419,7 @@ mod tests {
                 .unwrap()
                 .mtproto_media_connections
         };
-        assert_eq!((connections("A"), connections("B")), (6, 0));
+        assert_eq!((connections("alpha"), connections("beta")), (6, 0));
         assert_eq!(mtproto.telegram.document_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
         let large = "telegram.document_size = 3221225472";
         assert_eq!(
@@ -449,10 +438,10 @@ mod tests {
             "packing.max_pending_bytes = 0",
             "s3.region = ' '",
             "s3.public_reed = []",
-            "buckets.A.public_prefixes = ['']",
-            "s3.allow_anonymous = true\nbuckets.A.public_read = true",
+            "buckets.assets.public_prefixes = ['']",
+            "s3.allow_anonymous = true\nbuckets.assets.public_read = true",
             "s3.access_key = 'missing-secret'",
-            "s3.access_key = 'x'\ns3.secret_key = 'y'\n[buckets.A]\naccess_key = 'x'\nsecret_key = 'z'",
+            "s3.access_key = 'x'\ns3.secret_key = 'y'\n[buckets.assets]\naccess_key = 'x'\nsecret_key = 'z'",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
@@ -460,30 +449,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_removed_configuration_names() {
-        let parse = |s: &str| Config::parse(s, Path::new("."));
-        for invalid in [
-            "telegram.backend = 'grammers'",
-            "telegram.backend = 'bot-api'",
-            "telegram.cleanup_backend = 'grammers'",
-            "[limits]\nmax_concurrent_downloads = 1",
-            "[gc]\ninterval_secs = 1",
-            "[telegram.grammers]\napi_id = 1",
-            "[telegram.mtproto]\nextra_connections = 1",
-            "[packing]\nmax_file_size = 1",
-            "telegram.local_bot_api = true",
-            "telegram.api_url = 'http://telegram-bot-api:8081'",
-        ] {
-            assert!(
-                parse(invalid).is_err(),
-                "removed setting was accepted: {invalid}"
-            );
-        }
-    }
-
-    #[test]
     fn invalid_credentials_report_the_field_without_the_value() {
-        let err = Config::parse("buckets.A.secret_key = 12345678", Path::new("."))
+        let err = Config::parse("buckets.assets.secret_key = 12345678", Path::new("."))
             .err()
             .unwrap()
             .to_string();
