@@ -1,5 +1,7 @@
 # tg2s3
 
+**English** · [简体中文](README.zh-CN.md)
+
 [![CI](https://github.com/zephyrixel/tg2s3/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/zephyrixel/tg2s3/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zephyrixel/tg2s3)](https://github.com/zephyrixel/tg2s3/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

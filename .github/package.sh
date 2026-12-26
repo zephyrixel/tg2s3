@@ -13,7 +13,7 @@ container=$(docker create "$image")
 trap 'docker rm -v "$container" >/dev/null; rm -rf "$work"' EXIT
 mkdir -p dist "$work/$name"
 docker cp "$container:/usr/local/bin/tg2s3" "$work/$name/"
-cp -r README.md CONTRIBUTING.md SECURITY.md LICENSE config.example.toml docs "$work/$name/"
+cp -r README.md README.zh-CN.md CONTRIBUTING.md SECURITY.md LICENSE config.example.toml docs "$work/$name/"
 tar -C "$work" -czf "dist/$name.tar.gz" "$name"
 docker tag "$image" "tg2s3:$version-$arch"
 docker save "tg2s3:$version-$arch" | gzip -1 > "dist/$name-docker.tar.gz"
