@@ -1,7 +1,9 @@
 use super::Db;
 use super::support::{block_from_row, load_object_blocks_tx, parse_metadata};
 use crate::checksum::Checksum;
-use crate::model::{BlockRef, ObjectHead, StoredPart, validate_coverage};
+use crate::model::{
+    BlockRef, ObjectHead, ObjectKey, StoredPart, VersionId, VersionSelector, validate_coverage,
+};
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
@@ -98,26 +100,50 @@ fn stored_part(row: &AnyRow) -> Result<StoredPart> {
 
 async fn head<'c>(
     connection: impl Executor<'c, Database = Any>,
-    bucket: &str,
-    key: &str,
+    object: ObjectKey<'_>,
     part_number: Option<i32>,
 ) -> Result<ObjectHead> {
-    let row = sqlx::query(
-        "SELECT o.id, o.generation, o.size, o.etag, o.metadata_json, o.modified_at,
+    let predicate = match object.version {
+        VersionSelector::Current => "o.noncurrent_since IS NULL",
+        VersionSelector::Exact(VersionId::Null) => "o.numbered=0",
+        VersionSelector::Exact(VersionId::Numbered(_)) => "o.numbered=1 AND o.generation=$4",
+    };
+    let sql = format!(
+        "SELECT o.id, o.generation, o.numbered, o.is_marker, b.versioning, o.size, o.etag, o.metadata_json, o.modified_at,
                 p.part_number, p.byte_offset, p.size AS part_size, p.etag AS part_etag, p.checksum_json
-         FROM buckets b LEFT JOIN objects o ON o.bucket = b.name AND o.object_key = $2
-         LEFT JOIN object_parts p ON p.object_id = o.id AND p.part_number = $3
-         WHERE b.name = $1",
-    )
-    .bind(bucket)
-    .bind(key)
-    .bind(part_number)
-    .fetch_optional(connection)
-    .await?
-    .ok_or(RequestError::NoSuchBucket)?;
-    let id = row
-        .get::<Option<i64>, _>("id")
-        .ok_or(RequestError::NoSuchKey)?;
+         FROM buckets b LEFT JOIN objects o ON o.bucket_id=b.id AND o.object_key=$2 AND {predicate}
+         LEFT JOIN object_parts p ON p.object_id=o.id AND p.part_number=$3
+         WHERE b.name=$1"
+    );
+    let mut query = sqlx::query(&sql)
+        .bind(object.bucket)
+        .bind(object.key)
+        .bind(part_number);
+    if let VersionSelector::Exact(VersionId::Numbered(uuid)) = &object.version {
+        query = query.bind(uuid.as_bytes().as_slice());
+    }
+    let row = query
+        .fetch_optional(connection)
+        .await?
+        .ok_or(RequestError::NoSuchBucket)?;
+    let explicit = object.version != VersionSelector::Current;
+    let id = row.get::<Option<i64>, _>("id").ok_or(if explicit {
+        RequestError::NoSuchVersion
+    } else {
+        RequestError::NoSuchKey
+    })?;
+    let generation = row.try_get::<&[u8], _>("generation")?;
+    let version = VersionId::stored(row.get("numbered"), generation)?;
+    if row.get::<i32, _>("is_marker") != 0 {
+        return Err(RequestError::DeleteMarker {
+            id: version,
+            modified_at: row.get("modified_at"),
+            explicit,
+        }
+        .into());
+    }
+    let version_id =
+        (explicit || row.try_get::<Option<&str>, _>("versioning")?.is_some()).then_some(version);
     let size = row.get("size");
     ensure!(size >= 0, "object storage layout is invalid");
     let metadata = parse_metadata(row.get("metadata_json"))?;
@@ -132,7 +158,8 @@ async fn head<'c>(
         Some(_) => return Err(RequestError::InvalidRange(size).into()),
     };
     Ok(ObjectHead {
-        generation: hex::encode(row.try_get::<&[u8], _>("generation")?),
+        generation: hex::encode(generation),
+        version_id,
         part,
         id,
         size,
@@ -145,11 +172,10 @@ async fn head<'c>(
 impl Db {
     pub(crate) async fn object_head(
         &self,
-        bucket: &str,
-        key: &str,
+        object: ObjectKey<'_>,
         part: Option<i32>,
     ) -> Result<ObjectHead> {
-        head(&self.catalog.pool, bucket, key, part).await
+        head(&self.catalog.pool, object, part).await
     }
 
     pub(crate) async fn matching_part(
@@ -177,13 +203,12 @@ impl Db {
 
     pub(crate) async fn object_attributes(
         &self,
-        bucket: &str,
-        key: &str,
+        object: ObjectKey<'_>,
         marker: i32,
         limit: usize,
     ) -> Result<(ObjectHead, Vec<StoredPart>)> {
         let mut tx = self.catalog.snapshot().await?;
-        let head = head(&mut *tx, bucket, key, None).await?;
+        let head = head(&mut *tx, object, None).await?;
         let mut parts = Vec::new();
         if head.metadata.part_count.is_some() && limit != 0 {
             let mut rows = sqlx::query(
@@ -200,14 +225,13 @@ impl Db {
 
     pub(crate) async fn pin_object(
         &self,
-        bucket: &str,
-        key: &str,
+        object: ObjectKey<'_>,
         part: Option<i32>,
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<ObjectRead> {
         let _opening = self.reads.gate.read().await;
         let mut tx = self.catalog.snapshot().await?;
-        let head = head(&mut *tx, bucket, key, part).await?;
+        let head = head(&mut *tx, object, part).await?;
         let range = select(&head)?;
         let blocks = if range.is_empty() {
             Vec::new()

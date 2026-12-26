@@ -3,7 +3,9 @@ use super::*;
 
 async fn read_object(engine: &Engine, key: &str) -> Result<Vec<u8>> {
     let read = engine
-        .open_read("bucket", key, None, |h| Ok(0..h.size))
+        .open_read(crate::model::ObjectKey::current("bucket", key), None, |h| {
+            Ok(0..h.size)
+        })
         .await?;
     Ok(engine
         .range_stream(read)

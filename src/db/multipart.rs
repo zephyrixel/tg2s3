@@ -1,7 +1,7 @@
 use crate::checksum::{Checksum, ChecksumSpec};
 use crate::model::{
     MultipartCompletion, ObjectCondition, ObjectRecord, PartListing, PartRecord, UploadListing,
-    UploadRecord, key_successor,
+    UploadRecord, VersionId, key_successor,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, bail};
@@ -9,7 +9,7 @@ use sqlx::Row;
 
 use super::Db;
 use super::parts::verify_parts_tx;
-use super::support::{queue_unattached, upload_from_row, validate_parts_layout};
+use super::support::{queue_unattached, validate_parts_layout};
 
 pub(crate) struct UploadSpec {
     pub target_storage_id: Option<i64>,
@@ -28,26 +28,35 @@ impl Db {
         ttl_hours: u32,
         target_storage_id: Option<i64>,
     ) -> Result<()> {
-        let result = sqlx::query(
+        let mut tx = self.catalog.write().await?;
+        // Reserve the initiation and the interval after it. Unversioned
+        // writes in that interval replace a single null row, so they can
+        // share its order without updating the counter on every PUT.
+        let (id, order) = sqlx::query_as::<_, (i64, i64)>(
+            "UPDATE buckets SET last_order=last_order-2 WHERE name=$1 RETURNING id,last_order+1",
+        )
+        .bind(&upload.bucket)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(RequestError::NoSuchBucket)?;
+        let multipart = upload.kind == "multipart";
+        sqlx::query(
             "INSERT INTO multipart_uploads
-             (upload_id, bucket, object_key, metadata_json, kind, created_at, expires_at, target_storage_id)
-             SELECT $1, $2, $3, $4, $5, $6, CASE WHEN $5 = 'multipart' THEN $6 + $7 END, $8
-             WHERE EXISTS(SELECT 1 FROM buckets WHERE name = $2)",
+             (upload_id,bucket_id,object_key,metadata_json,kind,created_at,expires_at,target_storage_id,sort_order)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         )
         .bind(&upload.upload_id)
-        .bind(&upload.bucket)
+        .bind(id)
         .bind(&upload.key)
         .bind(serde_json::to_string(&upload.metadata)?)
         .bind(&upload.kind)
         .bind(upload.created_at)
-        .bind(i64::from(ttl_hours) * 3600)
+        .bind(multipart.then(|| upload.created_at + i64::from(ttl_hours) * 3600))
         .bind(target_storage_id)
-        .execute(&self.catalog.pool)
-        .await
-        .map_err(|err| super::bucket::bucket_conflict(err, RequestError::NoSuchBucket))?;
-        if result.rows_affected() != 1 {
-            bail!(RequestError::NoSuchBucket);
-        }
+        .bind(multipart.then_some(order))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -69,7 +78,7 @@ impl Db {
                           AND p.checksum_json IS NOT NULL ORDER BY p.part_number LIMIT 1
                     ) END)
              FROM buckets b LEFT JOIN multipart_uploads u
-               ON u.bucket = b.name AND u.upload_id = $1 AND u.object_key = $3 AND u.kind = 'multipart'
+               ON u.bucket_id = b.id AND u.upload_id = $1 AND u.object_key = $3 AND u.kind = 'multipart'
               AND ($4 IS NULL OR u.expires_at IS NULL OR u.expires_at > unixepoch())
              WHERE b.name = $2",
         )
@@ -105,7 +114,7 @@ impl Db {
                     COALESCE(p.modified_at, u.created_at) AS modified_at
              FROM multipart_uploads u LEFT JOIN multipart_parts p
                ON p.upload_id = u.upload_id AND p.part_number > $4
-             WHERE u.upload_id = $1 AND u.bucket = $2 AND u.object_key = $3
+             WHERE u.upload_id = $1 AND u.bucket_id = (SELECT id FROM buckets WHERE name=$2) AND u.object_key = $3
                AND u.kind = 'multipart'
              ORDER BY p.part_number LIMIT $5",
         )
@@ -153,7 +162,7 @@ impl Db {
         // its successor. A marker inside one key seeks by its full cursor.
         let mut sql = String::from(
             "SELECT object_key, upload_id, created_at FROM multipart_uploads
-             WHERE kind='multipart' AND bucket = $1",
+             WHERE kind='multipart' AND bucket_id = (SELECT id FROM buckets WHERE name=$1)",
         );
         let cursor = if prefix > lower || inclusive {
             sql.push_str(" AND object_key >= $2");
@@ -220,29 +229,16 @@ impl Db {
             bail!("object storage layout is invalid");
         }
         let mut tx = self.catalog.write().await?;
-        let upload = sqlx::query(
-            "SELECT upload_id, bucket, object_key, metadata_json, kind, created_at
-             FROM multipart_uploads WHERE upload_id = $1",
-        )
-        .bind(upload_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let upload = super::publication::Pending::claim(&mut tx, upload_id, None).await?;
         let Some(upload) = upload else {
             return Ok(None);
         };
         let has_unused = verify_parts_tx(&mut tx, upload_id, &parts).await?;
-        let (object, released) = super::publication::publish(
-            &mut tx,
-            upload_from_row(upload)?,
-            size,
-            etag,
-            parts,
-            condition,
-            completion,
-        )
-        .await?;
-        // Keep every source span live until the new manifest is installed.
-        sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = $1")
+        let (object, released) =
+            super::publication::publish(&mut tx, upload, size, etag, parts, condition, completion)
+                .await?;
+        // The new manifest now owns all selected source spans.
+        sqlx::query("DELETE FROM multipart_uploads WHERE upload_id=$1")
             .bind(upload_id)
             .execute(&mut *tx)
             .await?;
@@ -258,9 +254,9 @@ impl Db {
         key: &str,
         fingerprint: &[u8],
     ) -> Result<Option<MultipartCompletion>> {
-        let receipt = sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT etag, checksum_json FROM multipart_receipts
-             WHERE upload_id = $1 AND bucket = $2 AND object_key = $3 AND fingerprint = $4
+        let receipt = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT etag, checksum_json, version_id FROM multipart_receipts
+             WHERE upload_id = $1 AND bucket_id=(SELECT id FROM buckets WHERE name=$2) AND object_key = $3 AND fingerprint = $4
                AND completed_at > unixepoch() - $5",
         )
         .bind(upload_id)
@@ -271,8 +267,9 @@ impl Db {
         .fetch_optional(&self.catalog.pool)
         .await?;
         receipt
-            .map(|(etag, checksum)| {
+            .map(|(etag, checksum, version)| {
                 Ok(MultipartCompletion {
+                    version_id: version.as_deref().map(VersionId::parse).transpose()?,
                     checksum: checksum.as_deref().map(serde_json::from_str).transpose()?,
                     bucket: bucket.to_string(),
                     key: key.to_string(),

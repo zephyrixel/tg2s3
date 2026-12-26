@@ -1,7 +1,7 @@
 use super::{Engine, UploadInput};
 use crate::db::ObjectRead;
 use crate::limits::AdmissionPermit;
-use crate::model::{ObjectHead, StoredPart};
+use crate::model::{ObjectHead, ObjectKey, StoredPart};
 use crate::transfer::ReadMode;
 use anyhow::Result;
 use bytes::Bytes;
@@ -16,32 +16,29 @@ pub(crate) struct OpenRead {
 impl Engine {
     pub(crate) async fn head_object(
         &self,
-        bucket: &str,
-        key: &str,
+        object: ObjectKey<'_>,
         part: Option<i32>,
     ) -> Result<ObjectHead> {
-        self.db.object_head(bucket, key, part).await
+        self.db.object_head(object, part).await
     }
 
     pub(crate) async fn object_attributes(
         &self,
-        bucket: &str,
-        key: &str,
+        object: ObjectKey<'_>,
         marker: i32,
         limit: usize,
     ) -> Result<(ObjectHead, Vec<StoredPart>)> {
-        self.db.object_attributes(bucket, key, marker, limit).await
+        self.db.object_attributes(object, marker, limit).await
     }
 
     pub(crate) async fn open_read(
         &self,
-        bucket: &str,
-        key: &str,
+        object: ObjectKey<'_>,
         part: Option<i32>,
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<OpenRead> {
         let permit = self.limits.admission.acquire().await?;
-        let snapshot = self.db.pin_object(bucket, key, part, select).await?;
+        let snapshot = self.db.pin_object(object, part, select).await?;
         Ok(OpenRead { snapshot, permit })
     }
 

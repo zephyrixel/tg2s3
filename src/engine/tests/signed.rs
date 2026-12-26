@@ -1,4 +1,6 @@
 //! Sign requests as a client and exercise the same router used by serve.
+mod versioning;
+
 use super::*;
 use s3s_sigv4::{self as sig, AmzDate, Payload};
 use tower::ServiceExt;
@@ -8,13 +10,20 @@ const SECRET: &str = "example-secret";
 const REGION: &str = "us-east-1";
 
 async fn app() -> Result<(tempfile::TempDir, axum::Router)> {
+    signed_app(None).await
+}
+
+async fn signed_app(url: Option<url::Url>) -> Result<(tempfile::TempDir, axum::Router)> {
     let (address, _) = mock_server().await?;
     let temp = tempdir()?;
-    let config = Config::parse(
+    let mut config = Config::parse(
         &format!(
             r#"
         s3.public_host="{HOST}"
+        s3.access_key="admin"
+        s3.secret_key="admin-secret"
         [buckets.photos]
+        public_prefixes=["public/"]
         access_key="example"
         secret_key="{SECRET}"
         [telegram]
@@ -27,6 +36,9 @@ async fn app() -> Result<(tempfile::TempDir, axum::Router)> {
         ),
         temp.path(),
     )?;
+    if let Some(url) = url {
+        config.database = crate::config::Database::Postgres(url);
+    }
     let engine = crate::bootstrap::prepare(config).await?;
     engine.create_bucket("photos").await?;
     engine.create_bucket("other").await?;
@@ -39,6 +51,16 @@ fn date() -> AmzDate {
 }
 
 fn sign(request: &mut Request<Body>, date: &AmzDate, payload: Payload<'_>) -> String {
+    sign_as(request, date, payload, "example", SECRET)
+}
+
+fn sign_as(
+    request: &mut Request<Body>,
+    date: &AmzDate,
+    payload: Payload<'_>,
+    key: &str,
+    secret: &str,
+) -> String {
     let headers = request.headers_mut();
     headers.entry("host").or_insert(HOST.parse().unwrap());
     headers.insert("x-amz-date", date.fmt_iso8601().as_str().parse().unwrap());
@@ -56,17 +78,14 @@ fn sign(request: &mut Request<Body>, date: &AmzDate, payload: Payload<'_>) -> St
     let path = percent_encoding::percent_decode_str(request.uri().path())
         .decode_utf8()
         .unwrap();
-    let canonical = sig::create_canonical_request(
-        request.method().as_str(),
-        &path,
-        &[] as &[(&str, &str)],
-        fields,
-        payload,
-    );
+    let query: Vec<_> =
+        url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()).collect();
+    let canonical =
+        sig::create_canonical_request(request.method().as_str(), &path, &query, fields, payload);
     let text = sig::create_string_to_sign(&canonical, date, REGION, "s3");
-    let signature = sig::calculate_signature(&text, SECRET, date, REGION, "s3");
+    let signature = sig::calculate_signature(&text, secret, date, REGION, "s3");
     let auth = format!(
-        "AWS4-HMAC-SHA256 Credential=example/{}/{REGION}/s3/aws4_request, SignedHeaders={names}, Signature={signature}",
+        "AWS4-HMAC-SHA256 Credential={key}/{}/{REGION}/s3/aws4_request, SignedHeaders={names}, Signature={signature}",
         date.fmt_date()
     );
     request

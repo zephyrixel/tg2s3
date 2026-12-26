@@ -217,6 +217,7 @@ fn multipart_document(body: &[u8], content_type: &str) -> Vec<u8> {
 #[test]
 fn validates_object_block_layout() {
     let object = ObjectRecord {
+        version_id: None,
         id: 1,
         generation: "fixture".to_string(),
         bucket: "bucket".to_string(),
@@ -343,7 +344,11 @@ async fn cross_store_copy(postgres: Option<url::Url>) -> Result<()> {
     // finish reading without waiting for a second download slot.
     {
         let read = engine
-            .open_read("source", "img", None, |h| Ok(0..h.size))
+            .open_read(
+                crate::model::ObjectKey::current("source", "img"),
+                None,
+                |h| Ok(0..h.size),
+            )
             .await?;
         let mut input = engine.copy_input(read);
         assert!(input.stream.try_next().await?.is_some());
@@ -355,10 +360,12 @@ async fn cross_store_copy(postgres: Option<url::Url>) -> Result<()> {
         // Source EOF can precede the last Telegram upload acknowledgement.
         assert!(engine.limits.admission.acquire().await.is_err());
     }
-    let original = engine.head_object("source", "img", None).await?;
+    let original = engine
+        .head_object(crate::model::ObjectKey::current("source", "img"), None)
+        .await?;
     engine
         .copy_object(
-            ("source", "img", &original),
+            (crate::model::ObjectKey::current("source", "img"), &original),
             "images",
             "copy",
             Default::default(),
@@ -377,7 +384,11 @@ async fn cross_store_copy(postgres: Option<url::Url>) -> Result<()> {
         .await?;
     engine.run_gc(10).await?;
     let read = engine
-        .open_read("images", "copy", None, |head| Ok(0..head.size))
+        .open_read(
+            crate::model::ObjectKey::current("images", "copy"),
+            None,
+            |head| Ok(0..head.size),
+        )
         .await?;
     let chunks: Vec<_> = engine.range_stream(read).try_collect().await?;
     assert_eq!(chunks.concat(), bytes);
@@ -500,7 +511,11 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
         .await?;
     assert_eq!(object.size, data.len() as i64);
     let read = engine
-        .open_read(&object.bucket, &object.key, None, |_| Ok(6..14))
+        .open_read(
+            crate::model::ObjectKey::current(&object.bucket, &object.key),
+            None,
+            |_| Ok(6..14),
+        )
         .await?;
     assert_eq!(read.snapshot.blocks.len(), 2);
     assert_eq!(read.snapshot.pin.ids.len(), 2);
@@ -610,17 +625,30 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
     // the current object, even when the versioned key is last in a batch.
     for request in [
         client.put(format!("{endpoint}?tagging")).body("<Tagging/>"),
-        client.put(format!("{endpoint}?unknown-write")).body("unsafe"),
-        client.delete(&endpoint).header("x-amz-if-match-size","3"),
+        client
+            .put(format!("{endpoint}?unknown-write"))
+            .body("unsafe"),
+        client.delete(&endpoint).header("x-amz-if-match-size", "3"),
         client.put(&endpoint).header("x-amz-acl", "public-read"),
-        client.put(&endpoint).header("x-amz-server-side-encryption", "AES256"),
-        client.delete(format!("{endpoint}?versionId=old")),
-        client.post(format!("http://{s3_address}/bucket/?delete")).body(
-            "<Delete><Object><Key>http-key</Key></Object><Object><Key>file</Key><VersionId>v</VersionId></Object></Delete>"
-        ),
+        client
+            .put(&endpoint)
+            .header("x-amz-server-side-encryption", "AES256"),
     ] {
         assert_eq!(request.send().await?.status(), StatusCode::NOT_IMPLEMENTED);
     }
+    assert_eq!(
+        client
+            .delete(format!("{endpoint}?versionId=old"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let malformed =
+        client.post(format!("http://{s3_address}/bucket/?delete")).body(
+            "<Delete><Object><Key>http-key</Key></Object><Object><Key>file</Key><VersionId>v</VersionId></Object></Delete>"
+        );
+    assert_eq!(malformed.send().await?.status(), StatusCode::BAD_REQUEST);
     let batch = client
         .post(format!("http://{s3_address}/bucket?delete"))
         .body("<Delete><Object><Key>http-key</Key><ETag>stale</ETag></Object></Delete>")
@@ -1295,7 +1323,11 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
     // Digest failure can leave confirmed blocks queued for collection.
     engine.run_gc(100).await?;
     let pinned = engine
-        .open_read("bucket", "content-check", None, |head| Ok(0..head.size))
+        .open_read(
+            crate::model::ObjectKey::current("bucket", "content-check"),
+            None,
+            |head| Ok(0..head.size),
+        )
         .await?;
     let before = delete_count.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
@@ -1427,3 +1459,4 @@ fn write_bytes(bytes: Bytes) -> WriteStream {
 mod packing;
 mod routing;
 mod signed;
+mod versioning;

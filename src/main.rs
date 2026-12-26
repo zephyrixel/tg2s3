@@ -117,6 +117,10 @@ async fn main() -> Result<()> {
             if matches!(cli.command, Command::Doctor) {
                 engine.check_cleanup()?;
                 ensure!(
+                    inspection.catalog.version_anomalies == 0,
+                    "invalid object versions or delete markers"
+                );
+                ensure!(
                     inspection.catalog.reference_anomalies == 0,
                     "GC queue and block references disagree"
                 );
@@ -189,6 +193,17 @@ fn print_inspection(inspection: &StorageInspection) {
     let stats = &inspection.catalog;
     println!("catalog checks: ok");
     println!("buckets: {}", stats.buckets);
+    println!("visible objects: {}", stats.visible_objects);
+    println!("historical data versions: {}", stats.historical_objects);
+    println!("delete markers: {}", stats.delete_markers);
+    println!("blocks shared by object versions: {}", stats.shared_blocks);
+    println!("version anomalies: {}", stats.version_anomalies);
+    if stats.ambiguous_receipts > 0 {
+        println!(
+            "completion receipts with uncertain ownership, discarded on upgrade: {}",
+            stats.ambiguous_receipts
+        );
+    }
     println!(
         "Telegram upload attempts with unknown outcome: {}",
         stats.unknown_upload_attempts

@@ -1,7 +1,7 @@
 use super::{
     Engine, Reply, RequestError, S3Request, S3Response, access::Access, headers, timestamp,
 };
-use crate::model::{ObjectHead, matches_etag};
+use crate::model::{ObjectHead, ObjectKey, matches_etag};
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -22,6 +22,7 @@ pub(super) async fn head(
     let req = req.map_input(|i| GetObjectInput {
         bucket: i.bucket,
         key: i.key,
+        version_id: i.version_id,
         part_number: i.part_number,
         range: i.range,
         checksum_mode: i.checksum_mode,
@@ -39,6 +40,7 @@ pub(super) async fn head(
     });
     Ok(get(engine, req).await?.map_output(|o| HeadObjectOutput {
         e_tag: o.e_tag,
+        version_id: o.version_id,
         last_modified: o.last_modified,
         cache_control: o.cache_control,
         expires: o.expires,
@@ -138,6 +140,7 @@ fn reply(
         _ => "private, no-store".into(),
     };
     let mut output = GetObjectOutput {
+        version_id: head.version_id.map(|id| id.to_string()),
         e_tag: Some(ETag::Strong(head.etag.clone())),
         last_modified: Some(timestamp(head.modified_at)),
         cache_control: Some(cache),
@@ -218,6 +221,7 @@ pub(super) async fn get(engine: &Engine, req: S3Request<GetObjectInput>) -> Repl
             .is_none_or(|m| m.as_str() == "ENABLED"),
         RequestError::InvalidArgument
     );
+    let object = ObjectKey::new(&i.bucket, &i.key, i.version_id.as_deref())?;
     let head_only = req.method == http::Method::HEAD;
     let conditional = i.if_match.is_some()
         || i.if_none_match.is_some()
@@ -226,7 +230,7 @@ pub(super) async fn get(engine: &Engine, req: S3Request<GetObjectInput>) -> Repl
     // Revalidation needs no transfer slot. Recheck in the transaction
     // pinning the actual download if a conditional GET proceeds.
     if head_only || conditional {
-        let head = engine.head_object(&i.bucket, &i.key, i.part_number).await?;
+        let head = engine.head_object(object, i.part_number).await?;
         let (status, range) = select(&req, &head)?;
         if head_only || status == StatusCode::NOT_MODIFIED {
             return reply(req, &head, status, &range);
@@ -234,7 +238,7 @@ pub(super) async fn get(engine: &Engine, req: S3Request<GetObjectInput>) -> Repl
     }
     let mut status = StatusCode::OK;
     let read = engine
-        .open_read(&i.bucket, &i.key, i.part_number, |head| {
+        .open_read(object, i.part_number, |head| {
             let (selected, range) = select(&req, head)?;
             status = selected;
             Ok(range)

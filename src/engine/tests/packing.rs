@@ -379,7 +379,13 @@ async fn streamed_pack_repairs_gaps_resumes_after_flood_and_rebuilds_on_repeat()
     .await??;
     assert_eq!(a.blocks[0].id, b.blocks[0].id);
     assert_eq!(engine.db.unknown_upload_attempts().await?, 0);
-    let read = engine.open_read("bucket", "b", None, |_| Ok(0..3)).await?;
+    let read = engine
+        .open_read(
+            crate::model::ObjectKey::current("bucket", "b"),
+            None,
+            |_| Ok(0..3),
+        )
+        .await?;
     client.resume.notify_one();
     timeout(Duration::from_secs(10), client.published.notified()).await?;
     stop.cancel();
@@ -518,7 +524,13 @@ async fn multipart_packing(postgres: Option<url::Url>) -> Result<()> {
     engine
         .complete_multipart("bucket", "a", &a, &request, &ObjectCondition::default())
         .await?;
-    let read = engine.open_read("bucket", "a", None, |_| Ok(6..11)).await?;
+    let read = engine
+        .open_read(
+            crate::model::ObjectKey::current("bucket", "a"),
+            None,
+            |_| Ok(6..11),
+        )
+        .await?;
     let data = engine.range_stream(read).try_collect::<Vec<_>>().await?;
     assert_eq!(data.concat(), b"67abc");
     let c = start("c").await?;
@@ -558,7 +570,13 @@ async fn space_pressure_seals_a_partial_pack_and_resumes_after_cleanup() -> Resu
     let engine = crate::bootstrap::prepare(config).await?;
     engine.create_bucket("bucket").await?;
     put(&engine, "a", Bytes::from_static(b"pending")).await?;
-    let read = engine.open_read("bucket", "a", None, |_| Ok(0..1)).await?;
+    let read = engine
+        .open_read(
+            crate::model::ObjectKey::current("bucket", "a"),
+            None,
+            |_| Ok(0..1),
+        )
+        .await?;
     let stop = CancellationToken::new();
     let worker = tokio::spawn(engine.clone().run_background_packs(stop.clone()));
 
@@ -657,7 +675,13 @@ async fn pack_recovery(postgres: Option<url::Url>) -> Result<()> {
     assert!(engine.flush_packs().await.is_err());
     assert_eq!(std::fs::read(&path)?, b"onetwo");
     assert!(tg.files.lock().unwrap().is_empty());
-    let local = engine.open_read("bucket", "b", None, |_| Ok(1..3)).await?;
+    let local = engine
+        .open_read(
+            crate::model::ObjectKey::current("bucket", "b"),
+            None,
+            |_| Ok(1..3),
+        )
+        .await?;
     assert_eq!(
         engine
             .range_stream(local)
@@ -685,8 +709,20 @@ async fn pack_recovery(postgres: Option<url::Url>) -> Result<()> {
     assert_eq!(engine.db.unknown_upload_attempts().await?, 1);
     assert_eq!(tg.files.lock().unwrap().len(), 1);
     // The same physical document serves two different logical ranges.
-    let a = engine.open_read("bucket", "a", None, |_| Ok(0..3)).await?;
-    let b = engine.open_read("bucket", "b", None, |_| Ok(1..3)).await?;
+    let a = engine
+        .open_read(
+            crate::model::ObjectKey::current("bucket", "a"),
+            None,
+            |_| Ok(0..3),
+        )
+        .await?;
+    let b = engine
+        .open_read(
+            crate::model::ObjectKey::current("bucket", "b"),
+            None,
+            |_| Ok(1..3),
+        )
+        .await?;
     let doc = a.snapshot.blocks[0].document()?;
     assert_eq!(doc.key, b.snapshot.blocks[0].document()?.key);
     assert_eq!(doc.size, 6);

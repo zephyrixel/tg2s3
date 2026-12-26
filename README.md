@@ -54,7 +54,7 @@ and binds the host port to `127.0.0.1:9000`. On Linux, grant the container
 user read access to the configuration. The following uses `setfacl` from the `acl` package.
 
 The pinned `0.1.0` image supports the default SQLite setup. To use
-`[database]`, `[stores.NAME]` or `[routes.BUCKET]`, replace the first
+versioning, `[database]`, `[stores.NAME]` or `[routes.BUCKET]`, replace the first
 command below with `docker compose build tg2s3` to build this checkout.
 
 ```sh
@@ -83,6 +83,23 @@ aws --profile tg2s3 --endpoint-url "$endpoint" s3 cp hello.txt s3://assets/hello
 aws --profile tg2s3 --endpoint-url "$endpoint" s3 cp s3://assets/hello.txt -
 ```
 
+### 4. Protect the bucket against accidental overwrites and deletions
+
+Versioning is off by default. With the global key, enable it on a bucket
+before writing more data. Existing objects retain the version ID `null`.
+
+```sh
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api put-bucket-versioning \
+  --bucket assets --versioning-configuration Status=Enabled
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api list-object-versions \
+  --bucket assets --prefix hello.txt
+```
+
+Ordinary deletes now create markers. [Recover a previous version](docs/s3.md#object-versioning)
+by copying it to the original key. History is kept until explicitly deleted.
+Suspending versioning allows subsequent writes and deletes to replace the
+`null` version permanently. Keep backups of both the catalog and the data directory.
+
 ## Other installation options
 
 [GitHub Releases](https://github.com/zephyrixel/tg2s3/releases/latest) provides
@@ -107,7 +124,7 @@ cargo build --release --locked
 | [Transfers](docs/transfers.md) | Packing, concurrency, timeouts, disk usage and throttling |
 | [Operations](docs/operations.md) | Logs, backups, upgrades, catalog maintenance, garbage collection and recovery |
 
-Versioning, ACLs, server-side encryption and Object Lock are unsupported.
+ACLs, server-side encryption and Object Lock are unsupported.
 Check [S3 compatibility](docs/s3.md#compatibility) before connecting a client.
 
 ## Contributing

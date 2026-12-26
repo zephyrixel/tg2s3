@@ -58,7 +58,7 @@ secret_key = ""
 region = "us-east-1"
 # public_host = "s3.example.com"
 public_max_age = 300
-# allow_anonymous = true          # Unrestricted access for isolated testing only
+# allow_anonymous = true          # Allows ordinary writes and deletes for isolated tests only
 
 # Create buckets with your S3 client. Unmatched names use [telegram].
 # For named stores only, omit the global chat_id. Unmatched creates then fail.

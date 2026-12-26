@@ -2,7 +2,7 @@ use super::Engine;
 use crate::db::{Db, Put};
 use crate::engine::UploadInput;
 use crate::limits::check_size;
-use crate::model::{ObjectCondition, ObjectMetadata, ObjectRecord};
+use crate::model::{DeleteTarget, Deleted, ObjectCondition, ObjectMetadata, ObjectRecord};
 use crate::request_error::RequestError;
 use anyhow::Result;
 use uuid::Uuid;
@@ -94,6 +94,22 @@ impl Engine {
             .ok_or(RequestError::NoSuchKey)?;
         validate_object_layout(&object)?;
         Ok(object)
+    }
+
+    pub(crate) async fn delete_target(
+        &self,
+        bucket: &str,
+        target: DeleteTarget,
+    ) -> Result<Deleted> {
+        self.db.delete_target(bucket, target).await
+    }
+
+    pub(crate) async fn delete_targets(
+        &self,
+        bucket: &str,
+        targets: &[DeleteTarget],
+    ) -> Result<Vec<Result<Deleted, RequestError>>> {
+        self.db.delete_targets(bucket, targets).await
     }
 
     pub async fn delete_object(

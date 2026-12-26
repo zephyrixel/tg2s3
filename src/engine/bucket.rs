@@ -1,5 +1,7 @@
 use super::Engine;
-use crate::model::{BucketRecord, CorsConfiguration, ListingRecord};
+use crate::model::{
+    BucketRecord, CorsConfiguration, ListingRecord, VersionPage, VersionQuery, Versioning,
+};
 use anyhow::Result;
 
 impl Engine {
@@ -25,8 +27,16 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) async fn delete_bucket(&self, bucket: &str) -> Result<()> {
-        self.db.delete_bucket(bucket).await
+    pub(crate) async fn delete_bucket(&self, bucket: &str, admin: bool) -> Result<()> {
+        self.db.delete_bucket_as(bucket, admin).await
+    }
+
+    pub(crate) async fn versioning(&self, bucket: &str) -> Result<Versioning> {
+        self.db.versioning(bucket).await
+    }
+
+    pub(crate) async fn set_versioning(&self, bucket: &str, state: Versioning) -> Result<()> {
+        self.db.set_versioning(bucket, state).await
     }
 
     pub(crate) async fn cors_override(&self, bucket: &str) -> Result<Option<CorsConfiguration>> {
@@ -39,6 +49,14 @@ impl Engine {
         cors: Option<&CorsConfiguration>,
     ) -> Result<()> {
         self.db.set_bucket_cors(bucket, cors).await
+    }
+
+    pub(crate) async fn list_versions(
+        &self,
+        bucket: &str,
+        query: VersionQuery<'_>,
+    ) -> Result<VersionPage> {
+        self.db.list_versions(bucket, query).await
     }
 
     pub(crate) async fn scan_objects(

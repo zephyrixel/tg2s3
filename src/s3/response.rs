@@ -57,6 +57,25 @@ fn wire_error(kind: RequestError, method: &Method, request_id: &str) -> S3Error 
             &format!("bytes */{size}"),
         );
     }
+    if let RequestError::DeleteMarker {
+        id,
+        modified_at,
+        explicit,
+    } = kind
+    {
+        headers.insert("x-amz-delete-marker", HeaderValue::from_static("true"));
+        insert_header(&mut headers, "x-amz-version-id", &id.to_string());
+        if explicit {
+            let mut bytes = Vec::new();
+            super::timestamp(modified_at)
+                .format(s3s::dto::TimestampFormat::HttpDate, &mut bytes)
+                .expect("HTTP date");
+            headers.insert(
+                header::LAST_MODIFIED,
+                HeaderValue::from_bytes(&bytes).expect("HTTP date"),
+            );
+        }
+    }
     if !headers.is_empty() {
         headers.insert(
             header::CONTENT_TYPE,

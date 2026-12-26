@@ -1,9 +1,15 @@
+mod version;
+
 use crate::checksum::{Algorithm, Checksum, ChecksumSpec, Kind};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
+pub(crate) use version::{
+    DeleteTarget, Deleted, ObjectKey, VersionEntry, VersionPage, VersionQuery, VersionSelector,
+};
+pub use version::{VersionId, Versioning};
 
 /// Recovery must reconstruct the same Telegram filename as the sender.
 pub(crate) enum DocumentKind {
@@ -203,6 +209,7 @@ pub(crate) struct StoredPart {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectHead {
+    pub version_id: Option<VersionId>,
     pub generation: String,
     pub part: Option<StoredPart>,
     pub id: i64,
@@ -358,6 +365,7 @@ pub(crate) fn validate_coverage(
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct ObjectRecord {
+    pub version_id: Option<VersionId>,
     pub id: i64,
     pub generation: String,
     pub bucket: String,
@@ -387,6 +395,7 @@ pub struct CompletionRequest {
 
 #[derive(Debug)]
 pub struct MultipartCompletion {
+    pub version_id: Option<VersionId>,
     pub checksum: Option<Checksum>,
     pub bucket: String,
     pub key: String,

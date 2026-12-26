@@ -118,6 +118,7 @@ pub(super) async fn complete(
         )
         .await?;
     let mut output = CompleteMultipartUploadOutput {
+        version_id: object.version_id.map(|id| id.to_string()),
         checksum_type: object
             .checksum
             .as_ref()

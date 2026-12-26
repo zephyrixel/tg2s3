@@ -22,6 +22,7 @@ mod read;
 mod response;
 #[cfg(test)]
 mod tests;
+mod versions;
 
 pub use protocol::router;
 

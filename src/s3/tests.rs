@@ -14,6 +14,7 @@ async fn send_request(app: axum::Router, request: Request<Body>) -> Response {
 #[test]
 fn etag_conditions_take_precedence_over_date_conditions() -> Result<()> {
     let object = ObjectHead {
+        version_id: None,
         generation: String::new(),
         part: None,
         id: 1,

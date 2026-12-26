@@ -1,6 +1,6 @@
-use crate::model::{BucketRecord, CorsConfiguration};
+use crate::model::{BucketRecord, CorsConfiguration, Versioning};
 use crate::request_error::RequestError;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use sqlx::{Any, Row, Transaction};
 
 use super::Db;
@@ -19,7 +19,64 @@ pub(super) fn bucket_conflict(error: sqlx::Error, conflict: RequestError) -> any
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Bucket {
+    pub id: i64,
+    pub versioning: Versioning,
+    pub last_order: i64,
+}
+
+impl Bucket {
+    pub async fn load(tx: &mut Transaction<'_, Any>, name: &str) -> Result<Self> {
+        let (id, status, last_order) = sqlx::query_as::<_, (i64, Option<String>, i64)>(
+            "SELECT id, versioning, last_order FROM buckets WHERE name=$1",
+        )
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(RequestError::NoSuchBucket)?;
+        Ok(Self {
+            id,
+            last_order,
+            versioning: Versioning::from_status(status.as_deref())?,
+        })
+    }
+
+    /// Ascending (key, sort_order) scans return newer versions first.
+    pub async fn next_order(self, tx: &mut Transaction<'_, Any>) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "UPDATE buckets SET last_order=last_order-1 WHERE id=$1 RETURNING last_order",
+        )
+        .bind(self.id)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+}
+
 impl Db {
+    pub(crate) async fn versioning(&self, name: &str) -> Result<Versioning> {
+        let status =
+            sqlx::query_scalar::<_, Option<String>>("SELECT versioning FROM buckets WHERE name=$1")
+                .bind(name)
+                .fetch_optional(&self.catalog.pool)
+                .await?
+                .ok_or(RequestError::NoSuchBucket)?;
+        Versioning::from_status(status.as_deref())
+    }
+
+    pub(crate) async fn set_versioning(&self, name: &str, state: Versioning) -> Result<()> {
+        let status = state.status().ok_or(RequestError::MalformedXML)?;
+        let mut tx = self.catalog.write().await?;
+        let result = sqlx::query("UPDATE buckets SET versioning=$1 WHERE name=$2")
+            .bind(status)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        ensure!(result.rows_affected() == 1, RequestError::NoSuchBucket);
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn create_bucket(&self, name: &str) -> Result<bool> {
         let result = sqlx::query(
             "INSERT INTO buckets(name, created_at) VALUES($1, $2) ON CONFLICT(name) DO NOTHING",
@@ -41,22 +98,6 @@ impl Db {
         Ok(exists != 0)
     }
 
-    /// Check membership after taking the writer lock so a concurrent bucket
-    /// deletion cannot leave an object or configuration behind.
-    pub(super) async fn begin_bucket_write(&self, bucket: &str) -> Result<Transaction<'_, Any>> {
-        let mut tx = self.catalog.write().await?;
-        let exists: i32 = sqlx::query_scalar(
-            "SELECT CAST(EXISTS(SELECT 1 FROM buckets WHERE name = $1) AS INTEGER)",
-        )
-        .bind(bucket)
-        .fetch_one(&mut *tx)
-        .await?;
-        if exists == 0 {
-            bail!(RequestError::NoSuchBucket);
-        }
-        Ok(tx)
-    }
-
     pub async fn list_buckets(&self, scope: Option<&str>) -> Result<Vec<BucketRecord>> {
         let query = match scope {
             Some(name) => {
@@ -68,23 +109,20 @@ impl Db {
     }
 
     pub async fn delete_bucket(&self, name: &str) -> Result<()> {
-        let mut tx = self.begin_bucket_write(name).await?;
-        let occupied = sqlx::query_scalar::<_, i64>(
-            "SELECT CAST(EXISTS(SELECT 1 FROM objects WHERE bucket = $1)
-             OR EXISTS(SELECT 1 FROM multipart_uploads WHERE bucket = $1) AS INTEGER)",
-        )
-        .bind(name)
-        .fetch_one(&mut *tx)
-        .await?;
-        if occupied != 0 {
-            bail!(RequestError::BucketNotEmpty);
-        }
-        sqlx::query("DELETE FROM bucket_cors WHERE bucket = $1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM buckets WHERE name = $1")
-            .bind(name)
+        self.delete_bucket_as(name, true).await
+    }
+
+    pub(crate) async fn delete_bucket_as(&self, name: &str, admin: bool) -> Result<()> {
+        let mut tx = self.catalog.write().await?;
+        let bucket = Bucket::load(&mut tx, name).await?;
+        ensure!(
+            admin || bucket.versioning == Versioning::Unversioned,
+            RequestError::AccessDenied
+        );
+        // Live versions and uploads restrict deletion. CORS and receipts
+        // cascade, while old local packs lose their append destination.
+        sqlx::query("DELETE FROM buckets WHERE id=$1")
+            .bind(bucket.id)
             .execute(&mut *tx)
             .await
             .map_err(|err| bucket_conflict(err, RequestError::BucketNotEmpty))?;
@@ -93,7 +131,7 @@ impl Db {
     }
 
     pub async fn get_bucket_cors(&self, bucket: &str) -> Result<Option<CorsConfiguration>> {
-        let row = sqlx::query("SELECT configuration_json FROM bucket_cors WHERE bucket = $1")
+        let row = sqlx::query("SELECT configuration_json FROM bucket_cors WHERE bucket_id=(SELECT id FROM buckets WHERE name=$1)")
             .bind(bucket)
             .fetch_optional(&self.catalog.pool)
             .await?;
@@ -109,23 +147,24 @@ impl Db {
         bucket: &str,
         configuration: Option<&CorsConfiguration>,
     ) -> Result<()> {
-        let mut tx = self.begin_bucket_write(bucket).await?;
+        let mut tx = self.catalog.write().await?;
+        let bucket = Bucket::load(&mut tx, bucket).await?;
         if let Some(cors) = configuration {
             sqlx::query(
-                "INSERT INTO bucket_cors(bucket, configuration_json, created_at, updated_at)
+                "INSERT INTO bucket_cors(bucket_id, configuration_json, created_at, updated_at)
                  VALUES($1, $2, $3, $3)
-                 ON CONFLICT(bucket) DO UPDATE SET
+                 ON CONFLICT(bucket_id) DO UPDATE SET
                    configuration_json = excluded.configuration_json,
                    updated_at = excluded.updated_at",
             )
-            .bind(bucket)
+            .bind(bucket.id)
             .bind(serde_json::to_string(cors)?)
             .bind(now())
             .execute(&mut *tx)
             .await?;
         } else {
-            sqlx::query("DELETE FROM bucket_cors WHERE bucket = $1")
-                .bind(bucket)
+            sqlx::query("DELETE FROM bucket_cors WHERE bucket_id = $1")
+                .bind(bucket.id)
                 .execute(&mut *tx)
                 .await?;
         }

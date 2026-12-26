@@ -195,9 +195,7 @@ impl Config {
             bail!("mtproto session files must be outside auxiliary session directories");
         }
         if self.allow_anonymous && (self.auth.has_keys() || self.has_public_reads()) {
-            bail!(
-                "s3.allow_anonymous grants full access and cannot be combined with credentials or scoped public reads"
-            );
+            bail!("s3.allow_anonymous cannot be combined with credentials or scoped public reads");
         }
         validate_cors(&self.cors.rules[0])
     }

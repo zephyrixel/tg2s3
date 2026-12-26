@@ -1,13 +1,15 @@
+use super::bucket::Bucket;
+use super::version::{NewVersion, check_condition};
 use crate::model::{
-    ListingRecord, ObjectCondition, ObjectHead, ObjectMetadata, ObjectRecord, key_successor,
+    ListingRecord, ObjectCondition, ObjectHead, ObjectMetadata, ObjectRecord, VersionId,
+    VersionSelector, key_successor,
 };
 use crate::request_error::RequestError;
 use anyhow::Result;
 use sqlx::Row;
-use uuid::Uuid;
 
 use super::Db;
-use super::support::{load_object_blocks_tx, now, parse_metadata, remove_existing_object};
+use super::support::{load_object_blocks_tx, now, parse_metadata};
 
 impl Db {
     /// Fail conditional writes before reading their bodies. The writer
@@ -23,25 +25,22 @@ impl Db {
         }
         let etag = sqlx::query_scalar::<_, Option<String>>(
             "SELECT o.etag FROM buckets b LEFT JOIN objects o
-             ON o.bucket=b.name AND o.object_key=$2 WHERE b.name=$1",
+             ON o.bucket_id=b.id AND o.object_key=$2 AND o.noncurrent_since IS NULL WHERE b.name=$1",
         )
         .bind(bucket)
         .bind(key)
         .fetch_optional(&self.catalog.pool)
         .await?
         .ok_or(RequestError::NoSuchBucket)?;
-        anyhow::ensure!(
-            condition.allows(etag.as_deref()),
-            RequestError::PreconditionFailed
-        );
-        Ok(())
+        check_condition(condition, etag.as_deref())
     }
 
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<ObjectRecord>> {
         let mut tx = self.catalog.snapshot().await?;
         let row = sqlx::query(
-            "SELECT id, generation, size, etag, metadata_json, created_at, modified_at
-             FROM objects WHERE bucket = $1 AND object_key = $2",
+            "SELECT o.id, generation, size, etag, metadata_json, o.created_at, modified_at, numbered, versioning
+             FROM objects o JOIN buckets b ON b.id=o.bucket_id
+             WHERE b.name=$1 AND object_key=$2 AND noncurrent_since IS NULL AND is_marker=0",
         )
         .bind(bucket)
         .bind(key)
@@ -56,6 +55,14 @@ impl Db {
         Ok(Some(ObjectRecord {
             id,
             generation: hex::encode(row.try_get::<&[u8], _>("generation")?),
+            version_id: if row.get::<Option<String>, _>("versioning").is_some() {
+                Some(VersionId::stored(
+                    row.get("numbered"),
+                    row.try_get("generation")?,
+                )?)
+            } else {
+                None
+            },
             bucket: bucket.to_string(),
             key: key.to_string(),
             size: row.get("size"),
@@ -69,7 +76,7 @@ impl Db {
 
     /// Lists keys under `prefix` starting from the `lower` bound (`>=` when
     /// `lower_inclusive`, `>` otherwise). Plain range comparisons keep the
-    /// query on the `(bucket, object_key)` index; the prefix constraint is the
+    /// query on the `visible_keys` index. The prefix constraint is the
     /// half-open range `[prefix, key_successor(prefix))`.
     pub async fn list_objects(
         &self,
@@ -93,7 +100,8 @@ impl Db {
         let mut sql = format!(
             "SELECT object_key, size, etag, modified_at
              FROM objects
-             WHERE bucket = $1 AND object_key {comparison} $2"
+             WHERE bucket_id=(SELECT id FROM buckets WHERE name=$1)
+               AND noncurrent_since IS NULL AND is_marker=0 AND object_key {comparison} $2"
         );
         if upper.is_some() {
             sql.push_str(" AND object_key < $3 ORDER BY object_key LIMIT $4");
@@ -128,19 +136,6 @@ impl Db {
             .await?)
     }
 
-    pub async fn delete_object(
-        &self,
-        bucket: &str,
-        key: &str,
-        condition: &ObjectCondition,
-    ) -> Result<bool> {
-        let mut tx = self.begin_bucket_write(bucket).await?;
-        let released = remove_existing_object(&mut tx, bucket, key, condition).await?;
-        tx.commit().await?;
-        self.released(released);
-        Ok(released)
-    }
-
     pub(crate) async fn has_foreign_blocks(&self, object_id: i64, storage_id: i64) -> Result<bool> {
         Ok(sqlx::query_scalar::<_, i32>(
             "SELECT CAST(EXISTS(SELECT 1 FROM object_blocks ob
@@ -157,93 +152,79 @@ impl Db {
     pub(crate) async fn copy_object(
         &self,
         source: &ObjectHead,
+        selector: VersionSelector,
         bucket: &str,
         key: &str,
         metadata: &ObjectMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectHead> {
-        let mut tx = self.begin_bucket_write(bucket).await?;
-        // The generation distinguishes an overwritten source even if SQLite
-        // reused its row ID. Keep both manifests entirely inside SQLite.
-        let same_key: i32 = sqlx::query_scalar(
-            "SELECT CAST(bucket = $1 AND object_key = $2 AS INTEGER) FROM objects WHERE id = $3 AND generation = $4",
+        let mut tx = self.catalog.write().await?;
+        let bucket = Bucket::load(&mut tx, bucket).await?;
+        // A numbered source is immutable. A null source can be replaced
+        // between selection and publication, even reusing a SQLite row ID.
+        let same_null: i32 = sqlx::query_scalar(
+            "SELECT CAST(bucket_id=$1 AND object_key=$2 AND numbered=0 AS INTEGER)
+             FROM objects WHERE id=$3 AND generation=$4 AND ($5 OR noncurrent_since IS NULL)",
         )
-        .bind(bucket)
+        .bind(bucket.id)
         .bind(key)
         .bind(source.id)
         .bind(hex::decode(&source.generation)?)
+        .bind(selector != VersionSelector::Current)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(RequestError::PreconditionFailed)?;
         let mut metadata = metadata.clone();
         metadata.part_count = source.metadata.part_count;
         metadata.checksum = source.metadata.checksum.clone();
-        let timestamp = now();
-        let generation = Uuid::new_v4().simple().to_string();
-        if same_key != 0 {
-            if !condition.allows(Some(&source.etag)) {
-                anyhow::bail!(RequestError::PreconditionFailed);
-            }
-            sqlx::query(
-                "UPDATE objects SET metadata_json = $1, modified_at = $2, generation = $3
-                 WHERE id = $4",
+        let published = bucket
+            .publish(
+                &mut tx,
+                NewVersion {
+                    key,
+                    created_at: now(),
+                    size: source.size,
+                    etag: Some(&source.etag),
+                    metadata: &metadata,
+                    condition,
+                    upload_order: None,
+                    reuse_null: (same_null != 0).then_some(source.id),
+                },
             )
-            .bind(serde_json::to_string(&metadata)?)
-            .bind(timestamp)
-            .bind(hex::decode(&generation)?)
-            .bind(source.id)
-            .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
-            return Ok(ObjectHead {
-                metadata,
-                modified_at: timestamp,
-                generation,
-                ..source.clone()
-            });
-        }
-        let released = remove_existing_object(&mut tx, bucket, key, condition).await?;
-        let object_row = sqlx::query(
-            "INSERT INTO objects
-             (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
-             VALUES($1, $2, $3, $4, $5, $6, $6, $7)
-             RETURNING id",
-        )
-        .bind(bucket)
-        .bind(key)
-        .bind(source.size)
-        .bind(&source.etag)
-        .bind(serde_json::to_string(&metadata)?)
-        .bind(timestamp)
-        .bind(hex::decode(&generation)?)
-        .fetch_one(&mut *tx)
-        .await?;
-        let object_id: i64 = object_row.get("id");
-        sqlx::query(
-            "INSERT INTO object_blocks(object_id, ordinal, block_id, byte_offset, size, document_offset)
-             SELECT $1, ordinal, block_id, byte_offset, size, document_offset FROM object_blocks WHERE object_id = $2",
-        )
-        .bind(object_id)
-        .bind(source.id)
-        .execute(&mut *tx)
-        .await?;
-        if source.metadata.part_count.is_some() {
+        let object_id = published.id;
+        if object_id != source.id {
             sqlx::query(
-                "INSERT INTO object_parts(object_id, part_number, byte_offset, size, etag, checksum_json)
-                 SELECT $1, part_number, byte_offset, size, etag, checksum_json FROM object_parts WHERE object_id = $2",
+                "INSERT INTO object_blocks
+                     (object_id, ordinal, block_id, byte_offset, size, document_offset)
+                 SELECT $1, ordinal, block_id, byte_offset, size, document_offset
+                 FROM object_blocks WHERE object_id = $2",
             )
             .bind(object_id)
             .bind(source.id)
             .execute(&mut *tx)
             .await?;
+            if source.metadata.part_count.is_some() {
+                sqlx::query(
+                    "INSERT INTO object_parts
+                         (object_id, part_number, byte_offset, size, etag, checksum_json)
+                     SELECT $1, part_number, byte_offset, size, etag, checksum_json
+                     FROM object_parts WHERE object_id = $2",
+                )
+                .bind(object_id)
+                .bind(source.id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         tx.commit().await?;
-        self.released(released);
+        self.released(published.released);
         Ok(ObjectHead {
             id: object_id,
-            generation,
+            generation: published.generation,
+            version_id: published.version_id,
             metadata,
-            modified_at: timestamp,
+            modified_at: published.modified_at,
             ..source.clone()
         })
     }

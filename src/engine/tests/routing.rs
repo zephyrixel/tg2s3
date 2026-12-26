@@ -1,6 +1,8 @@
 use super::*;
 use crate::bootstrap::prepare;
-use crate::model::{CompletionRequest, RequestedPart};
+use crate::model::{
+    CompletionRequest, DeleteTarget, ObjectKey, RequestedPart, VersionSelector, Versioning,
+};
 use crate::request_error::RequestError;
 
 fn body(bytes: &'static [u8]) -> UploadInput {
@@ -53,7 +55,8 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
         engine.stores.for_bucket("photos")?,
         engine.stores.for_bucket("images")?,
     ));
-    engine.delete_bucket("images").await?;
+    engine.delete_bucket("images", true).await?;
+    engine.set_versioning("photos", Versioning::Enabled).await?;
     let id = engine
         .create_multipart("photos", "old", Default::default())
         .await?;
@@ -86,13 +89,13 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
         )
         .await?;
     assert_eq!(source.blocks[0].chat_id, -200);
-    let replacement = engine
+    let (replacement, _) = engine
         .copy_part(
             "photos",
             "old",
             &id,
             1,
-            ("photos", "new"),
+            crate::model::ObjectKey::current("photos", "new"),
             |h| Ok(0..h.size),
         )
         .await?;
@@ -110,10 +113,20 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
     engine
         .complete_multipart("photos", "old", &id, &request, &Default::default())
         .await?;
-    let old = engine.head_object("photos", "old", None).await?;
+    let old = engine
+        .head_object(crate::model::ObjectKey::current("photos", "old"), None)
+        .await?;
+    engine
+        .delete_object("photos", "old", &Default::default())
+        .await?;
+    let origin = ObjectKey {
+        bucket: "photos",
+        key: "old",
+        version: VersionSelector::Exact(old.version_id.unwrap()),
+    };
     engine
         .copy_object(
-            ("photos", "old", &old),
+            (origin, &old),
             "photos",
             "old",
             Default::default(),
@@ -124,6 +137,24 @@ async fn switch_routes(postgres: Option<url::Url>) -> Result<()> {
     assert_eq!(copied.blocks[0].chat_id, -200);
     assert_eq!(primary.files.lock().unwrap().len(), 2);
     assert_eq!(archive.files.lock().unwrap().len(), 2);
+    engine.run_gc(10).await?;
+    assert_eq!(
+        primary
+            .delete_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(engine.head_object(origin, None).await?.etag, old.etag);
+    engine
+        .delete_target(
+            "photos",
+            DeleteTarget {
+                key: "old".into(),
+                version: origin.version,
+                condition: Default::default(),
+            },
+        )
+        .await?;
     engine.run_gc(10).await?;
     assert_eq!(
         primary

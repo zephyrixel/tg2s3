@@ -95,7 +95,7 @@ async fn unavailable_cors_policy_denies_preflight_and_preserves_the_operation_re
     let config = Config::parse("s3.allow_anonymous=true\n[buckets.data]", dir.path())?;
     let db = Db::connect(&config).await?;
     db.create_bucket("data").await?;
-    sqlx::query("INSERT INTO bucket_cors VALUES ('data','invalid',1,1)")
+    sqlx::query("INSERT INTO bucket_cors SELECT id,'invalid',1,1 FROM buckets WHERE name='data'")
         .execute(db.pool())
         .await?;
     let engine = Engine::new(config, db, Default::default());

@@ -1,16 +1,17 @@
 //! Publication is the final step of the same transaction that advances any
 //! local pack cursors. Only resumable parts need an intermediate manifest.
 use super::Db;
+use super::bucket::Bucket;
 use super::parts::record_object_parts;
-use super::support::{insert_object_blocks, now, remove_existing_object, validate_parts_layout};
+use super::support::{insert_object_blocks, parse_metadata, validate_parts_layout};
+use super::version::NewVersion;
 use crate::checksum::Checksum;
 use crate::model::{
-    BlockRef, ObjectCondition, ObjectMetadata, ObjectRecord, PartRecord, UploadRecord,
+    BlockRef, ObjectCondition, ObjectMetadata, ObjectRecord, PartRecord, Versioning,
 };
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
-use sqlx::{Any, Transaction};
-use uuid::Uuid;
+use sqlx::{Any, Row, Transaction};
 
 pub(crate) trait UploadTarget: Send + 'static {
     type Output: Send + 'static;
@@ -61,14 +62,9 @@ impl UploadTarget for Put {
             validate_parts_layout(std::slice::from_ref(&part))? == part.size,
             "invalid PUT layout"
         );
-        let (bucket, key, created_at) = sqlx::query_as(
-            "DELETE FROM multipart_uploads WHERE upload_id=$1 AND kind='put'
-             RETURNING bucket, object_key, created_at",
-        )
-        .bind(&part.upload_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(RequestError::NoSuchUpload)?;
+        let upload = Pending::claim(tx, &part.upload_id, Some(self.metadata))
+            .await?
+            .ok_or(RequestError::NoSuchUpload)?;
 
         // Only this PUT owns these staged sends. Shared pack documents have
         // already been adopted and are left alone. A failed publish rolls back both.
@@ -81,14 +77,6 @@ impl UploadTarget for Put {
             .execute(&mut **tx)
             .await?;
         }
-        let upload = UploadRecord {
-            upload_id: part.upload_id.clone(),
-            bucket,
-            key,
-            metadata: self.metadata,
-            kind: "put".into(),
-            created_at,
-        };
         let etag = part.etag.clone();
         publish(
             tx,
@@ -108,8 +96,8 @@ impl Db {
     /// publication. PUT metadata is only needed if the whole body succeeds.
     pub(crate) async fn reserve_put(&self, id: &str, bucket: &str, key: &str) -> Result<()> {
         let result = sqlx::query(
-            "INSERT INTO multipart_uploads(upload_id,bucket,object_key,metadata_json,kind,created_at)
-             SELECT $1, name, $3, '{}', 'put', unixepoch() FROM buckets WHERE name=$2",
+            "INSERT INTO multipart_uploads(upload_id,bucket_id,object_key,metadata_json,kind,created_at)
+             SELECT $1, id, $3, '{}', 'put', unixepoch() FROM buckets WHERE name=$2",
         )
         .bind(id)
         .bind(bucket)
@@ -143,22 +131,79 @@ impl Db {
     }
 }
 
+/// The upload FK pins the bucket identity. Read its *current* versioning
+/// state under the same writer lock that publishes the manifest.
+pub(super) struct Pending {
+    upload_id: String,
+    bucket: Bucket,
+    name: String,
+    key: String,
+    metadata: ObjectMetadata,
+    created_at: i64,
+    order: Option<i64>,
+}
+
+impl Pending {
+    // A PUT owns no part spans. Consume its reservation and read the bucket
+    // state in one statement, rolling both back if publication fails.
+    // Multipart spans must stay live until the object manifest references them.
+    pub(super) async fn claim(
+        tx: &mut Transaction<'_, Any>,
+        id: &str,
+        put_metadata: Option<ObjectMetadata>,
+    ) -> Result<Option<Self>> {
+        let sql = if put_metadata.is_some() {
+            "DELETE FROM multipart_uploads WHERE upload_id=$1 AND kind='put'
+             RETURNING bucket_id, object_key, created_at, sort_order,
+                 (SELECT name FROM buckets WHERE id=bucket_id) AS name,
+                 (SELECT versioning FROM buckets WHERE id=bucket_id) AS versioning,
+                 (SELECT last_order FROM buckets WHERE id=bucket_id) AS last_order"
+        } else {
+            "SELECT u.bucket_id, b.name, b.versioning, b.last_order, u.object_key,
+                    u.metadata_json, u.created_at, u.sort_order
+             FROM multipart_uploads u JOIN buckets b ON b.id=u.bucket_id
+             WHERE u.upload_id=$1"
+        };
+        let row = sqlx::query(sql).bind(id).fetch_optional(&mut **tx).await?;
+        row.map(|r| {
+            Ok(Self {
+                upload_id: id.to_owned(),
+                bucket: Bucket {
+                    id: r.get("bucket_id"),
+                    last_order: r.get("last_order"),
+                    versioning: Versioning::from_status(r.try_get("versioning")?)?,
+                },
+                name: r.get("name"),
+                key: r.get("object_key"),
+                metadata: match put_metadata {
+                    Some(metadata) => metadata,
+                    None => parse_metadata(r.get("metadata_json"))?,
+                },
+                created_at: r.get("created_at"),
+                order: r.get("sort_order"),
+            })
+        })
+        .transpose()
+    }
+}
+
 pub(super) async fn publish(
     tx: &mut Transaction<'_, Any>,
-    upload: UploadRecord,
+    upload: Pending,
     size: i64,
     etag: &str,
     parts: Vec<PartRecord>,
     condition: &ObjectCondition,
     completion: Option<(&[u8], Option<Checksum>)>,
 ) -> Result<(ObjectRecord, bool)> {
-    let UploadRecord {
+    let Pending {
         upload_id,
         bucket,
+        name,
         key,
         mut metadata,
         created_at,
-        ..
+        order,
     } = upload;
     metadata.checksum_spec = None;
     if let Some((_, checksum)) = &completion {
@@ -167,25 +212,23 @@ pub(super) async fn publish(
     } else {
         metadata.checksum = parts.first().and_then(|part| part.checksum.clone());
     }
-    let generation = Uuid::new_v4().simple().to_string();
-    let released = remove_existing_object(tx, &bucket, &key, condition).await?;
-    let modified_at = now();
-    let object_id: i64 = sqlx::query_scalar(
-        "INSERT INTO objects
-             (bucket, object_key, size, etag, metadata_json, created_at, modified_at, generation)
-             VALUES($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id",
-    )
-    .bind(&bucket)
-    .bind(&key)
-    .bind(size)
-    .bind(etag)
-    .bind(serde_json::to_string(&metadata)?)
-    .bind(created_at)
-    .bind(modified_at)
-    .bind(hex::decode(&generation)?)
-    .fetch_one(&mut **tx)
-    .await?;
+    let published = bucket
+        .publish(
+            tx,
+            NewVersion {
+                key: &key,
+                created_at,
+                size,
+                etag: Some(etag),
+                metadata: &metadata,
+                condition,
+                upload_order: order,
+                reuse_null: None,
+            },
+        )
+        .await?;
+    let object_id = published.id;
+    let modified_at = published.modified_at;
     if completion.is_some() {
         record_object_parts(tx, object_id, &parts).await?;
     }
@@ -194,23 +237,25 @@ pub(super) async fn publish(
     if let Some((fingerprint, ref checksum)) = completion {
         sqlx::query(
             "INSERT INTO multipart_receipts
-                 (upload_id,bucket,object_key,fingerprint,etag,completed_at,checksum_json)
-                 VALUES($1,$2,$3,$4,$5,$6,$7)",
+                 (upload_id,bucket_id,object_key,fingerprint,etag,completed_at,checksum_json,version_id)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
         )
-        .bind(upload_id)
-        .bind(&bucket)
+        .bind(&upload_id)
+        .bind(bucket.id)
         .bind(&key)
         .bind(fingerprint)
         .bind(etag)
         .bind(modified_at)
         .bind(checksum.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(published.version_id.map(|id| id.to_string()))
         .execute(&mut **tx)
         .await?;
     }
     let object = ObjectRecord {
         id: object_id,
-        generation,
-        bucket,
+        generation: published.generation,
+        version_id: published.version_id,
+        bucket: name,
         key,
         size,
         etag: etag.to_string(),
@@ -219,7 +264,7 @@ pub(super) async fn publish(
         modified_at,
         blocks,
     };
-    Ok((object, released))
+    Ok((object, published.released))
 }
 
 // Logical S3 part boundaries are preserved in object_parts. Consecutive

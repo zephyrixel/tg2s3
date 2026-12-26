@@ -27,6 +27,8 @@ mod storage;
 mod support;
 #[cfg(test)]
 mod tests;
+mod version;
+mod version_listing;
 
 use crate::config::{Config, Database};
 use anyhow::Result;
@@ -46,6 +48,12 @@ pub(crate) use storage::StoreUsage;
 #[derive(sqlx::FromRow)]
 pub struct CatalogStats {
     pub buckets: i64,
+    pub visible_objects: i64,
+    pub historical_objects: i64,
+    pub delete_markers: i64,
+    pub shared_blocks: i64,
+    pub version_anomalies: i64,
+    pub ambiguous_receipts: i64,
     pub unknown_upload_attempts: i64,
     pub gc_pending: i64,
     pub gc_blocked: i64,

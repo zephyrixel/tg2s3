@@ -101,8 +101,12 @@ public_max_age = 3600
 - The global S3 key administers every bucket. Each bucket key sees only its
   own bucket, including in listings and copy requests. Keep the keys unique.
   Create buckets with write credentials before switching to public reads only.
-  `s3.allow_anonymous = true` grants full control including deletion for
-  isolated tests and cannot be combined with keys or scoped public reads.
+  Only the global key can change [versioning](s3.md#object-versioning),
+  permanently delete specific versions or remove versioning-configured buckets.
+  Bucket keys can read and restore versions in their own bucket.
+  `s3.allow_anonymous = true` permits ordinary writes and deletions for isolated
+  tests. It excludes version administration, explicit versions and history
+  listings and cannot be combined with keys or scoped public reads.
 - All buckets share the catalog, transfer limits, bandwidth, spool budget
   and GC worker.
 

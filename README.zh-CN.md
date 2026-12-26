@@ -42,7 +42,7 @@ chmod 600 config.toml
 
 ### 2. 启动网关
 
-Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。使用新版数据库配置或命名存储路由时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
+Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。使用版本控制、新版数据库配置或命名存储路由时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
 
 在 Linux 上，使用 `acl` 软件包提供的 `setfacl` 授予容器用户读取配置文件的权限。使用 Docker Desktop 时，请通过宿主机的文件共享设置授权，跳过下面以 `uid=` 和 `setfacl` 开头的两行。
 
@@ -70,6 +70,26 @@ aws --profile tg2s3 --endpoint-url "$endpoint" s3 cp s3://assets/hello.txt -
 ```
 
 最后一条命令应输出 `hello from tg2s3`。
+
+### 4. 开启版本控制并恢复误删对象
+
+新桶和升级后的旧桶默认都未开启版本控制。用全局密钥为 `assets` 开启保护。状态保存在数据库中，重启后仍然生效。
+
+```sh
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api put-bucket-versioning \
+  --bucket assets --versioning-configuration Status=Enabled
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api list-object-versions \
+  --bucket assets --prefix hello.txt
+```
+
+开启后，覆盖会保留旧版，普通删除会写入删除标记。若要恢复，从 `Versions` 中找到键名完全匹配的数据版，将它复制回原键。上一步上传的 `hello.txt` 在开启前已经存在，版本号是字面值 `null`。恢复其他版本时请换成列出的 `VersionId`。
+
+```sh
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api copy-object \
+  --bucket assets --key hello.txt --copy-source 'assets/hello.txt?versionId=null'
+```
+
+桶级密钥可以读取和复制历史版本。只有全局密钥能改变版本状态或指定版本永久删除。历史不会自动过期。**暂停后，普通写入和删除仍会永久替换 `null` 版。** 升级前请停服备份数据库和数据目录。详见[版本语义、权限与升级说明](docs/versioning.zh-CN.md)。
 
 ## 存储路由
 
@@ -139,7 +159,7 @@ cargo build --release --locked
 | [数据传输](docs/transfers.md) | 打包、并发、超时、磁盘占用和限流 |
 | [运维与恢复](docs/operations.md) | 日志、备份、升级、数据库维护、垃圾回收和数据恢复 |
 
-目前不支持 S3 版本控制、访问控制列表（ACL）、服务端加密和对象锁定（Object Lock）。接入客户端前请查看 [S3 兼容性说明](docs/s3.md#compatibility)。后续计划见[版本控制与 S3 兼容性设计草案](docs/s3-roadmap.zh-CN.md)。
+目前不支持访问控制列表（ACL）、服务端加密和对象锁定（Object Lock）。接入客户端前请查看 [S3 兼容性说明](docs/s3.md#compatibility)。后续计划见[S3 兼容性路线图](docs/s3-roadmap.zh-CN.md)。
 
 ## 参与贡献
 

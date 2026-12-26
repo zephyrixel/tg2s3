@@ -6,6 +6,12 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestError {
     NoSuchKey,
+    NoSuchVersion,
+    DeleteMarker {
+        id: crate::model::VersionId,
+        modified_at: i64,
+        explicit: bool,
+    },
     NoSuchBucket,
     NoSuchUpload,
     EntityTooLarge,
@@ -34,7 +40,12 @@ impl RequestError {
     pub(crate) fn code(self) -> s3s::S3ErrorCode {
         use s3s::S3ErrorCode as Code;
         match self {
-            Self::NoSuchKey => Code::NoSuchKey,
+            Self::NoSuchKey
+            | Self::DeleteMarker {
+                explicit: false, ..
+            } => Code::NoSuchKey,
+            Self::DeleteMarker { explicit: true, .. } => Code::MethodNotAllowed,
+            Self::NoSuchVersion => Code::NoSuchVersion,
             Self::NoSuchBucket => Code::NoSuchBucket,
             Self::NoSuchUpload => Code::NoSuchUpload,
             Self::EntityTooLarge => Code::EntityTooLarge,

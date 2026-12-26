@@ -264,7 +264,9 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     assert_eq!(loaded.blocks[0].backend, TelegramBackend::Grammers);
     assert_eq!(loaded.blocks[0].remote()?.document_id, Some(42));
 
-    let source = db.object_head("bucket", "one", None).await?;
+    let source = db
+        .object_head(crate::model::ObjectKey::current("bucket", "one"), None)
+        .await?;
 
     let conditional_upload = UploadRecord {
         upload_id: "conditional-upload".to_string(),
@@ -324,6 +326,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     assert!(
         db.copy_object(
             &source,
+            crate::model::VersionSelector::Current,
             "bucket",
             "two",
             &ObjectMetadata::default(),
@@ -343,6 +346,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     let missing = db
         .copy_object(
             &source,
+            crate::model::VersionSelector::Current,
             "missing",
             "two",
             &ObjectMetadata::default(),
@@ -357,6 +361,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
 
     db.copy_object(
         &source,
+        crate::model::VersionSelector::Current,
         "bucket",
         "two",
         &ObjectMetadata::default(),
@@ -373,8 +378,8 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     // source. The original blocks still exist because "two" holds them.
     sqlx::query(
         "INSERT INTO objects
-         (id,bucket,object_key,size,etag,metadata_json,created_at,modified_at,generation)
-         VALUES($1,'bucket','one',0,'new','{}',1,1,'new-generation')",
+         (id,bucket_id,object_key,size,etag,metadata_json,created_at,modified_at,generation)
+         VALUES($1,(SELECT id FROM buckets WHERE name='bucket'),'one',0,'new','{}',1,1,'new-generation')",
     )
     .bind(source.id)
     .execute(db.pool())
@@ -382,6 +387,7 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     assert!(
         db.copy_object(
             &source,
+            crate::model::VersionSelector::Current,
             "bucket",
             "stale-copy",
             &ObjectMetadata::default(),
@@ -393,7 +399,11 @@ async fn object_commit_copy_delete_and_gc_preserve_references() -> Result<()> {
     assert!(db.gc_candidates(now(), 10).await?.is_empty());
 
     let read = db
-        .pin_object("bucket", "two", None, |h| Ok(0..h.size))
+        .pin_object(
+            crate::model::ObjectKey::current("bucket", "two"),
+            None,
+            |h| Ok(0..h.size),
+        )
         .await?;
     assert!(
         db.delete_object("bucket", "two", &ObjectCondition::default())
@@ -875,10 +885,20 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
     );
     db.abort_upload("empty").await?;
     let original = db.get_object("b", "old").await?.unwrap();
+    assert!(original.version_id.is_none());
+    let null = crate::model::ObjectKey::new("b", "old", Some("null"))?;
+    let explicit = db.object_head(null, None).await?;
+    assert_eq!(explicit.id, original.id);
+    assert_eq!(explicit.version_id, Some(crate::model::VersionId::Null));
     assert_eq!(original.generation, "0123456789abcdef0123456789abcdef");
     assert_eq!(original.metadata.user["key"], "value");
     assert_eq!(original.blocks[0].remote()?.file_unique_id, "42");
-    assert_eq!(db.object_head("b", "old", Some(1)).await?.size, 2);
+    assert_eq!(
+        db.object_head(crate::model::ObjectKey::current("b", "old"), Some(1))
+            .await?
+            .size,
+        2
+    );
     let receipt = || db.multipart_receipt("prior", "b", "old", &[0xab, 0xcd]);
     assert_eq!(receipt().await?.unwrap().etag, "receipt");
     sqlx::query("UPDATE multipart_receipts SET completed_at = 1")
@@ -900,7 +920,11 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
         .await?
         .unwrap();
     assert_eq!(new.blocks.len(), 1);
-    let second = db.object_head("b", "new", Some(2)).await?.part.unwrap();
+    let second = db
+        .object_head(crate::model::ObjectKey::current("b", "new"), Some(2))
+        .await?
+        .part
+        .unwrap();
     assert_eq!((second.offset, second.size), (5242880, 2));
     db.delete_object("b", "old", &ObjectCondition::default())
         .await?;
@@ -1011,3 +1035,5 @@ async fn postgres_catalog_ownership_and_reopen(
     );
     Ok(())
 }
+
+mod versioning;

@@ -38,6 +38,30 @@ response descriptions can contain credentials and are omitted.
 
 ## Database migrations
 
+### Upgrading to object versioning
+
+Stop the service and back up the database and local data directory together.
+Test the upgrade on a copy first. Allow temporary space for a table rebuild
+on SQLite and for PostgreSQL updates, indexes and WAL. Run `tg2s3 inspect`
+before the upgrade and `tg2s3 doctor` after it. Check representative reads,
+CORS rules, open multipart uploads and the version counts before resuming writes.
+
+Both catalogs assign stable bucket IDs. Existing objects and their manifests
+keep their IDs and become the only `null` versions. Versioning stays off.
+Active multipart uploads retain their destination and receive a stable order
+by creation time and upload ID. Unexpired completion receipts from the
+previous schema survive only when their completion time is strictly later
+than bucket creation. Same-second receipts cannot prove ownership and are
+discarded. Before migration, the new `inspect` command reports the number
+of such ambiguous live receipts. Verify the destination object before retrying a lost completion.
+Orphaned packs retain their pending work and cannot accept new writes.
+
+Restore the old binary **and the matching pre-upgrade backup** to roll back.
+Preserve any post-upgrade writes separately first. An older binary cannot
+interpret the upgraded catalog.
+
+### Earlier migrations
+
 PostgreSQL uses the migrations under `migrations/postgres/`. Stop the service
 and back up both the database and local data directory before upgrading.
 PostgreSQL inspection requires a database connection. The `compact` command
@@ -106,6 +130,13 @@ allowed. The service rejects stored Telegram data without a binding and
 refuses changes to an existing storage identity.
 
 ## Cleanup and recovery
+
+With [versioning enabled](s3.md#object-versioning), overwriting or deleting
+a key retains its previous data. A delete marker has no data blocks.
+`inspect` distinguishes visible objects, historical data, markers and blocks
+shared by multiple object rows. The counts describe logical history and
+sharing. They do not measure Telegram storage. `doctor` fails on inconsistent
+current versions, marker manifests or GC references.
 
 An S3 deletion takes effect at the catalog commit. Removing the last object
 or multipart span queues the document in that same transaction. A copy of

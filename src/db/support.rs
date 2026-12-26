@@ -1,6 +1,5 @@
 use crate::model::{
-    BlockLocation, BlockRef, ObjectCondition, ObjectMetadata, PartRecord, RemoteDocument,
-    TelegramBackend, UploadRecord,
+    BlockLocation, BlockRef, ObjectMetadata, PartRecord, RemoteDocument, TelegramBackend,
 };
 use crate::request_error::RequestError;
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,17 +17,6 @@ pub(super) fn now() -> i64 {
 
 pub(super) fn parse_metadata(value: &str) -> Result<ObjectMetadata> {
     serde_json::from_str(value).context("decode stored metadata")
-}
-
-pub(super) fn upload_from_row(row: AnyRow) -> Result<UploadRecord> {
-    Ok(UploadRecord {
-        upload_id: row.get("upload_id"),
-        bucket: row.get("bucket"),
-        key: row.get("object_key"),
-        metadata: parse_metadata(&row.get::<String, _>("metadata_json"))?,
-        kind: row.get("kind"),
-        created_at: row.get("created_at"),
-    })
 }
 
 pub(super) fn validate_parts_layout(parts: &[PartRecord]) -> Result<i64> {
@@ -179,41 +167,6 @@ pub(super) async fn insert_object_blocks(
         query.execute(&mut **tx).await?;
     }
     Ok(())
-}
-
-/// Cascades release spans. Callers only need to know whether to wake GC.
-pub(super) async fn remove_existing_object(
-    tx: &mut Transaction<'_, Any>,
-    bucket: &str,
-    key: &str,
-    condition: &ObjectCondition,
-) -> Result<bool> {
-    if condition.is_unconditional() {
-        let removed = sqlx::query("DELETE FROM objects WHERE bucket = $1 AND object_key = $2")
-            .bind(bucket)
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
-        return Ok(removed.rows_affected() != 0);
-    }
-    let old = sqlx::query("SELECT id, etag FROM objects WHERE bucket = $1 AND object_key = $2")
-        .bind(bucket)
-        .bind(key)
-        .fetch_optional(&mut **tx)
-        .await?;
-    let old_etag = old.as_ref().map(|row| row.get::<String, _>("etag"));
-    if !condition.allows(old_etag.as_deref()) {
-        bail!(RequestError::PreconditionFailed);
-    }
-    let Some(row) = old else {
-        return Ok(false);
-    };
-    let object_id: i64 = row.get("id");
-    sqlx::query("DELETE FROM objects WHERE id = $1")
-        .bind(object_id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(true)
 }
 
 // A writer must not resurrect a block after GC has claimed it.

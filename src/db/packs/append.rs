@@ -24,11 +24,11 @@ impl Db {
                         AND p.deadline_ms > $5 AND b.storage_id=$6 AND b.backend=$7
                         AND NOT EXISTS (SELECT 1 FROM gc_queue WHERE block_id=p.block_id) AS INTEGER) AS fits
                  FROM local_packs p JOIN telegram_blocks b ON b.id=p.block_id
-                 WHERE p.bucket=$1 AND p.lane IN ('',$2) AND p.status='open'
+                 WHERE p.bucket_id=(SELECT bucket_id FROM multipart_uploads WHERE upload_id=$1) AND p.lane IN ('',$2) AND p.status='open'
                    AND p.block_id NOT IN (SELECT value FROM json_each($8))
                  ORDER BY p.lane<>'' DESC, fits DESC, b.size DESC, p.block_id LIMIT 1",
             )
-            .bind(&dest.bucket)
+            .bind(&dest.upload)
             .bind(dest.lane())
             .bind(dest.target as i64)
             .bind((dest.target - dest.size) as i64)
@@ -81,15 +81,16 @@ impl Db {
              VALUES($1,$2,$3,0,unixepoch(),$4) RETURNING id"
         ).bind(dest.storage_id).bind(dest.chat_id).bind(dest.backend.as_str())
             .bind(&dest.upload).fetch_one(&mut *tx).await?;
-        sqlx::query(
-            "INSERT INTO local_packs(block_id,token,bucket,lane,entries,deadline_ms,status)
-             VALUES($1,$2,$3,'',0,0,'open')",
+        let pack = sqlx::query(
+            "INSERT INTO local_packs(block_id,token,bucket_id,lane,entries,deadline_ms,status)
+             SELECT $1,$2,bucket_id,'',0,0,'open' FROM multipart_uploads WHERE upload_id=$3",
         )
         .bind(id)
         .bind(token.to_string())
-        .bind(&dest.bucket)
+        .bind(&dest.upload)
         .execute(&mut *tx)
         .await?;
+        ensure!(pack.rows_affected() == 1, RequestError::NoSuchUpload);
         tx.commit().await?;
         Ok(Append {
             id,

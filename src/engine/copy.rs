@@ -1,7 +1,7 @@
 use super::Engine;
 use crate::checksum::Checksums;
 use crate::limits::check_size;
-use crate::model::{ObjectCondition, ObjectHead, ObjectMetadata, PartRecord};
+use crate::model::{ObjectCondition, ObjectHead, ObjectKey, ObjectMetadata, PartRecord, VersionId};
 use crate::request_error::RequestError;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
@@ -11,7 +11,7 @@ use std::ops::Range;
 impl Engine {
     pub(crate) async fn copy_object(
         &self,
-        (source_bucket, source_key, source): (&str, &str, &ObjectHead),
+        (origin, source): (ObjectKey<'_>, &ObjectHead),
         bucket: &str,
         key: &str,
         mut metadata: ObjectMetadata,
@@ -26,13 +26,13 @@ impl Engine {
         {
             return self
                 .db
-                .copy_object(source, bucket, key, &metadata, condition)
+                .copy_object(source, origin.version, bucket, key, &metadata, condition)
                 .await;
         }
         check_size(Some(source.size), self.config.max_object_size)?;
         self.db.check_write(bucket, key, condition).await?;
         let read = self
-            .open_read(source_bucket, source_key, None, |head| {
+            .open_read(origin, None, |head| {
                 ensure!(
                     head.generation == source.generation,
                     RequestError::PreconditionFailed
@@ -51,6 +51,7 @@ impl Engine {
         Ok(ObjectHead {
             id: object.id,
             generation: object.generation,
+            version_id: object.version_id,
             size: object.size,
             etag: object.etag,
             metadata: object.metadata,
@@ -65,18 +66,19 @@ impl Engine {
         key: &str,
         upload_id: &str,
         part_number: i32,
-        source: (&str, &str),
+        source: ObjectKey<'_>,
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
-    ) -> Result<PartRecord> {
+    ) -> Result<(PartRecord, Option<VersionId>)> {
         let _lease = self.db.pin_upload(upload_id)?;
         let (destination, algorithm) = self
             .part_destination(bucket, key, upload_id, part_number)
             .await?;
-        let mut read = self.open_read(source.0, source.1, None, select).await?;
+        let mut read = self.open_read(source, None, select).await?;
         let range = read.snapshot.range.clone();
         let size = range.end - range.start;
         check_size(Some(size), self.config.max_object_size)?;
         let head = &read.snapshot.head;
+        let source_version = head.version_id;
         let source_id = head.id;
         let generation = head.generation.clone();
         // Concurrent copies of the same source must choose the same algorithm
@@ -92,7 +94,7 @@ impl Engine {
         {
             let mut body = self.copy_input(read);
             body.checksums.prepare(algorithm)?;
-            return self
+            let part = self
                 .store_upload(
                     destination,
                     bucket,
@@ -100,7 +102,8 @@ impl Engine {
                     crate::db::Part(part_number),
                     body,
                 )
-                .await;
+                .await?;
+            return Ok((part, source_version));
         }
 
         // A matching source part already has the exact MD5 and checksum.
@@ -155,6 +158,6 @@ impl Engine {
         self.db
             .save_part(&part, Some((source_id, &generation)))
             .await?;
-        Ok(part)
+        Ok((part, source_version))
     }
 }

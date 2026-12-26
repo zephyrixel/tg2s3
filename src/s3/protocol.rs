@@ -1,7 +1,7 @@
 use super::access::{Policy, PublicHost};
 use super::{
     Engine, Query, Response, S3Request, S3Response, access, attributes, body, bucket, cors,
-    empty_response, list, multipart, object, read, readyz, response,
+    empty_response, list, multipart, object, read, readyz, response, versions,
 };
 use anyhow::Result;
 use axum::body::Body;
@@ -38,6 +38,9 @@ operations! {
     create_bucket(CreateBucketInput) -> CreateBucketOutput = bucket::create;
     head_bucket(HeadBucketInput) -> HeadBucketOutput = bucket::head;
     delete_bucket(DeleteBucketInput) -> DeleteBucketOutput = bucket::delete;
+    list_object_versions(ListObjectVersionsInput) -> ListObjectVersionsOutput = versions::list;
+    get_bucket_versioning(GetBucketVersioningInput) -> GetBucketVersioningOutput = bucket::get_versioning;
+    put_bucket_versioning(PutBucketVersioningInput) -> PutBucketVersioningOutput = bucket::put_versioning;
     get_bucket_location(GetBucketLocationInput) -> GetBucketLocationOutput = bucket::location;
     get_bucket_cors(GetBucketCorsInput) -> GetBucketCorsOutput = cors::get;
     put_bucket_cors(PutBucketCorsInput) -> PutBucketCorsOutput = cors::put;
@@ -145,6 +148,14 @@ async fn serve(
     let mut response = service.call(request).await?;
     if let Some(status) = response.extensions_mut().remove::<StatusCode>() {
         *response.status_mut() = status;
+    }
+    if response.status().is_success()
+        && let Some(versions::OrderedVersions(xml)) = response.extensions_mut().remove()
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, xml.len().into());
+        return Ok(response.map(|_| Body::from(xml)));
     }
     Ok(response.map(Body::new))
 }

@@ -133,6 +133,7 @@ impl Engine {
             .await?
             .ok_or_else(|| anyhow!(RequestError::NoSuchUpload))?;
         Ok(MultipartCompletion {
+            version_id: object.version_id,
             checksum: object.metadata.checksum,
             bucket: object.bucket,
             key: object.key,

@@ -29,8 +29,7 @@ pub(super) async fn get(
     let want_parts = fields.contains(&"ObjectParts");
     let (head, mut parts) = engine
         .object_attributes(
-            &i.bucket,
-            &i.key,
+            crate::model::ObjectKey::new(&i.bucket, &i.key, i.version_id.as_deref())?,
             marker,
             if want_parts { max + 1 } else { 0 },
         )
@@ -77,6 +76,7 @@ pub(super) async fn get(
             output
         });
     Ok(S3Response::new(GetObjectAttributesOutput {
+        version_id: head.version_id.map(|id| id.to_string()),
         e_tag: fields.contains(&"ETag").then_some(ETag::Strong(head.etag)),
         object_size: fields.contains(&"ObjectSize").then_some(head.size),
         storage_class: fields

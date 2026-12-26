@@ -161,7 +161,24 @@ pub(super) async fn prepare(
         .await
         .map_err(|_| RequestError::InvalidRequest)?;
     checks.verify_bytes(&bytes)?;
+    if parts.method == Method::PUT && query.iter().any(|(name, _)| name == "versioning") {
+        validate_versioning_fields(&bytes)?;
+    }
     Ok(Body::from(bytes))
+}
+
+// s3s skips unknown fields in VersioningConfiguration. A misspelled
+// protection setting (e.g. MFADelete) must not receive a success response.
+fn validate_versioning_fields(bytes: &[u8]) -> Result<()> {
+    use s3s::xml::{DeError, Deserializer};
+    Deserializer::new(bytes)
+        .named_element("VersioningConfiguration", |xml| {
+            xml.for_each_element(|field, name| match name {
+                b"Status" | b"MfaDelete" => field.text(|_| Ok(())),
+                _ => Err(DeError::UnexpectedTagName),
+            })
+        })
+        .map_err(|_| RequestError::MalformedXML.into())
 }
 
 fn check_sdk_algorithm(headers: &HeaderMap, checks: &Checksums) -> Result<()> {
