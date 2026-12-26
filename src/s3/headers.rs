@@ -16,22 +16,22 @@ pub(super) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'
 pub(super) fn check_features(headers: &HeaderMap) -> Result<()> {
     for name in headers.keys() {
         let key = name.as_str();
+        if key.starts_with("x-amz-grant-") {
+            bail!(RequestError::AccessControlListNotSupported);
+        }
         if matches!(
             key,
             "x-amz-if-match-size"
                 | "x-amz-if-match-last-modified-time"
                 | "x-amz-if-match-initiated-time"
-                | "x-amz-acl"
                 | "x-amz-website-redirect-location"
                 | "x-amz-expected-bucket-owner"
                 | "x-amz-source-expected-bucket-owner"
                 | "x-amz-copy-source-expected-bucket-owner"
                 | "x-amz-bucket-object-lock-enabled"
-                | "x-amz-object-ownership"
                 | "x-amz-bypass-governance-retention"
                 | "x-amz-write-offset-bytes"
-        ) || key.starts_with("x-amz-grant-")
-            || key.starts_with("x-amz-object-lock-")
+        ) || key.starts_with("x-amz-object-lock-")
             || key.starts_with("x-amz-server-side-encryption")
             || key.starts_with("x-amz-copy-source-server-side-encryption")
         {

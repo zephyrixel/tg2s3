@@ -22,17 +22,17 @@ impl ListEncoding {
         Ok(Self(encoding.is_some()))
     }
     pub(super) fn encode(&self, value: String) -> String {
-        const KEY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-            .remove(b'-')
-            .remove(b'_')
-            .remove(b'.')
-            .remove(b'~');
-        if self.0 {
-            percent_encoding::utf8_percent_encode(&value, KEY_ENCODE_SET).to_string()
-        } else {
-            value
-        }
+        if self.0 { encode_key(&value) } else { value }
     }
+}
+
+pub(super) fn encode_key(value: &str) -> String {
+    const KEY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    percent_encoding::utf8_percent_encode(value, KEY_ENCODE_SET).to_string()
 }
 
 pub(super) async fn v1(

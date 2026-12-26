@@ -1,4 +1,4 @@
-use crate::model::{BucketRecord, CorsConfiguration, Versioning, key_successor};
+use crate::model::{BucketRecord, CorsConfiguration, PublicAccessBlock, Versioning, key_successor};
 use crate::request_error::RequestError;
 use anyhow::{Context, Result, ensure};
 use sqlx::{Any, Row, Transaction};
@@ -101,6 +101,7 @@ impl Db {
     pub(crate) async fn list_buckets(
         &self,
         scope: Option<&str>,
+        anonymous: bool,
         prefix: &str,
         after: &str,
         limit: usize,
@@ -127,8 +128,14 @@ impl Db {
         } else {
             ""
         };
+        let filter = if anonymous {
+            " AND NOT EXISTS (SELECT 1 FROM bucket_public_access p
+                              WHERE p.bucket_id=buckets.id AND p.restrict_public_buckets=1)"
+        } else {
+            ""
+        };
         let sql = format!(
-            "SELECT name, created_at FROM buckets WHERE name {comparison} $1{end} ORDER BY name LIMIT $2"
+            "SELECT name, created_at FROM buckets WHERE name {comparison} $1{end}{filter} ORDER BY name LIMIT $2"
         );
         let mut query = sqlx::query_as(&sql).bind(lower).bind(limit as i64);
         if let Some(upper) = upper {
@@ -144,10 +151,18 @@ impl Db {
     pub(crate) async fn delete_bucket_as(&self, name: &str, admin: bool) -> Result<()> {
         let mut tx = self.catalog.write().await?;
         let bucket = Bucket::load(&mut tx, name).await?;
-        ensure!(
-            admin || bucket.versioning == Versioning::Unversioned,
-            RequestError::AccessDenied
-        );
+        // A scoped key must not reset admin-only controls by recreating the bucket.
+        if !admin {
+            ensure!(
+                bucket.versioning == Versioning::Unversioned,
+                RequestError::AccessDenied
+            );
+            let block = sqlx::query("SELECT 1 FROM bucket_public_access WHERE bucket_id=$1")
+                .bind(bucket.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            ensure!(block.is_none(), RequestError::AccessDenied);
+        }
         // Live versions and uploads restrict deletion. CORS and receipts
         // cascade, while old local packs lose their append destination.
         sqlx::query("DELETE FROM buckets WHERE id=$1")
@@ -155,6 +170,60 @@ impl Db {
             .execute(&mut *tx)
             .await
             .map_err(|err| bucket_conflict(err, RequestError::BucketNotEmpty))?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn public_access_block(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<PublicAccessBlock>> {
+        let row = sqlx::query(
+            "SELECT block_public_acls, ignore_public_acls, block_public_policy, restrict_public_buckets
+             FROM bucket_public_access WHERE bucket_id=(SELECT id FROM buckets WHERE name=$1)",
+        )
+        .bind(bucket)
+        .fetch_optional(&self.catalog.pool)
+        .await?;
+        Ok(row.map(|row| PublicAccessBlock {
+            block_public_acls: row.get::<i32, _>("block_public_acls") != 0,
+            ignore_public_acls: row.get::<i32, _>("ignore_public_acls") != 0,
+            block_public_policy: row.get::<i32, _>("block_public_policy") != 0,
+            restrict_public_buckets: row.get::<i32, _>("restrict_public_buckets") != 0,
+        }))
+    }
+
+    pub(crate) async fn set_public_access_block(
+        &self,
+        bucket: &str,
+        block: Option<PublicAccessBlock>,
+    ) -> Result<()> {
+        let mut tx = self.catalog.write().await?;
+        let bucket = Bucket::load(&mut tx, bucket).await?;
+        if let Some(block) = block {
+            sqlx::query(
+                "INSERT INTO bucket_public_access
+                 (bucket_id, block_public_acls, ignore_public_acls, block_public_policy, restrict_public_buckets)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT(bucket_id) DO UPDATE SET
+                   block_public_acls=excluded.block_public_acls,
+                   ignore_public_acls=excluded.ignore_public_acls,
+                   block_public_policy=excluded.block_public_policy,
+                   restrict_public_buckets=excluded.restrict_public_buckets",
+            )
+            .bind(bucket.id)
+            .bind(i32::from(block.block_public_acls))
+            .bind(i32::from(block.ignore_public_acls))
+            .bind(i32::from(block.block_public_policy))
+            .bind(i32::from(block.restrict_public_buckets))
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM bucket_public_access WHERE bucket_id=$1")
+                .bind(bucket.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

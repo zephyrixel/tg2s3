@@ -6,7 +6,10 @@ Direct uploads with a known `Content-Length` (or `x-amz-decoded-content-length`
 for `aws-chunked`) stream through bounded 1 MiB pipes. Up to
 `transfer.max_concurrent_uploads` documents per request can be in flight. When the
 decoded length is unknown, the transport determines how a PUT or UploadPart
-reaches Telegram.
+reaches Telegram. [Browser POST](s3.md#browser-uploads) uses this same
+streaming path even with a known HTTP length. The header covers the entire
+form. The parser validates the actual file size and final boundary before
+publication.
 
 - **MTProto** streams 512 KiB segments and holds the last segment until
   more input arrives, the document reaches its chunk boundary or the

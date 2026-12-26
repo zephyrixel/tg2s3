@@ -1,8 +1,10 @@
 use super::Engine;
 use crate::model::{
-    BucketRecord, CorsConfiguration, ListingRecord, VersionPage, VersionQuery, Versioning,
+    BucketRecord, CorsConfiguration, ListingRecord, PublicAccessBlock, VersionPage, VersionQuery,
+    Versioning,
 };
-use anyhow::Result;
+use crate::request_error::RequestError;
+use anyhow::{Result, ensure};
 
 impl Engine {
     pub(crate) fn region(&self) -> &str {
@@ -28,7 +30,9 @@ impl Engine {
         after: &str,
         limit: usize,
     ) -> Result<Vec<BucketRecord>> {
-        self.db.list_buckets(scope, prefix, after, limit).await
+        self.db
+            .list_buckets(scope, self.config.allow_anonymous, prefix, after, limit)
+            .await
     }
 
     pub(crate) async fn create_bucket(&self, bucket: &str) -> Result<()> {
@@ -47,6 +51,31 @@ impl Engine {
 
     pub(crate) async fn set_versioning(&self, bucket: &str, state: Versioning) -> Result<()> {
         self.db.set_versioning(bucket, state).await
+    }
+
+    pub(crate) async fn require_public_access(&self, bucket: &str) -> Result<()> {
+        let block = self.db.public_access_block(bucket).await?;
+        ensure!(
+            !block.is_some_and(|p| p.restrict_public_buckets),
+            RequestError::AccessDenied
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn public_access_block(&self, bucket: &str) -> Result<PublicAccessBlock> {
+        self.require_bucket(bucket).await?;
+        self.db
+            .public_access_block(bucket)
+            .await?
+            .ok_or_else(|| RequestError::NoSuchPublicAccessBlockConfiguration.into())
+    }
+
+    pub(crate) async fn set_public_access_block(
+        &self,
+        bucket: &str,
+        block: Option<PublicAccessBlock>,
+    ) -> Result<()> {
+        self.db.set_public_access_block(bucket, block).await
     }
 
     pub(crate) async fn cors_override(&self, bucket: &str) -> Result<Option<CorsConfiguration>> {

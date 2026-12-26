@@ -2,7 +2,7 @@
 
 本文记录当前源码的进展与后续计划。已支持的接口以 [S3 兼容性说明](s3.md#compatibility) 为准。版本控制的表结构、事务、接口和验收场景见[版本控制设计](versioning.zh-CN.md)。
 
-**首要目标是恢复误覆盖、误删除的对象。** 第一轮已实现单桶版本控制，以及恢复所需的探测、列举、复制和权限检查。升级不自动启用版本控制，不自动清理历史。第二轮已补齐分页列桶、统一的 Owner 和桶及版本标签。后续先完善访问控制，再开放可能永久删除数据的生命周期规则。
+**首要目标是恢复误覆盖、误删除的对象。** 第一轮已实现单桶版本控制，以及恢复所需的探测、列举、复制和权限检查。升级不自动启用版本控制，不自动清理历史。第二轮已补齐分页列桶、统一的 Owner 和桶及版本标签。第三、四轮已补齐单一所有者、公开访问限制和浏览器表单直传。P1 将先提供生命周期预览，再开放可能永久删除数据的自动清理。
 
 ## 已完成的基础工作
 
@@ -44,17 +44,38 @@
 | --- | --- |
 | AWS CLI 1.42.72 | `s3api list-buckets --prefix photos --max-buckets 1 --no-paginate` 返回下一页令牌。按 [README 示例](../README.zh-CN.md#5-给指定版本添加标签)写入、读取，再用 `delete-object-tagging` 清空指定版本的标签 |
 | boto3 1.40.72 | `get_paginator('list_buckets').paginate(Prefix='photos', BucketRegion='us-east-1', PaginationConfig={'PageSize': 1})` 按名称遍历。验证历史版本复制、分片跨重启完成及预签名标签读取 |
-| rclone 1.76.1 | `--s3-provider Other --s3-no-check-bucket`，不设置 `--s3-acl`。验证 `lsd`、`lsf -R`、`copyto`、`cat` 和 `deletefile`。1.60.1 强制发送 `x-amz-acl: private`，上传返回 501 |
+| rclone 1.76.1 | `--s3-provider Other --s3-no-check-bucket`，不设置 `--s3-acl`。验证 `lsd`、`lsf -R`、`copyto`、`cat` 和 `deletefile`。1.60.1 的强制私有 ACL 已在第三轮兼容 |
 | Cloudreve 4.20.0 | S3 存储策略启用路径样式，使用桶级密钥设置 CORS。导入 `public/` 前缀触发 ListObjects V1，核对导入的文件名和大小 |
 
-## P0 后续 · 客户端接入
+## P0 第三轮 · 所有权和公开访问（已实现）
 
-| 次序 | 改动及依赖 | 可验收的结果 |
-| --- | --- | --- |
-| 8 | 明确单一所有者、ACL 和 Public Access Block 的范围。先支持可真实执行的私有访问语义，分别评估 rclone 的 `private` 和 [Bucket owner enforced](https://docs.aws.amazon.com/AmazonS3/latest/userguide/acl-overview.html) 行为 | 不可兑现的授权明确拒绝。阻止公开访问时，覆盖 TOML 公开前缀、匿名请求及后续策略路径。签名访问仍按凭据授权。未支持的配置不能返回伪成功 |
-| 9 | [预签名表单直传](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html)。核对 `s3s` 的 POST 支持，复用现有上传管线、版本发布、标签与访问限制 | 对签名、有效期、桶、键前缀、表单字段和实际大小逐一验证。测试 CORS、成功状态、重定向、超限和中断清理。失败不发布版本，文件不整份进内存 |
+| 交付内容 | 验收结果 |
+| --- | --- |
+| [单一所有者和 ACL](../src/s3/acl.rs) | 桶、当前对象和指定数据版本返回同一所有者及唯一的 `FULL_CONTROL`。`private`、`bucket-owner-full-control` 和原样写回的所有者 ACL 可用。拒绝公开及跨账户授权。所有权固定为 `BucketOwnerEnforced` |
+| [Public Access Block](../src/s3/public_access.rs) | 按桶 ID 保存四项设置，区分未配置和全部关闭。桶级密钥可以查询，只有全局密钥可修改或删除配置。删除已配置的桶也需要全局密钥 |
+| [权限验证](../src/engine/tests/signed/access.rs) | `RestrictPublicBuckets` 覆盖 TOML 公开规则和匿名模式。匿名列桶隐藏受限桶，普通复制和分片复制都检查源桶。有效签名仍按密钥权限访问 |
 
-每轮保留 AWS CLI、boto3、rclone 和 Cloudreve 的最小请求样本。对版本、ACL、加密、策略和生命周期探测，分别断言“可用且已配置”“可用但未配置”“尚未实现”“无权限”。真实客户端未验证时不声明兼容。
+[配置示例](../README.zh-CN.md#阻止公开访问)列出了四项开关。公开 ACL 始终被拒绝，桶策略写入仍未实现。P1 接入桶策略时需要执行 `BlockPublicPolicy` 和 `RestrictPublicBuckets`。
+
+## P0 第四轮 · 浏览器签名表单（已实现）
+
+- [表单解析](../src/s3/post/form.rs)限制非文件部分为 20 KiB。文件放在最后，边读边验证实际字节数和结束边界。复用上传、校验和、暂存、版本及标签提交流程。
+- [签名策略](../src/s3/post/policy.rs)校验 SigV4、区域、有效期、桶范围、展开文件名后的键和表单字段。重定向地址需要精确签名。
+- [HTTP 回归测试](../src/engine/tests/signed/post.rs)覆盖路径和虚拟主机、已知长度和分块传输、200/201/204、303 跳转、失败时版本和标签不变，以及断开连接后释放暂存空间。
+
+### 第三、四轮客户端验证
+
+使用本地模拟 Telegram Bot API，在 SQLite 和 PostgreSQL 上分别验证。先用第二轮程序写入版本，再升级并重启，确认已有 Owner 和版本保持不变、未配置的桶继续沿用 TOML 规则。
+
+| 客户端 | 操作与结果 |
+| --- | --- |
+| AWS CLI 1.42.72 | `get-bucket-acl`、`get-bucket-ownership-controls`，设置、读取、删除公开访问限制并复测匿名 GET |
+| boto3 1.40.72 | 读写 ACL、桶所有权和访问限制，验证历史版本预签名 GET。[签名表单](s3.md#browser-uploads)覆盖空文件、中文文件名、跨块上传、MD5、标签和自定义元数据 |
+| Chrome 158 | 从另一来源使用原生 `FormData` 和 `fetch` 上传，核对 201 XML、ETag、版本号和 CORS 响应，匿名读取仍为 403 |
+| rclone 1.60.1、1.76.1 | `--s3-provider Other --s3-no-check-bucket`，验证 `copyto`、`lsf`、`cat`、`deletefile`。旧版本发送 `x-amz-acl: private` 可以正常上传 |
+| Cloudreve 4.20.0 | 桶级密钥配置 CORS 并从 `public/` 导入，核对文件名和大小 |
+
+两种数据库均以 2 MiB 临时配额和 1 MiB 文档大小完成 24 MiB 表单上传，文件大小和 MD5 一致。另在发出两个完整文档后中断第三块，分别测试带长度的请求和分块传输。清理后没有新增对象、未完成上传、暂存块、未知发送记录或待回收任务。真实 Telegram 失去应答时，仍按[恢复流程](operations.md)保留无法确认的发送记录。
 
 ## P1 · 生命周期、桶策略和服务端加密
 
@@ -83,7 +104,7 @@
 
 ## 范围与风险
 
-- 保留现有签名密钥和公开读取配置。它们按名称匹配，重建同名桶会再次生效。桶版本状态、标签、CORS、策略、生命周期、回执则按桶 ID 隔离。
+- 保留现有签名密钥和公开读取配置。它们按名称匹配，重建同名桶会再次生效。桶版本状态、标签、CORS、公开访问限制、策略、生命周期、回执则按桶 ID 隔离。
 - 第一轮默认无限期保留编号版本。运维检查已区分可见对象、历史数据、删除标记、共享块和阻塞的清理任务。不能把各版本的逻辑大小之和当作实际 Telegram 占用。
 - [Bot API 删除消息](https://core.telegram.org/bots/api#deletemessage)有 48 小时窗口。删除 S3 版本后，超过窗口的消息可能仍然留在聊天中。保留[清理状态和人工恢复入口](operations.md#cleanup-and-recovery)。版本控制不能抵御 Telegram 管理员直接删除消息，也不能替代独立备份。
 - MFA Delete、SSE-C、外部 KMS、Object Lock、Legal Hold、IAM、复制、网站托管及存储类型转换留待单独评估。

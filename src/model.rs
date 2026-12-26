@@ -162,6 +162,14 @@ pub struct ObjectMetadata {
     pub user: std::collections::HashMap<String, String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PublicAccessBlock {
+    pub block_public_acls: bool,
+    pub ignore_public_acls: bool,
+    pub block_public_policy: bool,
+    pub restrict_public_buckets: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CorsConfiguration {
     #[serde(rename = "CORSRule")]

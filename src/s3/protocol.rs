@@ -1,7 +1,8 @@
 use super::access::{Policy, PublicHost};
 use super::{
-    Engine, Query, Response, S3Request, S3Response, access, attributes, body, bucket, cors,
-    empty_response, list, multipart, object, read, readyz, response, tagging, versions,
+    Engine, Query, Response, S3Request, S3Response, access, acl, attributes, body, bucket, cors,
+    empty_response, list, multipart, object, public_access, read, readyz, response, tagging,
+    versions,
 };
 use anyhow::Result;
 use axum::body::Body;
@@ -38,6 +39,15 @@ operations! {
     create_bucket(CreateBucketInput) -> CreateBucketOutput = bucket::create;
     head_bucket(HeadBucketInput) -> HeadBucketOutput = bucket::head;
     delete_bucket(DeleteBucketInput) -> DeleteBucketOutput = bucket::delete;
+    get_bucket_acl(GetBucketAclInput) -> GetBucketAclOutput = acl::get_bucket;
+    put_bucket_acl(PutBucketAclInput) -> PutBucketAclOutput = acl::put_bucket;
+    get_object_acl(GetObjectAclInput) -> GetObjectAclOutput = acl::get_object;
+    put_object_acl(PutObjectAclInput) -> PutObjectAclOutput = acl::put_object;
+    get_bucket_ownership_controls(GetBucketOwnershipControlsInput) -> GetBucketOwnershipControlsOutput = acl::get_ownership;
+    put_bucket_ownership_controls(PutBucketOwnershipControlsInput) -> PutBucketOwnershipControlsOutput = acl::put_ownership;
+    get_public_access_block(GetPublicAccessBlockInput) -> GetPublicAccessBlockOutput = public_access::get;
+    put_public_access_block(PutPublicAccessBlockInput) -> PutPublicAccessBlockOutput = public_access::put;
+    delete_public_access_block(DeletePublicAccessBlockInput) -> DeletePublicAccessBlockOutput = public_access::delete;
     list_object_versions(ListObjectVersionsInput) -> ListObjectVersionsOutput = versions::list;
     get_bucket_versioning(GetBucketVersioningInput) -> GetBucketVersioningOutput = bucket::get_versioning;
     put_bucket_versioning(PutBucketVersioningInput) -> PutBucketVersioningOutput = bucket::put_versioning;
@@ -72,13 +82,14 @@ operations! {
 pub fn router(engine: Engine) -> axum::Router {
     let mut builder = S3ServiceBuilder::new(Backend(engine.clone()));
     builder.set_auth(engine.config.auth.clone());
-    builder.set_access(Policy(engine.config.clone()));
+    builder.set_access(Policy(engine.clone()));
     if let Some(host) = &engine.config.public_host {
         builder.set_host(PublicHost(host.clone()));
     }
     let mut config = S3Config::default();
     config.expected_region = Some(engine.config.auth.region.clone());
     config.sig_v4_allowed_services = vec!["s3".into()];
+    // The streaming POST handler below verifies the signed form itself.
     config.allow_post_signature = false;
     config.operation_id_routing = false;
     config.xml_max_body_size = body::MAX_CONTROL_BODY;
@@ -115,8 +126,7 @@ async fn handle(
         }
     }
     let log = Arc::new(RequestLog::new());
-    // The outer layer needs only the bucket for CORS/logging and whether
-    // a PUT is a control request. Operation routing belongs to s3s.
+    // Share path parsing between form uploads, CORS and request logs.
     let path = percent_encoding::percent_decode_str(parts.uri.path())
         .decode_utf8()
         .ok();
@@ -130,6 +140,9 @@ async fn handle(
         .is_none_or(|path| path.as_object().is_some());
     let result = if parts.method == Method::OPTIONS {
         Ok(empty_response(StatusCode::NO_CONTENT))
+    } else if parts.method == Method::POST && super::post::is_form(&parts.headers) {
+        let bucket = target.as_ref().and_then(|path| path.as_bucket());
+        super::post::upload(&engine, &parts, bucket, body).await
     } else {
         let mut input = parts.clone();
         input.extensions.insert(log.clone());

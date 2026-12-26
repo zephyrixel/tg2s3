@@ -102,12 +102,16 @@ public_max_age = 3600
   own bucket, including in listings and copy requests. Keep the keys unique.
   Create buckets with write credentials before switching to public reads only.
   Only the global key can change [versioning](s3.md#object-versioning),
-  permanently delete specific versions or remove versioning-configured buckets.
+  set [Public Access Block](s3.md#ownership-and-public-access) or ownership
+  controls, permanently delete specific versions, or remove a bucket with
+  versioning or Public Access Block configured.
   Bucket keys can read and restore versions and manage [bucket and object
   tags](s3.md#bucket-and-object-tags) in their own bucket.
   `s3.allow_anonymous = true` permits ordinary writes and deletions for isolated
   tests. It excludes version administration, explicit versions and history
   listings and cannot be combined with keys or scoped public reads.
+  `RestrictPublicBuckets` also applies in this mode. Browser POST always
+  requires a signed policy.
 - All buckets share the catalog, transfer limits, bandwidth, spool budget
   and GC worker.
 

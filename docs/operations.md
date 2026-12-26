@@ -38,6 +38,15 @@ response descriptions can contain credentials and are omitted.
 
 ## Database migrations
 
+### Upgrading to bucket access controls
+
+Back up the catalog and data directory. Startup creates the empty
+`bucket_public_access` table on both SQLite and PostgreSQL. Existing
+public rules keep their effect. No new TOML settings or object migration
+are required. Check [public access](s3.md#ownership-and-public-access)
+before exposing a new endpoint. Browser POST via the Bot API shares the
+[upload spool quota](transfers.md#uploads-and-downloads).
+
 ### Upgrading to bucket and object tags
 
 Back up the catalog and data directory before upgrading. Startup adds

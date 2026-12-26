@@ -99,6 +99,17 @@ pub(super) fn upload_input(
         (false, None) => {}
         _ => bail!(RequestError::InvalidRequest),
     }
+    Ok(UploadInput {
+        checksums: object_checksums(headers, checksums)?,
+        ..UploadInput::new(stream, length)
+    })
+}
+
+pub(super) fn form_checksums(headers: &HeaderMap) -> Result<Checksums> {
+    object_checksums(headers, checksums(headers, false, false)?)
+}
+
+fn object_checksums(headers: &HeaderMap, mut checksums: Checksums) -> Result<Checksums> {
     check_sdk_algorithm(headers, &checksums)?;
     // Some clients request a server-computed checksum even on a single
     // PUT. A supplied digest or trailer must still use that same algorithm.
@@ -109,10 +120,7 @@ pub(super) fn upload_input(
         checksum_kind(headers)? != Some(Kind::Composite),
         RequestError::InvalidRequest
     );
-    Ok(UploadInput {
-        checksums,
-        ..UploadInput::new(stream, length)
-    })
+    Ok(checksums)
 }
 
 // XML and other control requests are bounded separately from object bytes.
@@ -124,23 +132,19 @@ pub(super) async fn prepare(
     object: bool,
 ) -> Result<Body> {
     let headers = &parts.headers;
-    // Browser POST policies are outside the supported object-write path.
-    if parts.method == Method::POST
-        && single(headers, "content-type")?.is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
-        })
-    {
-        bail!(RequestError::NotImplemented);
-    }
-    let tagging = parts.method == Method::PUT && query.iter().any(|(name, _)| name == "tagging");
+    let control = query.iter().find_map(|(name, _)| match name.as_str() {
+        "tagging" => Some("Tagging"),
+        "versioning" => Some("VersioningConfiguration"),
+        "publicAccessBlock" => Some("PublicAccessBlockConfiguration"),
+        "ownershipControls" => Some("OwnershipControls"),
+        "acl" => Some("AccessControlPolicy"),
+        _ => None,
+    });
     if !matches!(parts.method, Method::PUT | Method::POST | Method::DELETE)
         || (parts.method == Method::PUT
             && object
             && !headers.contains_key("x-amz-copy-source")
-            && !tagging)
+            && control.is_none())
     {
         return Ok(body);
     }
@@ -165,26 +169,13 @@ pub(super) async fn prepare(
         .await
         .map_err(|_| RequestError::InvalidRequest)?;
     checks.verify_bytes(&bytes)?;
-    if tagging {
-        super::tagging::validate_xml(&bytes)?;
-    } else if parts.method == Method::PUT && query.iter().any(|(name, _)| name == "versioning") {
-        validate_versioning_fields(&bytes)?;
+    if parts.method == Method::PUT
+        && let Some(root) = control
+        && !(root == "AccessControlPolicy" && bytes.is_empty())
+    {
+        super::control::validate_xml(&bytes, root)?;
     }
     Ok(Body::from(bytes))
-}
-
-// s3s skips unknown fields in VersioningConfiguration. A misspelled
-// protection setting (e.g. MFADelete) must not receive a success response.
-fn validate_versioning_fields(bytes: &[u8]) -> Result<()> {
-    use s3s::xml::{DeError, Deserializer};
-    Deserializer::new(bytes)
-        .named_element("VersioningConfiguration", |xml| {
-            xml.for_each_element(|field, name| match name {
-                b"Status" | b"MfaDelete" => field.text(|_| Ok(())),
-                _ => Err(DeError::UnexpectedTagName),
-            })
-        })
-        .map_err(|_| RequestError::MalformedXML.into())
 }
 
 fn check_sdk_algorithm(headers: &HeaderMap, checks: &Checksums) -> Result<()> {

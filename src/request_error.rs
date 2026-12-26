@@ -14,6 +14,8 @@ pub(crate) enum RequestError {
     },
     NoSuchBucket,
     NoSuchTagSet,
+    NoSuchPublicAccessBlockConfiguration,
+    AccessControlListNotSupported,
     InvalidTag,
     NoSuchUpload,
     EntityTooLarge,
@@ -34,6 +36,9 @@ pub(crate) enum RequestError {
     MalformedXML,
     NotImplemented,
     AccessDenied,
+    InvalidAccessKeyId,
+    InvalidPolicyDocument,
+    MalformedPOSTRequest,
     SignatureDoesNotMatch,
     InternalError,
 }
@@ -50,6 +55,10 @@ impl RequestError {
             Self::NoSuchVersion => Code::NoSuchVersion,
             Self::NoSuchBucket => Code::NoSuchBucket,
             Self::NoSuchTagSet => Code::NoSuchTagSet,
+            Self::NoSuchPublicAccessBlockConfiguration => {
+                Code::Custom("NoSuchPublicAccessBlockConfiguration".into())
+            }
+            Self::AccessControlListNotSupported => Code::AccessControlListNotSupported,
             Self::InvalidTag => Code::InvalidTag,
             Self::NoSuchUpload => Code::NoSuchUpload,
             Self::EntityTooLarge => Code::EntityTooLarge,
@@ -69,12 +78,18 @@ impl RequestError {
             Self::MalformedXML => Code::MalformedXML,
             Self::NotImplemented => Code::NotImplemented,
             Self::AccessDenied => Code::AccessDenied,
+            Self::InvalidAccessKeyId => Code::InvalidAccessKeyId,
+            Self::InvalidPolicyDocument => Code::InvalidPolicyDocument,
+            Self::MalformedPOSTRequest => Code::MalformedPOSTRequest,
             Self::SignatureDoesNotMatch => Code::SignatureDoesNotMatch,
             Self::InternalError => Code::InternalError,
         }
     }
 
     pub(crate) fn status(self) -> StatusCode {
+        if self == Self::NoSuchPublicAccessBlockConfiguration {
+            return StatusCode::NOT_FOUND;
+        }
         self.code()
             .status_code()
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)

@@ -27,6 +27,7 @@ hashlink = "0.10"
 hex = "0.4"
 http = "1"
 md-5 = "0.10"
+mime = "0.3"
 percent-encoding = "2"
 quick-xml = "0.42"
 regex = "1"
@@ -36,6 +37,9 @@ serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 s3s = "0.17"
+s3s-multipart = "0.17"
+s3s-sigv4 = "0.17"
+subtle = "2"
 sqlx = { version = "0.8", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio-rustls", "macros", "migrate", "json"] }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
@@ -51,5 +55,4 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-s3s-sigv4 = "0.17"
 tower = { version = "0.5", features = ["util"] }

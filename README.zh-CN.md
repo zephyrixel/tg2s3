@@ -8,9 +8,9 @@
 
 tg2s3 把 Telegram 私有超级群组或频道变成兼容 S3 的对象存储。它以单个 Rust 进程运行，将对象拆分成文件发送到 Telegram，并在[目录数据库](docs/configuration.md#catalog-database)中记录对象键与消息的对应关系。默认使用 SQLite，也可[切换到 PostgreSQL](#数据库配置)。
 
-- 直接使用现有 S3 客户端，支持 SigV4 签名、预签名 URL、分片上传和按字节范围读取。
+- 直接使用现有 S3 客户端，支持 SigV4 签名、预签名 URL、[浏览器表单直传](#浏览器直传)、分片上传和按字节范围读取。
 - [保留对象历史版本](#4-开启版本控制并恢复误删对象)，为桶或[指定版本添加标签](#5-给指定版本添加标签)。
-- 为每个存储桶单独配置访问密钥、公开可读的对象前缀和 Telegram 存储位置。
+- 为每个桶配置密钥、公开前缀和 Telegram 存储位置，也可通过 S3 API [阻止公开访问](#阻止公开访问)。
 - 默认使用 Bot API。需要发送更大的文件或流式读取时，可切换到 MTProto。
 - 可选用[小文件打包](docs/transfers.md#upload-packing)，减少发送到 Telegram 的消息数量。
 
@@ -43,7 +43,7 @@ chmod 600 config.toml
 
 ### 2. 启动网关
 
-Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。使用版本控制、标签、分页列桶、新版数据库配置或命名存储路由时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
+Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。使用版本控制、标签、分页列桶、访问控制、表单直传、新版数据库配置或命名存储路由时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
 
 在 Linux 上，使用 `acl` 软件包提供的 `setfacl` 授予容器用户读取配置文件的权限。使用 Docker Desktop 时，请通过宿主机的文件共享设置授权，跳过下面以 `uid=` 和 `setfacl` 开头的两行。
 
@@ -104,6 +104,27 @@ aws --profile tg2s3 --endpoint-url "$endpoint" s3api get-object-tagging \
 ```
 
 修改标签不创建版本，也不重新上传文件。每个桶最多 50 个标签，每个对象版本最多 10 个。复制恢复默认继承源版本的标签。详见[上传和复制时的标签规则](docs/s3.md#bucket-and-object-tags)。
+
+## 阻止公开访问
+
+需要临时关停公开链接时，用全局密钥对桶设置 Public Access Block。以下命令会替换该桶的全部四项设置，重启后仍然有效。
+
+```sh
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api put-public-access-block \
+  --bucket assets --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api get-public-access-block --bucket assets
+```
+
+其中 `RestrictPublicBuckets=true` 会阻止网关上的匿名请求，包括 TOML 允许的公开读取。签名请求和有效的预签名链接仍可使用。已缓存的内容需在 CDN 单独清除。桶级密钥可以查看配置，只有全局密钥可修改配置或删除已配置的桶。删除配置会恢复原有 TOML 规则。
+
+每个目录只有一个所有者。兼容旧版 rclone 的 `private` 和 `bucket-owner-full-control`，拒绝公开 ACL 和自定义授权。详见[访问控制与兼容性](docs/s3.md#ownership-and-public-access)。
+
+## 浏览器直传
+
+服务端通过 boto3 的 `generate_presigned_post` 指定桶、键前缀、有效期和大小上限。浏览器把签名字段写入 `FormData`，最后追加 `file`，直接提交给网关。密钥留在服务端。上传成功后沿用桶的版本控制和对象标签规则。参见[服务端和浏览器示例](docs/s3.md#browser-uploads)。
+
+Bot API 会按块使用临时磁盘空间。请为并发上传预留[暂存配额](docs/transfers.md#uploads-and-downloads)。MTProto 无需该配额。
 
 ## 存储路由
 
@@ -173,7 +194,7 @@ cargo build --release --locked
 | [数据传输](docs/transfers.md) | 打包、并发、超时、磁盘占用和限流 |
 | [运维与恢复](docs/operations.md) | 日志、备份、升级、数据库维护、垃圾回收和数据恢复 |
 
-目前不支持访问控制列表（ACL）、服务端加密和对象锁定（Object Lock）。接入客户端前请查看 [S3 兼容性说明](docs/s3.md#compatibility)。后续计划见[S3 兼容性路线图](docs/s3-roadmap.zh-CN.md)。
+目前不支持自定义 ACL、桶策略、服务端加密和对象锁定（Object Lock）。接入客户端前请查看 [S3 兼容性说明](docs/s3.md#compatibility)。后续计划见[S3 兼容性路线图](docs/s3-roadmap.zh-CN.md)。
 
 ## 参与贡献
 

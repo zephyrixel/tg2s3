@@ -1,8 +1,7 @@
 //! Both the XML subresource and x-amz-tagging use the same S3 tag rules.
 use super::{Engine, Reply, RequestError, S3Request, S3Response};
 use crate::model::{ObjectKey, Tags};
-use anyhow::{Result, bail, ensure};
-use quick_xml::{Reader, events::Event};
+use anyhow::{Result, ensure};
 use regex::Regex;
 use s3s::dto::*;
 use std::sync::LazyLock;
@@ -11,34 +10,6 @@ const OBJECT_LIMIT: usize = 10;
 const BUCKET_LIMIT: usize = 50;
 static VALID_TEXT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[\p{L}\p{N}\p{Z}_.:/=+@-]*\z").unwrap());
-
-// s3s skips unknown list entries, text between fields and CDATA. Reject
-// anything it would silently drop before replacing the existing tag set.
-pub(super) fn validate_xml(bytes: &[u8]) -> Result<()> {
-    let mut xml = Reader::from_reader(bytes);
-    xml.config_mut().expand_empty_elements = true;
-    xml.config_mut().trim_text(true);
-    let mut depth = 0;
-    loop {
-        match xml.read_event().map_err(|_| RequestError::MalformedXML)? {
-            Event::Start(field) => {
-                ensure!(
-                    matches!(
-                        (depth, field.name().as_ref()),
-                        (0, "Tagging") | (1, "TagSet") | (2, "Tag") | (3, "Key" | "Value")
-                    ),
-                    RequestError::MalformedXML
-                );
-                depth += 1;
-            }
-            Event::End(_) => depth -= 1,
-            Event::Text(_) | Event::GeneralRef(_) if depth == 4 => {}
-            Event::Decl(_) | Event::Comment(_) | Event::PI(_) => {}
-            Event::Eof if depth == 0 => return Ok(()),
-            _ => bail!(RequestError::MalformedXML),
-        }
-    }
-}
 
 fn validate(input: impl IntoIterator<Item = Tag>, limit: usize) -> Result<Tags> {
     let mut tags = Tags::new();
@@ -58,6 +29,14 @@ fn validate(input: impl IntoIterator<Item = Tag>, limit: usize) -> Result<Tags> 
         ensure!(tags.insert(key, value).is_none(), RequestError::InvalidTag);
     }
     Ok(tags)
+}
+
+pub(super) fn from_xml(bytes: &[u8]) -> Result<Tags> {
+    super::control::validate_xml(bytes, "Tagging")?;
+    let tags = s3s::xml::Deserializer::new(bytes)
+        .named_element("Tagging", |xml| xml.content::<Tagging>())
+        .map_err(|_| RequestError::MalformedXML)?;
+    validate(tags.tag_set, OBJECT_LIMIT)
 }
 
 pub(super) fn from_header(header: Option<&str>) -> Result<Tags> {

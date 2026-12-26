@@ -154,7 +154,12 @@ pub(super) async fn multi_delete(
     }))
 }
 
-fn source<'a>(scope: Option<&str>, signed: bool, source: &'a CopySource) -> Result<Key<'a>> {
+async fn source<'a>(
+    engine: &Engine,
+    scope: Option<&str>,
+    signed: bool,
+    source: &'a CopySource,
+) -> Result<Key<'a>> {
     let CopySource::Bucket {
         bucket,
         key,
@@ -167,6 +172,9 @@ fn source<'a>(scope: Option<&str>, signed: bool, source: &'a CopySource) -> Resu
         scope.is_none_or(|scope| scope == bucket.as_ref()) && (version_id.is_none() || signed),
         RequestError::AccessDenied
     );
+    if !signed {
+        engine.require_public_access(bucket).await?;
+    }
     Key::new(bucket, key, version_id.as_deref())
 }
 
@@ -188,7 +196,7 @@ pub(super) async fn copy(
 ) -> Reply<CopyObjectOutput> {
     let scope = access::scope(&engine.config, &req);
     let i = req.input;
-    let origin = source(scope, req.credentials.is_some(), &i.copy_source)?;
+    let origin = source(engine, scope, req.credentials.is_some(), &i.copy_source).await?;
     let (head, tags) = match i.tagging_directive.as_ref().map(TaggingDirective::as_str) {
         Some("COPY") | None => {
             ensure!(i.tagging.is_none(), RequestError::InvalidRequest);
@@ -263,10 +271,12 @@ pub(super) async fn copy_part(
 ) -> Reply<UploadPartCopyOutput> {
     let i = &req.input;
     let source = source(
+        engine,
         access::scope(&engine.config, &req),
         req.credentials.is_some(),
         &i.copy_source,
-    )?;
+    )
+    .await?;
     let (part, source_version) = engine
         .copy_part(
             &i.bucket,

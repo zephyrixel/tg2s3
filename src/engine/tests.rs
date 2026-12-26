@@ -637,13 +637,21 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
             .put(format!("{endpoint}?unknown-write"))
             .body("unsafe"),
         client.delete(&endpoint).header("x-amz-if-match-size", "3"),
-        client.put(&endpoint).header("x-amz-acl", "public-read"),
         client
             .put(&endpoint)
             .header("x-amz-server-side-encryption", "AES256"),
     ] {
         assert_eq!(request.send().await?.status(), StatusCode::NOT_IMPLEMENTED);
     }
+    assert_eq!(
+        client
+            .put(&endpoint)
+            .header("x-amz-acl", "public-read")
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         client
             .delete(format!("{endpoint}?versionId=old"))

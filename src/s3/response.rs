@@ -43,6 +43,7 @@ pub(super) fn classify(error: &anyhow::Error) -> RequestError {
 
 fn wire_error(kind: RequestError, method: &Method, request_id: &str) -> S3Error {
     let mut error = S3Error::new(kind.code());
+    error.set_status_code(kind.status());
     error.set_request_id(request_id);
     let mut headers = http::HeaderMap::new();
     if let Some(seconds) = kind.retry_after() {

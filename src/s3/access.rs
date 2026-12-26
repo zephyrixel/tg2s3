@@ -1,11 +1,10 @@
-use super::{Query, RequestError, RequestLog, headers};
+use super::{Engine, Query, RequestError, RequestLog, acl, headers};
 use crate::config::Config;
 use anyhow::{Result, bail, ensure};
 use http::{Method, header};
 use s3s::access::{S3Access, S3AccessContext};
 use s3s::host::{S3Host, VirtualHost};
 use s3s::{S3Request, S3Result};
-use std::sync::Arc;
 
 pub(super) struct PublicHost(pub String);
 
@@ -37,7 +36,18 @@ pub(super) enum Access {
     Anonymous,
 }
 
-pub(super) struct Policy(pub Arc<Config>);
+pub(super) struct Policy(pub Engine);
+
+pub(super) fn check_scope(config: &Config, key: &str, bucket: &str) -> Result<()> {
+    ensure!(
+        config
+            .auth
+            .bucket_for_access_key(key)
+            .is_none_or(|scope| scope == bucket),
+        RequestError::AccessDenied
+    );
+    Ok(())
+}
 
 pub(super) fn scope<'a, T>(config: &'a Config, req: &S3Request<T>) -> Option<&'a str> {
     config
@@ -58,6 +68,14 @@ impl S3Access for Policy {
             .authorize(cx, &query)
             .map_err(|error| log.error(error, cx.method()))?;
         validate(cx, &query).map_err(|error| log.error(error, cx.method()))?;
+        if matches!(access, Access::Public(_) | Access::Anonymous)
+            && let Some(bucket) = cx.s3_path().get_bucket_name()
+        {
+            self.0
+                .require_public_access(bucket)
+                .await
+                .map_err(|error| log.error(error, cx.method()))?;
+        }
         cx.extensions_mut().insert(access);
         Ok(())
     }
@@ -67,11 +85,8 @@ impl Policy {
     fn authorize(&self, cx: &S3AccessContext<'_>, query: &Query) -> Result<Access> {
         let path = cx.s3_path();
         if let Some(credentials) = cx.credentials() {
-            if let (Some(scope), Some(bucket)) = (
-                self.0.auth.bucket_for_access_key(&credentials.access_key),
-                path.get_bucket_name(),
-            ) {
-                ensure!(scope == bucket, RequestError::AccessDenied);
+            if let Some(bucket) = path.get_bucket_name() {
+                check_scope(&self.0.config, &credentials.access_key, bucket)?;
             }
             return Ok(if query.iter().any(|(name, _)| name == "X-Amz-Signature") {
                 Access::Presigned
@@ -79,19 +94,22 @@ impl Policy {
                 Access::Signed
             });
         }
-        if self.0.allow_anonymous {
+        if self.0.config.allow_anonymous {
             ensure!(
                 !matches!(
                     cx.s3_op().name(),
                     "GetBucketVersioning" | "PutBucketVersioning" | "ListObjectVersions"
-                ) && !query.iter().any(|(name, _)| name == "versionId"),
+                ) && !query.iter().any(|(name, _)| matches!(
+                    name.as_str(),
+                    "versionId" | "acl" | "ownershipControls" | "publicAccessBlock"
+                )),
                 RequestError::AccessDenied
             );
             return Ok(Access::Anonymous);
         }
         if matches!(cx.s3_op().name(), "GetObject" | "HeadObject")
             && let Some((bucket, key)) = path.as_object()
-            && let Some(policy) = self.0.buckets.get(bucket)
+            && let Some(policy) = self.0.config.buckets.get(bucket)
             && policy.allows_public_read(key)
             && !cx.headers().contains_key(header::AUTHORIZATION)
             && !cx.headers().contains_key("x-amz-date")
@@ -106,69 +124,71 @@ impl Policy {
     }
 }
 
-// s3s tolerates unmodeled query parameters. Never let an unsupported
-// subresource fall through to a plain object overwrite or delete.
+// s3s tolerates unmodeled query parameters. Bind each selector to its
+// operation so a typo or a mixed request can never overwrite or delete data.
+fn selector_operations(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "acl" => &[
+            "GetBucketAcl",
+            "PutBucketAcl",
+            "GetObjectAcl",
+            "PutObjectAcl",
+        ],
+        "publicAccessBlock" => &[
+            "GetPublicAccessBlock",
+            "PutPublicAccessBlock",
+            "DeletePublicAccessBlock",
+        ],
+        "ownershipControls" => &[
+            "GetBucketOwnershipControls",
+            "PutBucketOwnershipControls",
+            "DeleteBucketOwnershipControls",
+        ],
+        "tagging" => &[
+            "GetObjectTagging",
+            "PutObjectTagging",
+            "DeleteObjectTagging",
+            "GetBucketTagging",
+            "PutBucketTagging",
+            "DeleteBucketTagging",
+        ],
+        "versioning" => &["GetBucketVersioning", "PutBucketVersioning"],
+        "versions" | "version-id-marker" => &["ListObjectVersions"],
+        "key-marker" => &["ListObjectVersions", "ListMultipartUploads"],
+        "versionId" => &[
+            "GetObject",
+            "HeadObject",
+            "GetObjectAttributes",
+            "DeleteObject",
+            "GetObjectAcl",
+            "PutObjectAcl",
+            "GetObjectTagging",
+            "PutObjectTagging",
+            "DeleteObjectTagging",
+        ],
+        _ => return None,
+    })
+}
+
 fn validate(cx: &S3AccessContext<'_>, query: &Query) -> Result<()> {
     let op = cx.s3_op().name();
     let mut selectors = std::collections::HashSet::new();
     for (name, value) in query {
-        if matches!(
-            name.as_str(),
-            "tagging"
-                | "versionId"
-                | "versions"
-                | "versioning"
-                | "version-id-marker"
-                | "key-marker"
-        ) {
+        if let Some(operations) = selector_operations(name) {
             ensure!(selectors.insert(name), RequestError::InvalidArgument);
             match name.as_str() {
-                "versionId" => {
-                    ensure!(!value.is_empty(), RequestError::InvalidArgument);
-                    ensure!(
-                        matches!(
-                            op,
-                            "GetObject"
-                                | "HeadObject"
-                                | "GetObjectAttributes"
-                                | "DeleteObject"
-                                | "GetObjectTagging"
-                                | "PutObjectTagging"
-                                | "DeleteObjectTagging"
-                        ),
-                        RequestError::InvalidRequest
-                    );
+                "versionId" | "version-id-marker" => {
+                    ensure!(!value.is_empty(), RequestError::InvalidArgument)
                 }
-                "tagging" => ensure!(
-                    matches!(
-                        op,
-                        "GetObjectTagging"
-                            | "PutObjectTagging"
-                            | "DeleteObjectTagging"
-                            | "GetBucketTagging"
-                            | "PutBucketTagging"
-                            | "DeleteBucketTagging"
-                    ) && value.is_empty(),
-                    RequestError::InvalidRequest
-                ),
-                "versioning" => ensure!(
-                    matches!(op, "GetBucketVersioning" | "PutBucketVersioning") && value.is_empty(),
-                    RequestError::InvalidRequest
-                ),
-                "versions" => ensure!(
-                    op == "ListObjectVersions" && value.is_empty(),
-                    RequestError::InvalidRequest
-                ),
-                "version-id-marker" => ensure!(
-                    op == "ListObjectVersions" && !value.is_empty(),
-                    RequestError::InvalidArgument
-                ),
-                "key-marker" => ensure!(
-                    matches!(op, "ListObjectVersions" | "ListMultipartUploads"),
-                    RequestError::InvalidArgument
-                ),
-                _ => unreachable!(),
+                "key-marker" => {}
+                _ => ensure!(value.is_empty(), RequestError::InvalidRequest),
             }
+            let error = if name.ends_with("-marker") {
+                RequestError::InvalidArgument
+            } else {
+                RequestError::InvalidRequest
+            };
+            ensure!(operations.contains(&op), error);
             continue;
         }
         if name.starts_with("response-") {
@@ -206,8 +226,30 @@ fn validate(cx: &S3AccessContext<'_>, query: &Query) -> Result<()> {
         };
         ensure!(allowed, RequestError::NotImplemented);
     }
-    let headers = cx.headers();
+    validate_headers(op, cx.headers())
+}
+
+fn validate_headers(op: &str, headers: &http::HeaderMap) -> Result<()> {
     headers::check_features(headers)?;
+    if let Some(value) = headers::single(headers, "x-amz-acl")? {
+        ensure!(
+            matches!(
+                op,
+                "CreateBucket"
+                    | "PutObject"
+                    | "CopyObject"
+                    | "CreateMultipartUpload"
+                    | "PutBucketAcl"
+                    | "PutObjectAcl"
+            ),
+            RequestError::InvalidRequest
+        );
+        acl::check_canned(value)?;
+    }
+    if let Some(value) = headers::single(headers, "x-amz-object-ownership")? {
+        ensure!(op == "CreateBucket", RequestError::InvalidRequest);
+        acl::check_ownership(value)?;
+    }
     if headers.contains_key("x-amz-mfa") {
         bail!(RequestError::NotImplemented);
     }

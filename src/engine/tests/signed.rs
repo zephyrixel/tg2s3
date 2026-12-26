@@ -1,5 +1,7 @@
 //! Sign requests as a client and exercise the same router used by serve.
+mod access;
 mod listing;
+mod post;
 mod tagging;
 mod versioning;
 
@@ -96,6 +98,11 @@ async fn app() -> Result<(tempfile::TempDir, axum::Router)> {
 }
 
 async fn signed_app(url: Option<url::Url>) -> Result<(tempfile::TempDir, axum::Router)> {
+    let (temp, engine) = signed_engine(url).await?;
+    Ok((temp, crate::s3::router(engine)))
+}
+
+async fn signed_engine(url: Option<url::Url>) -> Result<(tempfile::TempDir, Engine)> {
     let (address, _) = mock_server().await?;
     let temp = tempdir()?;
     let mut config = Config::parse(
@@ -124,7 +131,7 @@ async fn signed_app(url: Option<url::Url>) -> Result<(tempfile::TempDir, axum::R
     let engine = crate::bootstrap::prepare(config).await?;
     engine.create_bucket("photos").await?;
     engine.create_bucket("other").await?;
-    Ok((temp, crate::s3::router(engine)))
+    Ok((temp, engine))
 }
 
 fn date() -> AmzDate {
