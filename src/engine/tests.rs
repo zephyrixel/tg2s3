@@ -307,11 +307,12 @@ async fn cross_store_copy(postgres: Option<url::Url>) -> Result<()> {
         document_size = 2
         [telegram.bot_api]
         endpoint = "http://{source}"
-        [buckets.source]
-        [buckets.images.telegram]
+        [routes.images]
+        store = "media"
+        [stores.media]
         chat_id = -200
         document_size = 3
-        [buckets.images.telegram.bot_api]
+        [stores.media.bot_api]
         endpoint = "http://{target}"
     "#
         ),
@@ -321,6 +322,9 @@ async fn cross_store_copy(postgres: Option<url::Url>) -> Result<()> {
         config.database = crate::config::Database::Postgres(url);
     }
     let engine = crate::bootstrap::prepare(config).await?;
+    assert!(engine.list_buckets(None).await?.is_empty());
+    engine.create_bucket("source").await?;
+    engine.create_bucket("images").await?;
     let scoped = engine.list_buckets(Some("images")).await?;
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].name, "images");
@@ -397,7 +401,6 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
         &format!(
             r#"
         data_dir = "."
-        [buckets.bucket]
         [s3]
         allow_anonymous = true
         [telegram]
@@ -418,6 +421,7 @@ async fn object_round_trip(postgres: Option<url::Url>) -> Result<()> {
         config.database = crate::config::Database::Postgres(url);
     }
     let engine = crate::bootstrap::prepare(config).await?;
+    engine.create_bucket("bucket").await?;
     let gc = tokio::spawn(engine.clone().run_background_gc());
 
     let source_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1421,4 +1425,5 @@ fn write_bytes(bytes: Bytes) -> WriteStream {
 }
 
 mod packing;
+mod routing;
 mod signed;

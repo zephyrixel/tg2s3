@@ -41,4 +41,6 @@ compose up --no-build --wait --wait-timeout 60
 endpoint="http://$(compose port tg2s3 9000)"
 curl -fsS "$endpoint/readyz"
 curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 -u test-access:test-secret \
+  -X PUT "$endpoint/assets"
+curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 -u test-access:test-secret \
   "$endpoint/" | grep -F '<Name>assets</Name>'

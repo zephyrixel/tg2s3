@@ -35,15 +35,15 @@ cargo run --locked -- --config /etc/tg2s3/server.toml serve
 All commands read the same TOML file. Relative paths start in its directory.
 Unknown settings cause a startup error. Restart the process after changes.
 `init`, `doctor`, `inspect` and `gc --limit 100` also accept `-c PATH`.
-`inspect` works offline with just the catalog paths. See
+`inspect` needs only the catalog settings, with no Telegram access. See
 [cleanup and recovery](operations.md#cleanup-and-recovery) for offline GC commands.
 
 **Upgrading from environment variables** — Stop the old service and back up
 the catalog and session files before the first start. Move your settings
 into TOML. tg2s3 ignores the old `.env`, `TG2S3_*` and `RUST_LOG` settings.
 For a Bot API proxy, set `telegram.bot_api.proxy` explicitly. Use the original
-bot, chat and data paths for the global storage. For
-example, this configuration initializes two private buckets on one chat.
+bot, chat and data paths for the global storage. This minimal example
+uses the same chat for all buckets.
 
 ```toml
 [telegram]
@@ -53,56 +53,86 @@ chat_id = -1001234567890
 [s3]
 access_key = "replace-with-admin-key"
 secret_key = "replace-with-admin-secret"
-
-[buckets.assets]
-[buckets.cloudreve]
 ```
 
 ### Multiple buckets
 
-Each table under `buckets` creates a bucket on startup if needed. Quote a
-name containing dots, for example `[buckets."my.images"]`. Existing buckets
-remain in the catalog. A bucket created through the S3 API uses the global
-Telegram storage and starts private. Removing a table leaves its data intact.
+Create buckets through the S3 API. For example, with an AWS CLI profile
+configured for the gateway, run the following once for a new bucket.
+
+```sh
+aws --profile tg2s3 --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket photos
+```
+
+TOML settings select storage and access by exact bucket name. They never
+create or delete buckets. A bucket deleted through S3 stays deleted after
+a restart. Recreating a name applies the configured routes, credentials
+and public prefixes for that name again.
 
 ```toml
+# Both buckets use the same Telegram client and chat.
+[stores.media]
+chat_id = -1002222222222
+
+[routes.photos]
+store = "media"
+packing = true
+
+[routes."video.files"]
+store = "media"
+
+# Optional permissions for one bucket.
 [buckets.photos]
 access_key = "photos-client"
 secret_key = "replace-with-photos-secret"
-public_read = true
-public_max_age = 3600
-telegram.chat_id = -1002222222222
-
-[buckets.files]
 public_prefixes = ["images/", "shared/"]
-
-[buckets.files.telegram]
-bot_token = "replace-with-second-bot-token"
-chat_id = -1003333333333
+public_max_age = 3600
 ```
 
-- The global S3 key administers every bucket. A bucket key sees only its
-  own bucket, including in `ListBuckets` and copy requests. Access keys must
-  be unique. Omit the global pair to serve only scoped keys or public reads.
-- A bucket without Telegram overrides shares the global client. A bucket
-  with overrides inherits missing options and has a dedicated storage
-  binding. Switching backend selects that backend's default chunk size.
-  Provide a matching MTProto channel selector when changing chats.
-  Independent stores have separate session files by default.
+- A named store inherits unspecified settings from `[telegram]`. Override
+  `bot_token` to use another bot. Each independent store has a separate
+  MTProto session by default. When switching chats, supply the matching
+  MTProto channel selector. Switching protocols selects the new default chunk size.
+- A bucket without a matching route uses the default `[telegram]` store.
+  A route containing only `packing` also uses the default. To limit creation
+  to named routes, omit the global `chat_id` and set it on each named store.
+  Unmatched creates then return `403 AccessDenied`. An unknown store name in
+  a route fails configuration validation.
+- The global S3 key administers every bucket. Each bucket key sees only its
+  own bucket, including in listings and copy requests. Keep the keys unique.
+  Create buckets with write credentials before switching to public reads only.
+  `s3.allow_anonymous = true` grants full control including deletion for
+  isolated tests and cannot be combined with keys or scoped public reads.
 - All buckets share the catalog, transfer limits, bandwidth, spool budget
-  and GC worker. Each block retains its original store and backend. Changes
-  to write routing leave existing documents in place. Keep the original
-  storage settings available for reads and cleanup. Startup rejects missing
-  stores with live blocks or unknown sends, and rejects changes to the
-  verified bot or chat of a binding. If only queued messages remain in a
-  retired store, missing settings block its cleanup and fail `doctor`.
-  No other store takes over those messages.
-- If all buckets specify their own storage, the global token and chat can
-  be omitted on a new deployment. Creating arbitrary additional buckets
-  through S3 requires global Telegram storage.
-- `s3.allow_anonymous = true` grants full control including deletion. It
-  is for isolated testing and cannot be combined with keys or scoped public
-  reads.
+  and GC worker.
+
+### Changing routes and upgrading
+
+To move new writes to another chat, configure a new named store, change
+the route and restart. Keep the original store configured even when no
+route currently uses it. Existing documents, pending packs and cleanup
+jobs stay on their original storage. Multipart uploads keep the store
+selected at initiation, including retries and UploadPartCopy. New uploads
+use the new destination. Copying an old object into that destination can
+require reading and uploading its bytes, including copies to the same key.
+
+Startup rejects changes to an existing binding's bot or chat, and missing
+stores with live blocks, active uploads or unknown sends. If only queued
+deletes remain, a missing store blocks its own cleanup and fails `doctor`.
+
+Old `[buckets.NAME.telegram]` and `buckets.NAME.packing` settings are
+accepted as shorthand. To migrate, keep the original name and session
+path in `[stores.NAME]`, set `store = "NAME"` in `[routes.NAME]` and move
+the packing flag there. Keep access settings in `[buckets.NAME]`.
+Avoid mixing the old and new routing forms for the same bucket.
+After upgrading, existing buckets remain in the catalog. Startup no longer
+creates missing buckets, including those named in legacy settings.
+
+When upgrading an upload created before destination tracking, the migration
+uses its recorded blocks and send attempts, or the previous bucket-specific
+binding and then the default binding for an empty upload. An upload with
+conflicting or unknown placements may be completed from its existing parts
+or aborted. Start a new upload to add parts in that case.
 
 ## Catalog database
 
@@ -180,7 +210,7 @@ docker compose up -d --build --wait
 ```
 
 The `serve` command applies SQLx migrations, checks the catalog,
-verifies Telegram permissions and initializes the configured buckets.
+and verifies Telegram permissions for each configured store.
 
 Compose publishes the S3 port on loopback by default. Set `TG2S3_BIND` in
 the Compose environment to change the host binding. For example,

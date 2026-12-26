@@ -30,7 +30,7 @@ cp -n config.example.toml config.toml
 chmod 600 config.toml
 ```
 
-修改 `config.toml` 中已有的字段。示例配置会在 `us-east-1` 区域创建名为 `assets` 的私有存储桶。
+修改 `config.toml` 中已有的字段。第 3 步将通过 S3 API 创建私有桶 `assets`。[存储路由](#存储路由)只决定新写入的位置。
 
 | 字段 | 填写内容 |
 | --- | --- |
@@ -42,7 +42,7 @@ chmod 600 config.toml
 
 ### 2. 启动网关
 
-Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。启用 [`[database]`](#数据库配置) 时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
+Compose 默认使用指定版本的 [GHCR 镜像](https://github.com/zephyrixel/tg2s3/pkgs/container/tg2s3)，将宿主机端口绑定到 `127.0.0.1:9000`。当前固定的 `0.1.0` 镜像支持默认 SQLite 配置。使用新版数据库配置或命名存储路由时，请把下方第一行命令换成 `docker compose build tg2s3`，从当前源码构建。
 
 在 Linux 上，使用 `acl` 软件包提供的 `setfacl` 授予容器用户读取配置文件的权限。使用 Docker Desktop 时，请通过宿主机的文件共享设置授权，跳过下面以 `uid=` 和 `setfacl` 开头的两行。
 
@@ -63,12 +63,33 @@ curl -fsS http://127.0.0.1:9000/readyz
 ```sh
 aws configure --profile tg2s3
 endpoint=http://127.0.0.1:9000
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api create-bucket --bucket assets
 printf 'hello from tg2s3\n' > hello.txt
 aws --profile tg2s3 --endpoint-url "$endpoint" s3 cp hello.txt s3://assets/hello.txt
 aws --profile tg2s3 --endpoint-url "$endpoint" s3 cp s3://assets/hello.txt -
 ```
 
 最后一条命令应输出 `hello from tg2s3`。
+
+## 存储路由
+
+只有一个存储时，填写 `[telegram]` 即可。多桶可以共用同一份命名存储配置。下面的两个桶共用 `media`，只有 `photos` 显式开启了打包。
+
+```toml
+[stores.media]
+chat_id = -1002222222222
+
+[routes.photos]
+store = "media"
+packing = true
+
+[routes."video.files"]
+store = "media"
+```
+
+- 桶名精确匹配。没有匹配规则时使用默认 `[telegram]`。省略全局 `chat_id` 并为各命名存储指定聊天后，未匹配的建桶请求返回 `403 AccessDenied`。规则中写错存储名会导致启动失败。
+- 配置不会创建桶。已有桶保留，删除后重启不会重建。旧版 `[buckets.NAME.telegram]` 可迁移到同名 `[stores.NAME]`，再通过 `[routes.NAME]` 引用。桶级密钥和公开读取规则仍放在 `[buckets.NAME]`。
+- 修改路由并重启后，新上传走新存储，已发起的分片上传继续使用原存储。旧数据不会自动搬迁。保留旧存储配置，供读取、打包和清理使用。
 
 ## 数据库配置
 

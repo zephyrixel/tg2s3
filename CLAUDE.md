@@ -25,7 +25,9 @@ docker compose up -d --build
 docker compose -f compose.yaml -f compose.local-bot-api.yaml up -d --build   # with local Bot API server
 ```
 
-`inspect` and `gc --dry-run` read an offline snapshot. `pack flush` seals and sends eligible local packs. `pack retry`, `gc retry` and `gc ack-deleted` take the catalog lock for local operator actions. `serve` requires credentials or an explicit access policy. `src/config/file.rs` resolves TOML and per-bucket inheritance. See `config.example.toml` for the full list. Relative paths resolve from the file's directory.
+`inspect` and `gc --dry-run` read an offline snapshot. `pack flush` seals and sends eligible local packs. `pack retry`, `gc retry` and `gc ack-deleted` take the catalog lock for local operator actions. `serve` requires credentials or an explicit access policy. `src/config/file.rs` loads TOML and imports legacy settings. `src/config/routing.rs` resolves named stores and bucket routes. See `config.example.toml` for the full list. Relative paths resolve from the file's directory.
+
+Only the S3 API creates or deletes buckets. New writes use the exact bucket route or the default Telegram store. Multipart uploads keep their original `target_storage_id` across restarts and route changes.
 
 ## Architecture
 

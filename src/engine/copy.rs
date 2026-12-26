@@ -18,8 +18,7 @@ impl Engine {
         condition: &ObjectCondition,
     ) -> Result<ObjectHead> {
         let destination = self.stores.for_bucket(bucket)?;
-        if source_bucket == bucket && source_key == key
-            || self.stores.is_single()
+        if self.stores.is_single()
             || !self
                 .db
                 .has_foreign_blocks(source.id, destination.id)
@@ -70,8 +69,8 @@ impl Engine {
         select: impl FnOnce(&ObjectHead) -> Result<Range<i64>>,
     ) -> Result<PartRecord> {
         let _lease = self.db.pin_upload(upload_id)?;
-        let algorithm = self
-            .part_algorithm(bucket, key, upload_id, part_number)
+        let (destination, algorithm) = self
+            .part_destination(bucket, key, upload_id, part_number)
             .await?;
         let mut read = self.open_read(source.0, source.1, None, select).await?;
         let range = read.snapshot.range.clone();
@@ -85,7 +84,6 @@ impl Engine {
         let algorithm =
             algorithm.or_else(|| head.metadata.checksum.as_ref().map(|c| c.spec.algorithm));
 
-        let destination = self.stores.for_bucket(bucket)?;
         if read
             .snapshot
             .blocks
@@ -95,7 +93,13 @@ impl Engine {
             let mut body = self.copy_input(read);
             body.checksums.prepare(algorithm)?;
             return self
-                .store_upload(bucket, upload_id, crate::db::Part(part_number), body)
+                .store_upload(
+                    destination,
+                    bucket,
+                    upload_id,
+                    crate::db::Part(part_number),
+                    body,
+                )
                 .await;
         }
 

@@ -765,7 +765,7 @@ async fn expiry_respects_live_operations_deadlines_and_puts() -> Result<()> {
     };
     db.create_upload(&upload).await?;
     upload.upload_id = "other".into();
-    db.create_upload_with_ttl(&upload, 25).await?;
+    db.create_upload_with_ttl(&upload, 25, None).await?;
     upload.upload_id = "put".into();
     upload.kind = "put".into();
     db.create_upload(&upload).await?;
@@ -838,6 +838,7 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
     sqlx::raw_sql(
         r#"
         INSERT INTO buckets VALUES('b',1);
+        INSERT INTO telegram_storage_binding(id,name,bot_id,chat_id) VALUES(0,'',1,-100),(1,'b',1,-200);
         INSERT INTO telegram_blocks(id,chat_id,message_id,file_id,file_unique_id,size,message_date,
                                     state,created_at,backend,document_id)
         VALUES(9,-100,31,'','42',5242882,1,'committed',1,'grammers',42);
@@ -847,6 +848,7 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
         INSERT INTO object_blocks VALUES(7,0,9,0,2,1);
         INSERT INTO object_parts VALUES(7,1,0,2,'original',NULL);
         INSERT INTO multipart_uploads VALUES('a','b','new','{}','multipart',1,unixepoch()+60);
+        INSERT INTO multipart_uploads VALUES('empty','b','empty','{}','multipart',1,unixepoch()+60);
         INSERT INTO multipart_parts VALUES('a',1,5242880,'one',1,NULL),('a',2,2,'two',1,NULL);
         INSERT INTO multipart_part_blocks VALUES('a',1,0,9,0,5242880,0),('a',2,0,9,0,2,5242880);
         INSERT INTO multipart_receipts VALUES('prior','b','old','abcd','receipt',unixepoch(),NULL);
@@ -858,6 +860,20 @@ async fn compact_upgrades_live_parts_and_preserves_shared_document_ownership() -
     Db::compact(&path).await?;
     let db = Db::open(&path).await?;
     assert!(Db::compact(&path).await.is_err());
+    // Existing blocks take precedence over the old per-bucket binding.
+    assert_eq!(
+        db.upload_spec("b", "new", "a", None)
+            .await?
+            .target_storage_id,
+        Some(0)
+    );
+    assert_eq!(
+        db.upload_spec("b", "empty", "empty", None)
+            .await?
+            .target_storage_id,
+        Some(1)
+    );
+    db.abort_upload("empty").await?;
     let original = db.get_object("b", "old").await?.unwrap();
     assert_eq!(original.generation, "0123456789abcdef0123456789abcdef");
     assert_eq!(original.metadata.user["key"], "value");

@@ -35,8 +35,9 @@ cp -n config.example.toml config.toml
 chmod 600 config.toml
 ```
 
-Edit the existing fields in `config.toml`. The example creates a private
-bucket named `assets` in `us-east-1`.
+Edit the existing fields in `config.toml`. Create the private `assets` bucket
+through S3 in step 3. [Storage routes](docs/configuration.md#multiple-buckets)
+select a destination for new writes without creating buckets.
 
 | Field | Value |
 | --- | --- |
@@ -53,7 +54,7 @@ and binds the host port to `127.0.0.1:9000`. On Linux, grant the container
 user read access to the configuration. The following uses `setfacl` from the `acl` package.
 
 The pinned `0.1.0` image supports the default SQLite setup. To use
-[`[database]`](docs/configuration.md#catalog-database), replace the first
+`[database]`, `[stores.NAME]` or `[routes.BUCKET]`, replace the first
 command below with `docker compose build tg2s3` to build this checkout.
 
 ```sh
@@ -76,6 +77,7 @@ the region `us-east-1`. The bot token is only used by the server.
 ```sh
 aws configure --profile tg2s3
 endpoint=http://127.0.0.1:9000
+aws --profile tg2s3 --endpoint-url "$endpoint" s3api create-bucket --bucket assets
 printf 'hello from tg2s3\n' > hello.txt
 aws --profile tg2s3 --endpoint-url "$endpoint" s3 cp hello.txt s3://assets/hello.txt
 aws --profile tg2s3 --endpoint-url "$endpoint" s3 cp s3://assets/hello.txt -

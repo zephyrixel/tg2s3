@@ -7,6 +7,7 @@ use std::collections::HashMap;
 pub(crate) struct StoreUsage {
     pub id: i64,
     pub has_attempts: bool,
+    pub has_uploads: bool,
     pub reads: Vec<TelegramBackend>,
     pub cleanup: Vec<TelegramBackend>,
 }
@@ -15,9 +16,13 @@ impl Db {
     /// A store must remain bound even if all that survives is an unknown send.
     /// A protocol used only by queued blocks need not block reads on startup.
     pub(crate) async fn required_stores(&self) -> Result<HashMap<String, StoreUsage>> {
-        let rows = sqlx::query_as::<_, (i64, String, String, i32, i32, i32)>(
-            "WITH protocols(backend) AS (VALUES ('bot_api'), ('grammers'))
+        let rows = sqlx::query_as::<_, (i64, String, String, i32, i32, i32, i32)>(
+            "WITH protocols(backend) AS (VALUES ('bot_api'), ('grammers')),
+             active AS (SELECT DISTINCT target_storage_id FROM multipart_uploads
+                        WHERE target_storage_id IS NOT NULL
+                          AND (expires_at IS NULL OR expires_at > unixepoch()))
              SELECT s.id, s.name, p.backend,
+               CAST(a.target_storage_id IS NOT NULL AS INTEGER),
                CAST(EXISTS(SELECT 1 FROM telegram_upload_attempts WHERE storage_id = s.id) AS INTEGER),
                CAST(EXISTS(SELECT 1 FROM telegram_blocks b
                       WHERE b.storage_id = s.id AND b.backend = p.backend
@@ -27,16 +32,19 @@ impl Db {
                       WHERE b.storage_id = s.id AND b.backend = p.backend) AS INTEGER)
              FROM (SELECT id, name FROM telegram_storage_binding UNION SELECT 0, '') s
              CROSS JOIN protocols p
-             WHERE EXISTS(SELECT 1 FROM telegram_blocks WHERE storage_id = s.id)
+             LEFT JOIN active a ON a.target_storage_id=s.id
+             WHERE a.target_storage_id IS NOT NULL
+                OR EXISTS(SELECT 1 FROM telegram_blocks WHERE storage_id = s.id)
                 OR EXISTS(SELECT 1 FROM telegram_upload_attempts WHERE storage_id = s.id)",
         )
         .fetch_all(&self.catalog.pool)
         .await?;
         let mut stores = HashMap::<String, StoreUsage>::new();
-        for (id, name, protocol, has_attempts, reads, stored) in rows {
+        for (id, name, protocol, has_uploads, has_attempts, reads, stored) in rows {
             let usage = stores.entry(name).or_insert_with(|| StoreUsage {
                 id,
                 has_attempts: has_attempts != 0,
+                has_uploads: has_uploads != 0,
                 ..StoreUsage::default()
             });
             let backend = super::support::parse_backend(protocol)?;

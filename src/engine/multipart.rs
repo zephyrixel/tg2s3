@@ -1,4 +1,5 @@
 use super::{Engine, MAX_MULTIPART_PARTS, UploadInput};
+use crate::block_store::Store;
 use crate::checksum::{Algorithm, ChecksumSpec};
 use crate::limits::check_size;
 use crate::model::{
@@ -37,6 +38,7 @@ impl Engine {
                     created_at,
                 },
                 self.config.multipart_ttl_hours,
+                Some(self.stores.for_bucket(bucket)?.id),
             )
             .await?;
         Ok(upload_id)
@@ -51,14 +53,20 @@ impl Engine {
         mut body: UploadInput,
     ) -> Result<PartRecord> {
         let _lease = self.db.pin_upload(upload_id)?;
-        let algorithm = self
-            .part_algorithm(bucket, key, upload_id, part_number)
+        let (destination, algorithm) = self
+            .part_destination(bucket, key, upload_id, part_number)
             .await?;
         body.checksums.prepare(algorithm)?;
         check_size(body.length, self.config.max_object_size)?;
         let _permit = self.limits.admission.acquire().await?;
-        self.store_upload(bucket, upload_id, crate::db::Part(part_number), body)
-            .await
+        self.store_upload(
+            destination,
+            bucket,
+            upload_id,
+            crate::db::Part(part_number),
+            body,
+        )
+        .await
     }
 
     pub(crate) async fn list_parts(
@@ -167,22 +175,25 @@ impl Engine {
         Ok(page)
     }
 
-    pub(super) async fn part_algorithm(
+    pub(super) async fn part_destination(
         &self,
         bucket: &str,
         key: &str,
         upload: &str,
         number: i32,
-    ) -> Result<Option<Algorithm>> {
+    ) -> Result<(&Store, Option<Algorithm>)> {
         ensure!(
             (1..=MAX_MULTIPART_PARTS as i32).contains(&number),
             RequestError::InvalidArgument
         );
-        Ok(self
+        let spec = self
             .db
             .upload_spec(bucket, key, upload, Some(number))
-            .await?
-            .map(|spec| spec.algorithm))
+            .await?;
+        // Old uploads with conflicting placements may still complete or abort.
+        // Never guess a destination for additional bytes.
+        let id = spec.target_storage_id.ok_or(RequestError::InvalidRequest)?;
+        Ok((self.stores.by_id(id)?, spec.checksum.map(|c| c.algorithm)))
     }
 
     pub async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> Result<bool> {

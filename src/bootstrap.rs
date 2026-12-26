@@ -23,9 +23,9 @@ pub async fn preview_gc(config: &Config, limit: usize) -> Result<Vec<(GarbageRec
     let mut stores = HashMap::new();
     for (id, name, chat_id) in snapshot.bindings().await? {
         let settings = if name.is_empty() {
-            Some(&config.telegram)
+            config.default_store()
         } else {
-            config.buckets.get(&name).and_then(|b| b.telegram.as_ref())
+            config.stores.get(&name)
         };
         if let Some(settings) = settings {
             stores.insert(id, (chat_id, settings));
@@ -54,7 +54,7 @@ pub async fn prepare(config: Config) -> Result<Engine> {
     tracing::info!(
         data_dir = %config.data_dir.display(),
         database = %config.database,
-        buckets = ?config.buckets.keys(),
+        routes = ?config.routes.keys(),
         max_concurrent_uploads = config.max_concurrent_uploads,
         max_concurrent_downloads = config.max_concurrent_downloads,
         max_object_size = config.max_object_size,
@@ -64,9 +64,6 @@ pub async fn prepare(config: Config) -> Result<Engine> {
     let db = Db::connect(&config).await?;
     db.verify_integrity().await?;
     let stores = connect_stores(&config, &db).await?;
-    for bucket in config.buckets.keys() {
-        db.create_bucket(bucket).await?;
-    }
     Ok(Engine::new(config, db, stores))
 }
 
@@ -91,7 +88,7 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
     stores.paced = config.packing_enabled() || db.packs.bytes().await != 0;
     for (name, usage) in required {
         ensure!(
-            usage.reads.is_empty() && !usage.has_attempts,
+            usage.reads.is_empty() && !usage.has_attempts && !usage.has_uploads,
             "restore Telegram settings for referenced storage {name:?} (empty name is global)"
         );
         tracing::warn!(
@@ -102,6 +99,18 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
         stores.offline.insert(usage.id, name);
     }
     let ids = db.bind_stores(&identities).await?;
+    let bindings: HashMap<_, _> = identities
+        .iter()
+        .map(|&(name, _, _)| name)
+        .zip(ids.iter().copied())
+        .collect();
+    for (bucket, route) in &config.routes {
+        if let Some(name) = &route.store {
+            stores
+                .routes
+                .insert(bucket.clone(), bindings[name.as_str()]);
+        }
+    }
     for ((name, settings, check, client, issues), id) in clients.into_iter().zip(ids) {
         tracing::info!(
             storage = name,
@@ -111,7 +120,7 @@ async fn connect_stores(config: &Config, db: &Db) -> Result<Stores> {
             document_size = settings.document_size,
             "Telegram storage verified"
         );
-        stores.insert(name, id, &check, settings, client, issues);
+        stores.insert(id, &check, settings, client, issues);
     }
     Ok(stores)
 }

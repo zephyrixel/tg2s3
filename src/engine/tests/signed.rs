@@ -17,7 +17,6 @@ async fn app() -> Result<(tempfile::TempDir, axum::Router)> {
         [buckets.photos]
         access_key="example"
         secret_key="{SECRET}"
-        [buckets.other]
         [telegram]
         bot_token="test"
         chat_id=-100
@@ -28,10 +27,10 @@ async fn app() -> Result<(tempfile::TempDir, axum::Router)> {
         ),
         temp.path(),
     )?;
-    Ok((
-        temp,
-        crate::s3::router(crate::bootstrap::prepare(config).await?),
-    ))
+    let engine = crate::bootstrap::prepare(config).await?;
+    engine.create_bucket("photos").await?;
+    engine.create_bucket("other").await?;
+    Ok((temp, crate::s3::router(engine)))
 }
 
 fn date() -> AmzDate {

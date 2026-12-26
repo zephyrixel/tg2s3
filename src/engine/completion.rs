@@ -72,7 +72,11 @@ impl Engine {
         fingerprint: &[u8],
     ) -> Result<MultipartCompletion> {
         let _lease = self.db.pin_upload(upload_id)?;
-        let spec = self.db.upload_spec(bucket, key, upload_id, None).await?;
+        let spec = self
+            .db
+            .upload_spec(bucket, key, upload_id, None)
+            .await?
+            .checksum;
         let requested = &request.parts;
         // Both lists are in ascending part-number order. A single pass
         // selects the requested subset before any blocks are loaded.

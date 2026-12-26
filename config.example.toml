@@ -60,22 +60,26 @@ region = "us-east-1"
 public_max_age = 300
 # allow_anonymous = true          # Unrestricted access for isolated testing only
 
-# Each table creates a bucket at startup. Empty tables inherit the shared storage.
-[buckets.assets]
+# Create buckets with your S3 client. Unmatched names use [telegram].
+# For named stores only, omit the global chat_id. Unmatched creates then fail.
+# A store inherits omitted Telegram settings. Keep old stores for existing data.
+# [stores.media]
+# chat_id = -1002222222222
+#
+# [routes.photos]
+# store = "media"
+# packing = true
+#
+# [routes."video.files"]
+# store = "media"
 
+# Optional access rules by bucket name, independent of storage routing.
 # [buckets.photos]
 # access_key = "photos-client"
 # secret_key = ""
-# public_read = true
-# public_max_age = 3600
-# telegram.chat_id = -1002222222222
-
-# [buckets.cloudreve]
-# packing = true
 # public_prefixes = ["images/", "public/"]
-# [buckets.cloudreve.telegram]
-# bot_token = ""
-# chat_id = -1003333333333
+# public_max_age = 3600
+# public_read = true             # Expose the entire bucket
 
 [packing]
 enabled = false

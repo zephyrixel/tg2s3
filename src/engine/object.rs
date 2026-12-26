@@ -58,6 +58,7 @@ impl Engine {
         metadata: ObjectMetadata,
         condition: &ObjectCondition,
     ) -> Result<ObjectRecord> {
+        let destination = self.stores.for_bucket(bucket)?;
         let upload_id = format!("put-{}", Uuid::new_v4());
         let mut pending = PendingPut {
             db: self.db.clone(),
@@ -68,7 +69,9 @@ impl Engine {
             metadata,
             condition: condition.clone(),
         };
-        let result = self.store_upload(bucket, &upload_id, target, body).await;
+        let result = self
+            .store_upload(destination, bucket, &upload_id, target, body)
+            .await;
         if result.is_err()
             && let Err(error) = self.db.abort_upload(&upload_id).await
         {

@@ -174,8 +174,7 @@ async fn streamed_engine_with(
             enabled=true
             idle_secs={idle}
             max_age_secs=300
-            max_pending_bytes=8589934592
-            [buckets.bucket]"
+            max_pending_bytes=8589934592"
         ),
         dir.path(),
     )?;
@@ -191,14 +190,7 @@ async fn streamed_engine_with(
         can_post: true,
         can_delete: true,
     };
-    stores.insert(
-        "",
-        0,
-        &check,
-        &config.telegram,
-        client.clone(),
-        HashMap::new(),
-    );
+    stores.insert(0, &check, &config.telegram, client.clone(), HashMap::new());
     Ok((Engine::new(config, db, stores), client))
 }
 
@@ -440,13 +432,43 @@ async fn bot_config(dir: &tempfile::TempDir, setting: &str) -> Result<(Config, M
             telegram.chat_id = -100
             telegram.bot_token = "fixture"
             telegram.bot_api.endpoint = "http://{address}"
-            buckets.bucket.packing = true
+            routes.bucket.packing = true
             {setting}
         "#
         ),
         dir.path(),
     )?;
     Ok((config, tg))
+}
+
+#[tokio::test]
+async fn changing_routes_keeps_pending_packs_on_the_original_store() -> Result<()> {
+    let dir = tempdir()?;
+    let (archive, new) = mock_server().await?;
+    let (mut config, old) = bot_config(
+        &dir,
+        &format!(
+            "stores.archive.chat_id = -200\nstores.archive.bot_api.endpoint = 'http://{archive}'"
+        ),
+    )
+    .await?;
+    let engine = crate::bootstrap::prepare(config.clone()).await?;
+    engine.create_bucket("bucket").await?;
+    put(&engine, "before", Bytes::from_static(b"first")).await?;
+    assert!(old.files.lock().unwrap().is_empty());
+    engine.db.pool().close().await;
+    drop(engine);
+
+    config.routes.get_mut("bucket").unwrap().store = Some("archive".into());
+    let engine = crate::bootstrap::prepare(config).await?;
+    put(&engine, "after", Bytes::from_static(b"second")).await?;
+    engine.flush_packs().await?;
+    for (tg, bytes) in [(old, b"first".as_slice()), (new, b"second".as_slice())] {
+        let files = tg.files.lock().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.values().next().unwrap(), bytes);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -465,6 +487,7 @@ async fn multipart_packing(postgres: Option<url::Url>) -> Result<()> {
         config.database = crate::config::Database::Postgres(url);
     }
     let engine = crate::bootstrap::prepare(config).await?;
+    engine.create_bucket("bucket").await?;
     let start = async |key: &str| {
         engine
             .create_multipart("bucket", key, ObjectMetadata::default())
@@ -533,6 +556,7 @@ async fn space_pressure_seals_a_partial_pack_and_resumes_after_cleanup() -> Resu
     let dir = tempdir()?;
     let (config, tg) = bot_config(&dir, "packing.max_pending_bytes = 10").await?;
     let engine = crate::bootstrap::prepare(config).await?;
+    engine.create_bucket("bucket").await?;
     put(&engine, "a", Bytes::from_static(b"pending")).await?;
     let read = engine.open_read("bucket", "a", None, |_| Ok(0..1)).await?;
     let stop = CancellationToken::new();
@@ -608,6 +632,7 @@ async fn pack_recovery(postgres: Option<url::Url>) -> Result<()> {
         config.database = crate::config::Database::Postgres(url);
     }
     let engine = crate::bootstrap::prepare(config.clone()).await?;
+    engine.create_bucket("bucket").await?;
     let a = put(&engine, "a", Bytes::from_static(b"one")).await?;
     let b = put(&engine, "b", Bytes::from_static(b"two")).await?;
     let id = a.blocks[0].id;

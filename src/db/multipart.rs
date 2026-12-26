@@ -11,9 +11,14 @@ use super::Db;
 use super::parts::verify_parts_tx;
 use super::support::{queue_unattached, upload_from_row, validate_parts_layout};
 
+pub(crate) struct UploadSpec {
+    pub target_storage_id: Option<i64>,
+    pub checksum: Option<ChecksumSpec>,
+}
+
 impl Db {
     pub async fn create_upload(&self, upload: &UploadRecord) -> Result<()> {
-        self.create_upload_with_ttl(upload, crate::config::DEFAULT_MULTIPART_TTL_HOURS)
+        self.create_upload_with_ttl(upload, crate::config::DEFAULT_MULTIPART_TTL_HOURS, None)
             .await
     }
 
@@ -21,11 +26,12 @@ impl Db {
         &self,
         upload: &UploadRecord,
         ttl_hours: u32,
+        target_storage_id: Option<i64>,
     ) -> Result<()> {
         let result = sqlx::query(
             "INSERT INTO multipart_uploads
-             (upload_id, bucket, object_key, metadata_json, kind, created_at, expires_at)
-             SELECT $1, $2, $3, $4, $5, $6, CASE WHEN $5 = 'multipart' THEN $6 + $7 END
+             (upload_id, bucket, object_key, metadata_json, kind, created_at, expires_at, target_storage_id)
+             SELECT $1, $2, $3, $4, $5, $6, CASE WHEN $5 = 'multipart' THEN $6 + $7 END, $8
              WHERE EXISTS(SELECT 1 FROM buckets WHERE name = $2)",
         )
         .bind(&upload.upload_id)
@@ -35,6 +41,7 @@ impl Db {
         .bind(&upload.kind)
         .bind(upload.created_at)
         .bind(i64::from(ttl_hours) * 3600)
+        .bind(target_storage_id)
         .execute(&self.catalog.pool)
         .await
         .map_err(|err| super::bucket::bucket_conflict(err, RequestError::NoSuchBucket))?;
@@ -44,17 +51,17 @@ impl Db {
         Ok(())
     }
 
-    /// Check the bucket, upload identity and checksum policy in one lookup.
-    /// Only a new part can inherit the algorithm of an existing sibling.
+    /// Resolve the upload and checksum policy together. An expired upload
+    /// may have lost its store before GC, so never accept more parts for it.
     pub(crate) async fn upload_spec(
         &self,
         bucket: &str,
         key: &str,
         upload: &str,
         replacing: Option<i32>,
-    ) -> Result<Option<ChecksumSpec>> {
-        let (found, spec) = sqlx::query_as::<_, (i32, Option<String>)>(
-            "SELECT CAST(u.upload_id IS NOT NULL AS INTEGER),
+    ) -> Result<UploadSpec> {
+        let (found, target_storage_id, spec) = sqlx::query_as::<_, (i32, Option<i64>, Option<String>)>(
+            "SELECT CAST(u.upload_id IS NOT NULL AS INTEGER), u.target_storage_id,
                     coalesce(json_extract(u.metadata_json, '$.checksum_spec'),
                     CASE WHEN $4 IS NOT NULL THEN (
                         SELECT json_extract(p.checksum_json, '$.spec') FROM multipart_parts p
@@ -63,6 +70,7 @@ impl Db {
                     ) END)
              FROM buckets b LEFT JOIN multipart_uploads u
                ON u.bucket = b.name AND u.upload_id = $1 AND u.object_key = $3 AND u.kind = 'multipart'
+              AND ($4 IS NULL OR u.expires_at IS NULL OR u.expires_at > unixepoch())
              WHERE b.name = $2",
         )
         .bind(upload)
@@ -75,7 +83,10 @@ impl Db {
         if found == 0 {
             bail!(RequestError::NoSuchUpload);
         }
-        Ok(spec.as_deref().map(serde_json::from_str).transpose()?)
+        Ok(UploadSpec {
+            target_storage_id,
+            checksum: spec.as_deref().map(serde_json::from_str).transpose()?,
+        })
     }
 
     pub(crate) async fn part_page(

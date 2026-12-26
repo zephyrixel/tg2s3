@@ -114,7 +114,7 @@ direct/DNS-only S3 endpoint.
 ## Upload packing
 
 Packing is off by default. To enable it just for Cloudreve, add
-`packing = true` to its existing bucket table. The other settings below
+`packing = true` to its route. The other settings below
 show the defaults. A bucket can also opt out of global packing with
 `packing = false`, independently of its Telegram settings.
 
@@ -125,7 +125,7 @@ idle_secs = 10
 max_age_secs = 60
 max_pending_bytes = 1_073_741_824
 
-[buckets.cloudreve]
+[routes.cloudreve]
 packing = true
 ```
 
@@ -219,8 +219,8 @@ See [pack recovery](operations.md#pack-recovery) for operational commands.
 
 `connections` defaults to 3 per MTProto storage. It sets both limits
 below. An explicit limit overrides the common value in the same table.
-A bucket's `[buckets.NAME.telegram.mtproto]` settings take precedence over
-global values, including a bucket's common value over either global limit.
+A store's `[stores.NAME.mtproto]` settings take precedence over
+global values, including a store's common value over either global limit.
 
 | Setting | Where it applies | Default behavior |
 | --- | --- | --- |

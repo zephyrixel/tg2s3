@@ -9,8 +9,10 @@ use url::Url;
 
 mod database;
 mod file;
+mod routing;
 mod telegram;
 
+pub use routing::Route;
 pub use telegram::{CleanupBackend, TelegramConfig};
 
 const MAX_TELEGRAM_CONCURRENCY: usize = 1024;
@@ -29,11 +31,9 @@ pub const DEFAULT_MAX_SPOOL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BucketConfig {
-    pub packing: bool,
     pub public_read: bool,
     pub public_prefixes: Vec<String>,
     pub public_max_age: u32,
-    pub telegram: Option<TelegramConfig>,
 }
 
 impl BucketConfig {
@@ -77,6 +77,8 @@ pub struct Config {
     pub listen: SocketAddr,
     pub log: String,
     pub telegram: TelegramConfig,
+    pub stores: BTreeMap<String, TelegramConfig>,
+    pub routes: BTreeMap<String, Route>,
     pub packing: PackingConfig,
     pub max_concurrent_uploads: usize,
     pub max_concurrent_downloads: usize,
@@ -98,40 +100,6 @@ pub struct Config {
 }
 
 impl Config {
-    pub(crate) fn pack_bucket(&self, bucket: &str) -> bool {
-        self.buckets
-            .get(bucket)
-            .map_or(self.packing.enabled, |b| b.packing)
-    }
-
-    pub(crate) fn packing_enabled(&self) -> bool {
-        self.packing.enabled || self.buckets.values().any(|b| b.packing)
-    }
-
-    pub(crate) fn storages(&self) -> impl Iterator<Item = (&str, &TelegramConfig)> {
-        let global = (self.buckets.is_empty()
-            || self.buckets.values().any(|b| b.telegram.is_none())
-            || self.telegram.chat_id != 0 && !self.telegram.bot_token.is_empty())
-        .then_some(("", &self.telegram));
-        global
-            .into_iter()
-            .chain(self.buckets.iter().filter_map(|(name, bucket)| {
-                bucket
-                    .telegram
-                    .as_ref()
-                    .map(|storage| (name.as_str(), storage))
-            }))
-    }
-
-    pub fn require_telegram(&self) -> Result<()> {
-        for (name, storage) in self.storages() {
-            storage
-                .require_telegram()
-                .with_context(|| format!("Telegram storage {name:?}"))?;
-        }
-        Ok(())
-    }
-
     fn has_public_reads(&self) -> bool {
         self.buckets
             .values()
@@ -206,11 +174,9 @@ impl Config {
             if bucket.public_prefixes.iter().any(|p| p.is_empty()) {
                 bail!("empty public prefix for {name}, use public_read = true for a whole bucket");
             }
-            if let Some(telegram) = &bucket.telegram {
-                telegram
-                    .validate()
-                    .with_context(|| format!("bucket {name}"))?;
-            }
+        }
+        for (name, store) in &self.stores {
+            store.validate().with_context(|| format!("stores.{name}"))?;
         }
         let mut sessions = HashSet::new();
         let mut auxiliary_dirs = HashSet::new();
@@ -331,12 +297,20 @@ mod tests {
         assert!(
             matches!(config.database, Database::Sqlite(ref path) if path == Path::new("/srv/storage/tg2s3.sqlite3"))
         );
-        let chat = config.buckets["cloudreve"].telegram.as_ref().unwrap();
+        assert_eq!(
+            config.routes["cloudreve"].store.as_deref(),
+            Some("cloudreve")
+        );
+        let chat = &config.stores["cloudreve"];
+        assert_eq!(
+            chat.mtproto_session_file,
+            Path::new("/srv/storage/mtproto.cloudreve.session.sqlite3")
+        );
         assert_eq!(
             (&chat.bot_token, chat.chat_id),
             (&config.telegram.bot_token, -200)
         );
-        assert!(config.buckets["assets"].telegram.is_none());
+        assert!(!config.routes.contains_key("assets"));
         assert_eq!(config.cors.rules[0].allowed_methods, ["GET", "HEAD"]);
         assert_eq!(config.cors.rules[0].allowed_origins, ["*"]);
         config.require_access()?;
@@ -372,17 +346,17 @@ mod tests {
             [telegram.mtproto]
             connections = 4
             media_connections = 24
-            [buckets.alpha.telegram.mtproto]
+            [stores.alpha.mtproto]
             auxiliary_sessions = 0
-            [buckets.beta.telegram.mtproto]
+            [stores.beta.mtproto]
             connections = 0
-            [buckets.gamma.telegram.mtproto]
+            [stores.gamma.mtproto]
             connections = 8
             auxiliary_sessions = 24
             session_file = "private/channel.session.db"
         "#,
         )?;
-        let bucket = |name: &str| config.buckets[name].telegram.as_ref().unwrap();
+        let bucket = |name: &str| &config.stores[name];
         assert_eq!(connections(&config.telegram), (24, 4));
         assert_eq!(connections(bucket("alpha")), (24, 0));
         assert_eq!(connections(bucket("beta")), (0, 0));
@@ -398,7 +372,7 @@ mod tests {
         for invalid in [
             "telegram.mtproto.auxiliary_sessions = -1",
             "telegram.mtproto.media_connections = 1025",
-            "buckets.alpha.telegram.mtproto.session_file = 'a.db'\nbuckets.beta.telegram.mtproto.session_file = 'a.db.aux/1.sqlite3'",
+            "stores.alpha.mtproto.session_file = 'a.db'\nstores.beta.mtproto.session_file = 'a.db.aux/1.sqlite3'",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
@@ -412,32 +386,18 @@ mod tests {
         assert_eq!(mtproto.telegram.cleanup_backend, CleanupBackend::Original);
         assert_eq!(mtproto.multipart_ttl_hours, 24);
         let config = parse(
-            "telegram.cleanup_backend = 'mtproto'\ntelegram.mtproto.media_connections = 6\n[buckets.alpha.telegram]\nchat_id = -2\n[buckets.beta.telegram]\nmtproto.media_connections = 0\ncleanup_backend = 'original'",
+            "telegram.cleanup_backend = 'mtproto'\ntelegram.mtproto.media_connections = 6\n[stores.alpha]\nchat_id = -2\n[stores.beta]\nmtproto.media_connections = 0\ncleanup_backend = 'original'",
         )?;
         assert_eq!(
-            config.buckets["alpha"]
-                .telegram
-                .as_ref()
-                .unwrap()
-                .cleanup_backend,
+            config.stores["alpha"].cleanup_backend,
             CleanupBackend::Mtproto
         );
         assert_eq!(
-            config.buckets["beta"]
-                .telegram
-                .as_ref()
-                .unwrap()
-                .cleanup_backend,
+            config.stores["beta"].cleanup_backend,
             CleanupBackend::Original
         );
         assert_eq!(mtproto.telegram.mtproto_media_connections, 3);
-        let connections = |bucket: &str| {
-            config.buckets[bucket]
-                .telegram
-                .as_ref()
-                .unwrap()
-                .mtproto_media_connections
-        };
+        let connections = |bucket: &str| config.stores[bucket].mtproto_media_connections;
         assert_eq!((connections("alpha"), connections("beta")), (6, 0));
         assert_eq!(mtproto.telegram.document_size, DEFAULT_GRAMMERS_CHUNK_SIZE);
         let large = "telegram.document_size = 3221225472";

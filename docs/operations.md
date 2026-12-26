@@ -122,7 +122,7 @@ limit = 100
 multipart_ttl_hours = 24
 ```
 
-Each bucket can override `telegram.cleanup_backend`. The default `original`
+Each named store can override `telegram.cleanup_backend`. The default `original`
 uses the protocol recorded when the block was uploaded. Select `bot_api` or
 `mtproto` to choose a deletion protocol independently of writes and reads.
 Both protocols must verify the same bot and chat. If a protocol needed only
@@ -215,7 +215,9 @@ tg2s3 pack retry --id 123
 ### Upload recovery
 
 New multipart uploads expire 24 hours after creation by default. The stored
-deadline stays fixed if configuration changes. UploadPart, UploadPartCopy
+deadline stays fixed if configuration changes. After that deadline, new
+UploadPart and UploadPartCopy requests return `NoSuchUpload`. You can still
+abort the upload before the next cleanup pass. UploadPart, UploadPartCopy
 and CompleteMultipartUpload hold a lease against automatic expiry while
 active. The maintenance timer skips ordinary PUTs. Identical completion
 requests can replay a receipt for seven days, even if the key changes.

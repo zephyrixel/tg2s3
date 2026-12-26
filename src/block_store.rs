@@ -131,7 +131,7 @@ pub(crate) trait BlockStore: DocumentReader {
 /// Only writes consult the current bucket mapping.
 #[derive(Default)]
 pub(crate) struct Stores {
-    buckets: HashMap<String, i64>,
+    pub routes: HashMap<String, i64>,
     by_id: HashMap<i64, Store>,
     pub offline: HashMap<i64, String>,
     pub paced: bool,
@@ -170,14 +170,12 @@ impl DocumentReader for Stores {
 impl Stores {
     pub fn insert(
         &mut self,
-        name: &str,
         id: i64,
         check: &ChatCheck,
         config: &TelegramConfig,
         client: SharedBlockStore,
         cleanup_issues: HashMap<TelegramBackend, BlockReason>,
     ) {
-        self.buckets.insert(name.to_owned(), id);
         self.by_id.insert(
             id,
             Store {
@@ -201,7 +199,7 @@ impl Stores {
     }
 
     pub fn for_bucket(&self, bucket: &str) -> Result<&Store> {
-        let id = self.buckets.get(bucket).copied().unwrap_or(0);
+        let id = self.routes.get(bucket).copied().unwrap_or(0);
         self.by_id
             .get(&id)
             .ok_or_else(|| crate::request_error::RequestError::AccessDenied.into())

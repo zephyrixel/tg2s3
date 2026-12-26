@@ -11,6 +11,8 @@ struct Settings {
     data_dir: Option<PathBuf>,
     database: database::Settings,
     telegram: Telegram,
+    stores: BTreeMap<String, Telegram>,
+    routes: BTreeMap<String, Route>,
     buckets: BTreeMap<String, Bucket>,
     s3: S3,
     cors: Cors,
@@ -112,7 +114,32 @@ impl Config {
 }
 
 impl Settings {
-    fn resolve(self, base: &Path) -> Result<Config> {
+    // Old dedicated bindings and session paths use the bucket name.
+    fn import_legacy_routes(&mut self) -> Result<()> {
+        for (name, bucket) in &mut self.buckets {
+            if bucket.telegram.is_none() && bucket.packing.is_none() {
+                continue;
+            }
+            if self.routes.contains_key(name) {
+                bail!("move buckets.{name} storage and packing settings to routes.{name}");
+            }
+            let mut route = Route {
+                store: None,
+                packing: bucket.packing,
+            };
+            if let Some(settings) = bucket.telegram.take() {
+                if self.stores.insert(name.clone(), settings).is_some() {
+                    bail!("buckets.{name}.telegram conflicts with stores.{name}");
+                }
+                route.store = Some(name.clone());
+            }
+            self.routes.insert(name.clone(), route);
+        }
+        Ok(())
+    }
+
+    fn resolve(mut self, base: &Path) -> Result<Config> {
+        self.import_legacy_routes()?;
         let data_dir = base.join(self.data_dir.unwrap_or_else(|| "data".into()));
         let database = self.database.resolve(base, &data_dir)?;
         let max_concurrent_uploads = self.transfer.max_concurrent_uploads.unwrap_or(4);
@@ -139,16 +166,9 @@ impl Settings {
             validate_bucket_name(&name)?;
             auth.add_key(bucket.access_key, bucket.secret_key, Some(&name))
                 .with_context(|| format!("bucket {name}"))?;
-            let storage = bucket
-                .telegram
-                .map(|tg| tg.resolve(&self.telegram, base, &data_dir, &name, pool_size))
-                .transpose()
-                .with_context(|| format!("bucket {name}"))?;
             buckets.insert(
                 name,
                 BucketConfig {
-                    telegram: storage,
-                    packing: bucket.packing.unwrap_or(self.packing.enabled),
                     public_read: bucket.public_read,
                     public_prefixes: bucket.public_prefixes,
                     public_max_age: bucket
@@ -158,6 +178,14 @@ impl Settings {
                 },
             );
         }
+        let stores = routing::resolve_stores(
+            self.stores,
+            &self.routes,
+            &self.telegram,
+            base,
+            &data_dir,
+            pool_size,
+        )?;
         let config = Config {
             data_dir,
             database,
@@ -170,6 +198,8 @@ impl Settings {
                 max_pending_bytes: self.packing.max_pending_bytes.unwrap_or(1024 * 1024 * 1024),
             },
             telegram,
+            stores,
+            routes: self.routes,
             max_concurrent_uploads,
             max_concurrent_downloads,
             buckets,
